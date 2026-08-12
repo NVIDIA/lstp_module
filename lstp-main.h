@@ -20,6 +20,7 @@
 #include <linux/build_bug.h>
 #include <linux/mutex.h>
 #include <linux/property.h>
+#include <linux/spinlock.h>
 #include <linux/uio.h>
 #include <linux/usb.h>
 #include <linux/workqueue.h>
@@ -27,6 +28,8 @@
 #define LSTP_VERSION 1
 #define LSTP_USB_RESPONSE_TIMEOUT_MS 1000
 #define LSTP_USB_REQUEST_TIMEOUT_MS 1000
+#define LSTP_RECOVERY_CONSECUTIVE_TIMEOUT_THRESHOLD 2
+#define LSTP_RECOVERY_UNRESPONSIVE_CHANNEL_THRESHOLD 2
 #define LSTP_USB_EP_MIN_SIZE 64
 #define LSTP_USB_EP_MAX_SIZE 512
 #define LSTP_MAX_CHANNELS 256 /* Includes channel 0 */
@@ -142,6 +145,12 @@ struct lstp_rx_retry {
 	unsigned int failures;
 };
 
+struct lstp_recovery_policy {
+	spinlock_t lock; /* protects the fields below */
+	unsigned int num_unresponsive_channels;
+	bool recovery_queued;
+};
+
 struct lstp_usb {
 	struct usb_device *udev;
 	struct usb_interface *intf;
@@ -149,6 +158,7 @@ struct lstp_usb {
 	u8 bulk_out_ep;
 	struct urb *bulk_rx_urb;
 	struct lstp_rx_retry bulk_rx_retry;
+	struct lstp_recovery_policy recovery_policy;
 	u8 *rx_buf;
 	size_t bulk_tx_size;
 	size_t bulk_rx_size;

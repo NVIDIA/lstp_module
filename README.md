@@ -74,13 +74,24 @@ run the board's `*_defconfig` and `modules_prepare` against it, then
 
 ## Module Parameters
 
+### enable_recovery
+
+Automatic device recovery when errors are detected is enabled by default. Disable with flag:
+
+```bash
+make load enable_recovery=0
+```
+
+When the driver is built in-tree, the compile-time default is controlled by
+`CONFIG_USB_LSTP_RECOVERY`, which defaults to enabled.
+
 ### auto_bind_spidev
 
 By default, the driver registers SPI controllers but does not create spidev
 character devices on them. On systems without firmware node descriptions
 (device tree or ACPI), spidev devices must be explicitly enabled:
 
-```
+```bash
 make load auto_bind_spidev=1
 ```
 

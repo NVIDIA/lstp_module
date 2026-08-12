@@ -41,6 +41,7 @@ struct lstp_ch0_config {
  * @usb:                  Back-pointer to the LSTP USB device.
  * @tx_mutex:             Serializes outbound requests (one in flight per
  *                        channel).
+ * @consecutive_timeouts: Consecutive low-level transfer timeout count.
  * @cfg_lock:             Serializes ch0 descriptor read-modify-write.
  * @resp_buffer_lock:     Bit lock guarding @resp_buf.
  * @irq_buffer_lock:      Bit lock guarding @irq_buf.
@@ -70,6 +71,7 @@ struct lstp_channel_priv {
 	const struct lstp_subsys *subsys;
 	struct lstp_usb *usb;
 	struct mutex tx_mutex; /* serializes outbound requests */
+	unsigned int consecutive_timeouts;
 	struct mutex cfg_lock; /* serializes ch0 descriptor read-modify-write */
 	unsigned long resp_buffer_lock;
 	unsigned long irq_buffer_lock;
@@ -97,6 +99,20 @@ struct lstp_channel_priv {
  */
 static_assert(offsetof(struct lstp_channel_priv, pub) == 0,
 	      "struct lstp_channel must be the first member of struct lstp_channel_priv");
+static_assert(LSTP_RECOVERY_UNRESPONSIVE_CHANNEL_THRESHOLD <= LSTP_MAX_CHANNELS,
+	      "device recovery channel threshold exceeds the channel limit");
+
+bool lstp_auto_bind_spidev = IS_ENABLED(CONFIG_USB_LSTP_SPI_SPIDEV);
+module_param_named(auto_bind_spidev, lstp_auto_bind_spidev, bool, 0444);
+/* clang-format off */
+MODULE_PARM_DESC(auto_bind_spidev, "Auto-create spidev devices on SPI channels without firmware nodes (default: CONFIG_USB_LSTP_SPI_SPIDEV)");
+/* clang-format on */
+
+static bool lstp_enable_recovery = IS_ENABLED(CONFIG_USB_LSTP_RECOVERY);
+module_param_named(enable_recovery, lstp_enable_recovery, bool, 0444);
+/* clang-format off */
+MODULE_PARM_DESC(enable_recovery, "Recover unresponsive LSTP devices (default: CONFIG_USB_LSTP_RECOVERY)");
+/* clang-format on */
 
 /*******************************************************************************
  * Forward declarations
@@ -1417,6 +1433,7 @@ static int lstp_probe(struct usb_interface *intf, const struct usb_device_id *id
 	dev->bulk_out_ep = ep_out->bEndpointAddress;
 	dev->bulk_tx_size = min_t(size_t, usb_endpoint_maxp(ep_out), LSTP_USB_EP_MAX_SIZE);
 	dev->bulk_rx_size = min_t(size_t, usb_endpoint_maxp(ep_in), LSTP_USB_EP_MAX_SIZE);
+	spin_lock_init(&dev->recovery_policy.lock);
 
 	/* Validate minimum size */
 	if (dev->bulk_tx_size < LSTP_USB_EP_MIN_SIZE || dev->bulk_rx_size < LSTP_USB_EP_MIN_SIZE) {
@@ -1478,6 +1495,82 @@ err_teardown:
  ******************************************************************************/
 
 /**
+ * lstp_device_recovery_queued() - Check whether device recovery has started.
+ * @dev: LSTP USB device.
+ *
+ * Return: true when new I/O should stop.
+ */
+static bool lstp_device_recovery_queued(const struct lstp_usb *dev)
+{
+	/* Pairs with smp_store_release() in lstp_record_timeout(). */
+	return lstp_enable_recovery && smp_load_acquire(&dev->recovery_policy.recovery_queued);
+}
+
+/**
+ * lstp_record_response() - Record receipt of an LSTP response.
+ * @ch: LSTP channel whose tx_mutex is held.
+ */
+static void lstp_record_response(struct lstp_channel *ch)
+{
+	if (!lstp_enable_recovery)
+		return;
+
+	struct lstp_channel_priv *priv = to_lstp_priv(ch);
+
+	lockdep_assert_held(&priv->tx_mutex);
+	if (priv->consecutive_timeouts >= LSTP_RECOVERY_CONSECUTIVE_TIMEOUT_THRESHOLD) {
+		struct lstp_recovery_policy *policy = &priv->usb->recovery_policy;
+		unsigned long flags;
+
+		spin_lock_irqsave(&policy->lock, flags);
+		if (!policy->recovery_queued && policy->num_unresponsive_channels)
+			policy->num_unresponsive_channels--;
+		spin_unlock_irqrestore(&policy->lock, flags);
+	}
+
+	if (priv->consecutive_timeouts)
+		priv->consecutive_timeouts = 0;
+}
+
+/**
+ * lstp_record_timeout() - Record an expired LSTP response wait.
+ * @ch: LSTP channel whose tx_mutex is held.
+ */
+static void lstp_record_timeout(struct lstp_channel *ch)
+{
+	if (!lstp_enable_recovery)
+		return;
+
+	struct lstp_channel_priv *priv = to_lstp_priv(ch);
+
+	lockdep_assert_held(&priv->tx_mutex);
+	priv->consecutive_timeouts++;
+	if (priv->consecutive_timeouts == LSTP_RECOVERY_CONSECUTIVE_TIMEOUT_THRESHOLD) {
+		struct lstp_recovery_policy *policy = &priv->usb->recovery_policy;
+		unsigned long flags;
+
+		spin_lock_irqsave(&policy->lock, flags);
+		policy->num_unresponsive_channels++;
+
+		if (policy->recovery_queued ||
+		    policy->num_unresponsive_channels <
+			    LSTP_RECOVERY_UNRESPONSIVE_CHANNEL_THRESHOLD) {
+			spin_unlock_irqrestore(&policy->lock, flags);
+			return;
+		}
+
+		/* Pairs with smp_load_acquire() in lstp_device_recovery_queued(). */
+		smp_store_release(&policy->recovery_queued, true);
+		spin_unlock_irqrestore(&policy->lock, flags);
+
+		dev_err(&priv->usb->intf->dev,
+			"%s: Multiple channels unresponsive; starting automatic device recovery\n",
+			__func__);
+		usb_queue_reset_device(priv->usb->intf);
+	}
+}
+
+/**
  * lstp_signal_disconnect() - Signal all channels that the device is disconnected.
  * @dev: LSTP USB device structure
  */
@@ -1530,11 +1623,12 @@ static inline bool lstp_ch_got_response(struct lstp_channel *ch)
  * lstp_ch_should_wake() - wait_event condition for lstp_request_xfer().
  * @ch: LSTP channel to check
  *
- * Return: true if the waiter should wake (response received or device disconnected).
+ * Return: true if the waiter should wake because a response arrived or I/O stopped.
  */
 static inline bool lstp_ch_should_wake(struct lstp_channel *ch)
 {
-	return lstp_ch_got_response(ch) || lstp_channel_disconnected(ch);
+	return lstp_ch_got_response(ch) || lstp_channel_disconnected(ch) ||
+	       lstp_device_recovery_queued(to_lstp_priv(ch)->usb);
 }
 
 /*******************************************************************************
@@ -1740,7 +1834,7 @@ void lstp_send_irq_resp(struct lstp_channel *ch, u8 status)
 	if (!ch)
 		return;
 	priv = to_lstp_priv(ch);
-	if (!priv->usb || !priv->usb->udev)
+	if (!priv->usb || !priv->usb->udev || lstp_channel_disconnected(ch))
 		return;
 
 	/*
@@ -1872,6 +1966,9 @@ static void lstp_rx_retry_work(struct work_struct *work)
 	int last_err = READ_ONCE(rxr->last_err);
 	int ret;
 
+	if (lstp_device_recovery_queued(dev))
+		return;
+
 	if (last_err == -EPIPE) {
 		ret = usb_clear_halt(dev->udev, usb_rcvbulkpipe(dev->udev, dev->bulk_in_ep));
 		if (ret)
@@ -1991,19 +2088,18 @@ bool lstp_channel_disconnected(const struct lstp_channel *ch)
  * @len:     Payload length in bytes
  *
  * Fire-and-forget bulk-out send. Serializes on the per-channel TX
- * mutex across header build and USB submission, and checks
- * lstp_channel_disconnected() under that lock so the test and the
- * actual usb_bulk_msg() submission live on the same side of the lock.
+ * mutex across header build and USB submission, and rejects new I/O
+ * after disconnect or once device recovery has started.
  * Pairs with the lstp_drain_inflight() teardown barrier so no caller
  * is using the channel's TX buffer when devres unwinds it on interface
  * unbind.
  *
  * Context: Process context. May sleep.
  *
- * Return: 0 on success; -ENODEV if @ch is not initialized for I/O or
- *         the channel is disconnected; -EINVAL if @payload is NULL with
- *         @len > 0; -EMSGSIZE if @len exceeds the TX buffer; otherwise
- *         the errno from usb_bulk_msg().
+ * Return: 0 on success; -ENODEV if @ch is not initialized or available
+ *         for I/O; -EINVAL if @payload is NULL with @len > 0; -EMSGSIZE
+ *         if @len exceeds the TX buffer; otherwise the errno from
+ *         usb_bulk_msg().
  */
 int lstp_send(struct lstp_channel *ch, u8 cmd, const void *payload, size_t len)
 {
@@ -2024,7 +2120,7 @@ int lstp_send(struct lstp_channel *ch, u8 cmd, const void *payload, size_t len)
 		return -EMSGSIZE;
 
 	guard(lstp_channel)(ch);
-	if (lstp_channel_disconnected(ch))
+	if (lstp_channel_disconnected(ch) || lstp_device_recovery_queued(priv->usb))
 		return -ENODEV;
 
 	tx_pkt = (struct lstp_packet *)priv->tx_buf;
@@ -2162,7 +2258,7 @@ static int lstp_request_xfer(struct lstp_channel *ch, u8 cmd, u16 req_len, void 
 			   msecs_to_jiffies(LSTP_USB_RESPONSE_TIMEOUT_MS));
 
 	if (!lstp_ch_got_response(ch)) {
-		if (lstp_channel_disconnected(ch)) {
+		if (lstp_channel_disconnected(ch) || lstp_device_recovery_queued(priv->usb)) {
 			/*
 			 * usb_kill_urb() blocks until the URB is retired. A
 			 * synchronous accessor can reach here holding a lock that
@@ -2176,12 +2272,14 @@ static int lstp_request_xfer(struct lstp_channel *ch, u8 cmd, u16 req_len, void 
 			/* Live timeout: reclaim the URB so tx_buf can be reused. */
 			usb_kill_urb(priv->bulk_tx_urb);
 			ret = -ETIMEDOUT;
+			lstp_record_timeout(ch);
 		}
 		dev_err_ratelimited(ch->dev, "%s: ch_%d: No response (%pe)\n", __func__, ch->ch_id,
 				    ERR_PTR(ret));
 		goto out_release;
 	}
 
+	lstp_record_response(ch);
 	ret = lstp_validate_resp(priv->usb, rx_pkt, wire_min, lstp_status);
 	if (ret)
 		goto out_release;
@@ -2351,7 +2449,7 @@ int lstp_requestv(struct lstp_channel *ch, u8 cmd, const struct kvec *vecs, size
 		return -EMSGSIZE;
 
 	guard(lstp_channel)(ch);
-	if (lstp_channel_disconnected(ch))
+	if (lstp_channel_disconnected(ch) || lstp_device_recovery_queued(priv->usb))
 		return -ENODEV;
 
 	tx_pkt = (struct lstp_packet *)priv->tx_buf;
@@ -2452,12 +2550,6 @@ static void __exit lstp_module_exit(void)
 
 module_init(lstp_module_init);
 module_exit(lstp_module_exit);
-
-bool lstp_auto_bind_spidev = IS_ENABLED(CONFIG_USB_LSTP_SPI_SPIDEV);
-module_param_named(auto_bind_spidev, lstp_auto_bind_spidev, bool, 0444);
-/* clang-format off */
-MODULE_PARM_DESC(auto_bind_spidev, "Auto-create spidev devices on SPI channels without firmware nodes (default: CONFIG_USB_LSTP_SPI_SPIDEV)");
-/* clang-format on */
 
 MODULE_DESCRIPTION("LSTP USB device driver");
 MODULE_LICENSE("GPL");
