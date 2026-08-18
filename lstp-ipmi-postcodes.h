@@ -109,10 +109,10 @@ static ssize_t lstp_ipmi_postcodes_read(struct file *file, char __user *buf, siz
 	struct lstp_ipmi_postcodes *post = lstp_ipmi_postcodes_to_ctx(file);
 	u8 tmp_buf[LSTP_IPMI_POST_CODE_SIZE];
 	unsigned long flags;
-	unsigned int copied;
-	ssize_t ret;
 
 	if (kfifo_is_empty(&post->fifo)) {
+		ssize_t ret;
+
 		if (file->f_flags & O_NONBLOCK)
 			return -EAGAIN;
 		ret = wait_event_interruptible(post->wait_queue,
@@ -130,7 +130,8 @@ static ssize_t lstp_ipmi_postcodes_read(struct file *file, char __user *buf, siz
 	 * on page fault).
 	 */
 	spin_lock_irqsave(&post->lock, flags);
-	copied = kfifo_out(&post->fifo, tmp_buf, min_t(size_t, count, LSTP_IPMI_POST_CODE_SIZE));
+	unsigned int copied =
+		kfifo_out(&post->fifo, tmp_buf, min_t(size_t, count, LSTP_IPMI_POST_CODE_SIZE));
 	spin_unlock_irqrestore(&post->lock, flags);
 
 	if (copied == 0)
@@ -195,11 +196,10 @@ static inline int lstp_ipmi_postcodes_init(struct lstp_ipmi_postcodes *post, str
 					   void (*parent_get)(void *parent),
 					   void (*parent_put)(void *parent))
 {
-	int ret;
-
 	memset(post, 0, sizeof(*post));
 
-	ret = kfifo_alloc(&post->fifo, LSTP_IPMI_POST_BUFFER_SIZE, GFP_KERNEL);
+	int ret = kfifo_alloc(&post->fifo, LSTP_IPMI_POST_BUFFER_SIZE, GFP_KERNEL);
+
 	if (ret)
 		return ret;
 
@@ -316,7 +316,6 @@ static inline void lstp_ipmi_postcodes_send(struct lstp_ipmi_postcodes *post, co
 					    u16 len)
 {
 	unsigned long flags;
-	unsigned int rc;
 
 	if (!post->initialized)
 		return;
@@ -330,7 +329,8 @@ static inline void lstp_ipmi_postcodes_send(struct lstp_ipmi_postcodes *post, co
 	if ((LSTP_IPMI_POST_BUFFER_SIZE - kfifo_len(&post->fifo)) < LSTP_IPMI_POST_CODE_SIZE)
 		kfifo_reset(&post->fifo);
 
-	rc = kfifo_in(&post->fifo, &payload[LSTP_IPMI_POST_CODE_OFFSET], LSTP_IPMI_POST_CODE_SIZE);
+	unsigned int rc = kfifo_in(&post->fifo, &payload[LSTP_IPMI_POST_CODE_OFFSET],
+				   LSTP_IPMI_POST_CODE_SIZE);
 	if (rc != LSTP_IPMI_POST_CODE_SIZE) {
 		kfifo_reset(&post->fifo);
 		spin_unlock_irqrestore(&post->lock, flags);

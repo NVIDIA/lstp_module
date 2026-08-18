@@ -135,15 +135,14 @@ static int lstp_alloc_minor(struct lstp_channel *ch)
  */
 static struct lstp_channel *lstp_get_by_minor(unsigned int minor)
 {
-	struct lstp_uart_ctx *ctx;
-	struct lstp_channel *ch;
-
 	guard(mutex)(&lstp_minors_lock);
-	ch = idr_find(&lstp_minors, minor);
+	struct lstp_channel *ch = idr_find(&lstp_minors, minor);
+
 	if (!ch)
 		return NULL;
 
-	ctx = ch->priv;
+	struct lstp_uart_ctx *ctx = ch->priv;
+
 	if (!ctx || lstp_channel_disconnected(ch))
 		return NULL;
 
@@ -240,19 +239,16 @@ static tcflag_t lstp_build_iflag(const struct lstp_uart_config *cfg)
 static int lstp_uart_parse_config(struct lstp_uart_ctx *ctx, struct lstp_channel *ch,
 				  const struct lstp_uart_config *cfg)
 {
+	static const char parity_chars[] = "NOEMS";
+	u8 parity = LSTP_UART_CFG_PARITY(cfg->parity_flow);
+
 	ctx->hw_cflag = lstp_build_cflag(cfg);
 	ctx->hw_iflag = lstp_build_iflag(cfg);
 
-	{
-		static const char parity_ch[] = "NOEMS";
-		u8 p = LSTP_UART_CFG_PARITY(cfg->parity_flow);
-
-		dev_info(ch->dev, "%s: ch_%d: %u baud, %u%c%c, parity %u, flow %u\n", __func__,
-			 ch->ch_id, le32_to_cpu(cfg->speed), cfg->data_bits,
-			 cfg->stop_bits == 2 ? '2' : '1',
-			 p < sizeof(parity_ch) - 1 ? parity_ch[p] : '?', p,
-			 LSTP_UART_CFG_FLOW(cfg->parity_flow));
-	}
+	dev_info(ch->dev, "%s: ch_%d: %u baud, %u%c%c, parity %u, flow %u\n", __func__, ch->ch_id,
+		 le32_to_cpu(cfg->speed), cfg->data_bits, cfg->stop_bits == 2 ? '2' : '1',
+		 parity < sizeof(parity_chars) - 1 ? parity_chars[parity] : '?', parity,
+		 LSTP_UART_CFG_FLOW(cfg->parity_flow));
 
 	return 0;
 }
@@ -294,7 +290,6 @@ static void lstp_uart_write_work(struct work_struct *work)
 {
 	struct lstp_uart_ctx *ctx = container_of(work, struct lstp_uart_ctx, write_work);
 	size_t len;
-	int ret;
 
 	scoped_guard(spinlock_irqsave, &ctx->write_lock) {
 		len = ctx->coal_len;
@@ -308,7 +303,7 @@ static void lstp_uart_write_work(struct work_struct *work)
 
 	tty_port_tty_wakeup(&ctx->port);
 
-	ret = lstp_uart_send_with_retry(ctx, LSTP_UART_CMD_WRITE, ctx->tx_snapshot, len);
+	int ret = lstp_uart_send_with_retry(ctx, LSTP_UART_CMD_WRITE, ctx->tx_snapshot, len);
 
 	scoped_guard(spinlock_irqsave, &ctx->write_lock) {
 		ctx->tx_in_flight = false;
@@ -344,7 +339,6 @@ static void lstp_uart_irq_callback(struct lstp_channel *ch, struct lstp_packet *
 	bool tx_overrun = cmd & LSTP_UART_TAG_TX_OVERRUN;
 	size_t need_room = rx_len + (have_break ? 1 : 0);
 	u8 status = LSTP_SUCCESS;
-	size_t room;
 
 	if ((cmd & LSTP_UART_CMD_MASK) != LSTP_UART_CMD_WRITE) {
 		dev_warn_ratelimited(ch->dev, "%s: ch_%d: unexpected UART command 0x%02x\n",
@@ -353,7 +347,8 @@ static void lstp_uart_irq_callback(struct lstp_channel *ch, struct lstp_packet *
 		return;
 	}
 
-	room = tty_buffer_request_room(&ctx->port, need_room);
+	size_t room = tty_buffer_request_room(&ctx->port, need_room);
+
 	if (room < need_room) {
 		ctx->iocount.buf_overrun++;
 		status = LSTP_NACK;
@@ -434,14 +429,13 @@ static const struct tty_port_operations lstp_port_ops = {
 static int lstp_tty_install(struct tty_driver *driver, struct tty_struct *tty)
 {
 	struct lstp_channel *ch = lstp_get_by_minor(tty->index);
-	struct lstp_uart_ctx *ctx;
-	int ret;
 
 	if (!ch)
 		return -ENODEV;
 
-	ctx = ch->priv;
-	ret = tty_standard_install(driver, tty);
+	struct lstp_uart_ctx *ctx = ch->priv;
+	int ret = tty_standard_install(driver, tty);
+
 	if (ret) {
 		tty_port_put(&ctx->port);
 		return ret;
@@ -475,7 +469,6 @@ static ssize_t lstp_tty_write(struct tty_struct *tty, const unsigned char *buf, 
 {
 	struct lstp_channel *ch = tty->driver_data;
 	struct lstp_uart_ctx *ctx = ch->priv;
-	size_t room;
 
 	if (!count)
 		return 0;
@@ -485,7 +478,8 @@ static ssize_t lstp_tty_write(struct tty_struct *tty, const unsigned char *buf, 
 	if (lstp_channel_disconnected(ch))
 		return -EIO;
 
-	room = ctx->max_payload - ctx->coal_len;
+	size_t room = ctx->max_payload - ctx->coal_len;
+
 	if (!room)
 		return 0;
 
@@ -514,13 +508,14 @@ static unsigned int lstp_tty_chars_in_buffer(struct tty_struct *tty)
 {
 	struct lstp_channel *ch = tty->driver_data;
 	struct lstp_uart_ctx *ctx = ch->priv;
-	unsigned int count;
 
 	guard(spinlock_irqsave)(&ctx->write_lock);
 
 	if (lstp_channel_disconnected(ch))
 		return 0;
-	count = ctx->coal_len;
+
+	unsigned int count = ctx->coal_len;
+
 	if (ctx->tx_in_flight)
 		count += ctx->tx_inflight_len;
 	return count;
@@ -616,16 +611,14 @@ static void lstp_uart_port_put(void *data)
  */
 static int lstp_uart_init(struct lstp_channel *ch, const struct lstp_channel_init_info *info)
 {
-	struct lstp_uart_ctx *ctx;
-	int ret;
-
 	if (info->config_len < sizeof(struct lstp_uart_config)) {
 		dev_err(ch->dev, "%s: ch_%d: UART config too short: %zu < %zu\n", __func__,
 			ch->ch_id, info->config_len, sizeof(struct lstp_uart_config));
 		return -EINVAL;
 	}
 
-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	struct lstp_uart_ctx *ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+
 	if (!ctx)
 		return -ENOMEM;
 
@@ -635,7 +628,8 @@ static int lstp_uart_init(struct lstp_channel *ch, const struct lstp_channel_ini
 	ctx->max_payload = ch->max_tx_payload;
 	spin_lock_init(&ctx->write_lock);
 
-	ret = devm_add_action_or_reset(ch->dev, lstp_uart_port_put, &ctx->port);
+	int ret = devm_add_action_or_reset(ch->dev, lstp_uart_port_put, &ctx->port);
+
 	if (ret)
 		return ret;
 
@@ -677,9 +671,9 @@ static int lstp_uart_init(struct lstp_channel *ch, const struct lstp_channel_ini
 static int lstp_uart_start(struct lstp_channel *ch)
 {
 	struct lstp_uart_ctx *ctx = ch->priv;
-	struct device *tty_dev;
+	struct device *tty_dev =
+		tty_port_register_device(&ctx->port, lstp_tty_driver, ctx->minor, ch->dev);
 
-	tty_dev = tty_port_register_device(&ctx->port, lstp_tty_driver, ctx->minor, ch->dev);
 	if (IS_ERR(tty_dev)) {
 		dev_err(ch->dev, "%s: ch_%d: Failed to register TTY (%pe)\n", __func__, ch->ch_id,
 			tty_dev);
@@ -705,9 +699,8 @@ static int lstp_uart_start(struct lstp_channel *ch)
 static void lstp_uart_stop(struct lstp_channel *ch)
 {
 	struct lstp_uart_ctx *ctx = ch->priv;
-	struct tty_struct *tty;
+	struct tty_struct *tty = tty_port_tty_get(&ctx->port);
 
-	tty = tty_port_tty_get(&ctx->port);
 	if (tty) {
 		/*
 		 * Synchronously quiesces the tty: blocks new userspace writes,
@@ -728,8 +721,6 @@ static void lstp_uart_stop(struct lstp_channel *ch)
 
 static int __init lstp_uart_driver_init(void)
 {
-	int ret;
-
 	lstp_tty_driver =
 		tty_alloc_driver(LSTP_UART_MINORS, TTY_DRIVER_REAL_RAW | TTY_DRIVER_DYNAMIC_DEV);
 	if (IS_ERR(lstp_tty_driver))
@@ -746,7 +737,8 @@ static int __init lstp_uart_driver_init(void)
 	lstp_tty_driver->init_termios.c_cflag = B115200 | CS8 | CREAD | HUPCL | CLOCAL;
 	tty_set_operations(lstp_tty_driver, &lstp_ops);
 
-	ret = tty_register_driver(lstp_tty_driver);
+	int ret = tty_register_driver(lstp_tty_driver);
+
 	if (ret) {
 		tty_driver_kref_put(lstp_tty_driver);
 		return ret;

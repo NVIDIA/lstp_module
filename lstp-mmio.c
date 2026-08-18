@@ -115,13 +115,10 @@ static int lstp_mmio_open(struct inode *inode, struct file *file)
 static ssize_t lstp_mmio_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 {
 	struct lstp_mmio_ctx *ctx = lstp_mmio_file_ctx(file);
-	struct lstp_channel *ch;
-	struct lstp_mmio_read_req req;
 	loff_t caller_offset = *ppos;
 	size_t done = 0;
-	ssize_t ret;
+	ssize_t ret = lstp_mmio_validate_range(caller_offset, count);
 
-	ret = lstp_mmio_validate_range(caller_offset, count);
 	if (ret)
 		return ret;
 
@@ -131,7 +128,8 @@ static ssize_t lstp_mmio_read(struct file *file, char __user *buf, size_t count,
 		goto out_unlock;
 	}
 
-	ch = ctx->ch;
+	struct lstp_channel *ch = ctx->ch;
+	struct lstp_mmio_read_req req;
 
 	/* Probe enforces bulk_rx_size >= LSTP_USB_EP_MIN_SIZE; anchor the fixed request here. */
 	BUILD_BUG_ON(sizeof(struct lstp_header) + sizeof(req) > LSTP_USB_EP_MIN_SIZE);
@@ -188,13 +186,10 @@ static ssize_t lstp_mmio_write(struct file *file, const char __user *buf, size_t
 			       loff_t *ppos)
 {
 	struct lstp_mmio_ctx *ctx = lstp_mmio_file_ctx(file);
-	struct lstp_mmio_write_req *req;
-	struct lstp_channel *ch;
 	loff_t caller_offset = *ppos;
 	size_t done = 0;
-	ssize_t ret;
+	ssize_t ret = lstp_mmio_validate_range(caller_offset, count);
 
-	ret = lstp_mmio_validate_range(caller_offset, count);
 	if (ret)
 		return ret;
 
@@ -204,8 +199,8 @@ static ssize_t lstp_mmio_write(struct file *file, const char __user *buf, size_t
 		goto out_unlock;
 	}
 
-	ch = ctx->ch;
-	req = (struct lstp_mmio_write_req *)ctx->xfer_buf;
+	struct lstp_channel *ch = ctx->ch;
+	struct lstp_mmio_write_req *req = (struct lstp_mmio_write_req *)ctx->xfer_buf;
 
 	/* Probe enforces bulk_tx_size >= LSTP_USB_EP_MIN_SIZE; anchor the fixed request here. */
 	BUILD_BUG_ON(sizeof(struct lstp_header) + sizeof(*req) > LSTP_USB_EP_MIN_SIZE);
@@ -275,10 +270,8 @@ static const struct file_operations lstp_mmio_fops = {
 
 static int lstp_mmio_init(struct lstp_channel *ch, const struct lstp_channel_init_info *info)
 {
-	struct lstp_mmio_ctx *ctx;
-	int ret;
+	struct lstp_mmio_ctx *ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 
-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
 		return -ENOMEM;
 
@@ -287,7 +280,8 @@ static int lstp_mmio_init(struct lstp_channel *ch, const struct lstp_channel_ini
 	ctx->ida_id = -1;
 	mutex_init(&ctx->lock);
 
-	ret = devm_add_action_or_reset(ch->dev, lstp_mmio_ctx_put_cb, ctx);
+	int ret = devm_add_action_or_reset(ch->dev, lstp_mmio_ctx_put_cb, ctx);
+
 	if (ret)
 		return ret;
 
@@ -327,14 +321,14 @@ static void lstp_mmio_deregister(void *data)
 static int lstp_mmio_start(struct lstp_channel *ch)
 {
 	struct lstp_mmio_ctx *ctx = ch->priv;
-	int ret;
 
 	if (!ctx) {
 		dev_err(ch->dev, "%s: ch_%d: MMIO context not initialized\n", __func__, ch->ch_id);
 		return -EINVAL;
 	}
 
-	ret = misc_register(&ctx->miscdev);
+	int ret = misc_register(&ctx->miscdev);
+
 	if (ret) {
 		dev_err(ch->dev, "%s: ch_%d: Could not register miscdevice (%pe)\n", __func__,
 			ch->ch_id, ERR_PTR(ret));

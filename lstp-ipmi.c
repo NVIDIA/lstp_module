@@ -263,7 +263,6 @@ static ssize_t lstp_ipmi_read(struct file *file, char __user *buf, size_t count,
 	struct ipmi_lstp_msg msg;
 	unsigned long flags;
 	unsigned int len = 0;
-	int ret;
 
 	/*
 	 * Drain into a stack-local @msg under @ctx->lock, then copy_to_user
@@ -277,7 +276,8 @@ static ssize_t lstp_ipmi_read(struct file *file, char __user *buf, size_t count,
 				return -ENODEV;
 			if (file->f_flags & O_NONBLOCK)
 				return -EAGAIN;
-			ret = wait_event_interruptible(ctx->req_wq, lstp_ipmi_readable(ctx));
+			int ret = wait_event_interruptible(ctx->req_wq, lstp_ipmi_readable(ctx));
+
 			if (ret)
 				return ret;
 		}
@@ -313,7 +313,6 @@ static ssize_t lstp_ipmi_write(struct file *file, const char __user *buf, size_t
 			       loff_t *ppos)
 {
 	struct lstp_ipmi_ctx *ctx = to_ctx(file);
-	struct lstp_channel *ch;
 	struct ipmi_lstp_msg msg;
 	ssize_t ret;
 
@@ -351,7 +350,7 @@ static ssize_t lstp_ipmi_write(struct file *file, const char __user *buf, size_t
 		goto out_unlock;
 	}
 
-	ch = ctx->ch;
+	struct lstp_channel *ch = ctx->ch;
 
 	ret = lstp_send(ch, LSTP_IPMI_CMD_MESSAGE, msg.payload, msg.header.len);
 	if (ret)
@@ -485,7 +484,6 @@ static void lstp_ipmi_irq_callback(struct lstp_channel *ch, struct lstp_packet *
 	u16 rx_len = le16_to_cpu(pkt->hdr.length);
 	struct ipmi_lstp_msg msg;
 	unsigned long flags;
-	unsigned int msg_size;
 	unsigned int dropped = 0;
 
 	if (rx_len < IPMI_MIN_MSG_LEN || rx_len > IPMI_LSTP_PAYLOAD_MAX) {
@@ -502,7 +500,8 @@ static void lstp_ipmi_irq_callback(struct lstp_channel *ch, struct lstp_packet *
 	if (!kfifo_initialized(&ctx->fifo))
 		return;
 
-	msg_size = sizeof(msg.header) + rx_len;
+	unsigned int msg_size = sizeof(msg.header) + rx_len;
+
 	msg.header.len = rx_len;
 	memcpy(msg.payload, pkt->payload, rx_len);
 
@@ -559,11 +558,8 @@ static void lstp_ipmi_irq_callback(struct lstp_channel *ch, struct lstp_packet *
  */
 static int lstp_ipmi_init(struct lstp_channel *ch, const struct lstp_channel_init_info *info)
 {
-	int ret;
-	struct lstp_ipmi_ctx *ctx;
-	const char *label;
+	struct lstp_ipmi_ctx *ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 
-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
 		return -ENOMEM;
 
@@ -575,7 +571,8 @@ static int lstp_ipmi_init(struct lstp_channel *ch, const struct lstp_channel_ini
 	mutex_init(&ctx->tx_mutex);
 	init_waitqueue_head(&ctx->req_wq);
 
-	ret = devm_add_action_or_reset(ch->dev, lstp_ipmi_ctx_put_cb, ctx);
+	int ret = devm_add_action_or_reset(ch->dev, lstp_ipmi_ctx_put_cb, ctx);
+
 	if (ret)
 		return ret;
 
@@ -586,6 +583,8 @@ static int lstp_ipmi_init(struct lstp_channel *ch, const struct lstp_channel_ini
 		return ret;
 
 	/* Get device name from firmware node label (DT or ACPI) or generate one */
+	const char *label;
+
 	if (ctx->ch->fwnode && !fwnode_property_read_string(ctx->ch->fwnode, "label", &label)) {
 		ctx->miscdev.name = kstrdup(label, GFP_KERNEL);
 	} else {
@@ -628,14 +627,14 @@ static int lstp_ipmi_init(struct lstp_channel *ch, const struct lstp_channel_ini
 static int lstp_ipmi_start(struct lstp_channel *ch)
 {
 	struct lstp_ipmi_ctx *ctx = (struct lstp_ipmi_ctx *)ch->priv;
-	int ret;
 
 	if (!ctx) {
 		dev_err(ch->dev, "%s: ch_%d: IPMI context not initialized\n", __func__, ch->ch_id);
 		return -EINVAL;
 	}
 
-	ret = misc_register(&ctx->miscdev);
+	int ret = misc_register(&ctx->miscdev);
+
 	if (ret) {
 		dev_err(ch->dev, "%s: ch_%d: Could not register miscdevice (%pe)\n", __func__,
 			ch->ch_id, ERR_PTR(ret));

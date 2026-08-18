@@ -92,7 +92,6 @@ static int lstp_spi_do_transfer(struct lstp_channel *ch, struct spi_transfer *xf
 				u8 cs_flags)
 {
 	struct lstp_spi_priv *priv = ch->priv;
-	u8 cmd;
 	int ret;
 
 	if (xfer->word_delay.value)
@@ -115,16 +114,18 @@ static int lstp_spi_do_transfer(struct lstp_channel *ch, struct spi_transfer *xf
 	}
 
 	if (xfer->tx_buf && xfer->rx_buf) {
-		cmd = LSTP_SPI_CMD_WRITE_READ | cs_bits | cs_flags;
+		u8 cmd = LSTP_SPI_CMD_WRITE_READ | cs_bits | cs_flags;
+
 		ret = lstp_request(ch, cmd, xfer->tx_buf, xfer->len, xfer->rx_buf, xfer->len, NULL,
 				   NULL);
 	} else if (xfer->tx_buf) {
-		cmd = LSTP_SPI_CMD_WRITE | cs_bits | cs_flags;
+		u8 cmd = LSTP_SPI_CMD_WRITE | cs_bits | cs_flags;
+
 		ret = lstp_request(ch, cmd, xfer->tx_buf, xfer->len, NULL, 0, NULL, NULL);
 	} else if (xfer->rx_buf) {
 		struct lstp_spi_read_req req = { .len = cpu_to_le32(xfer->len) };
+		u8 cmd = LSTP_SPI_CMD_READ | cs_bits | cs_flags;
 
-		cmd = LSTP_SPI_CMD_READ | cs_bits | cs_flags;
 		ret = lstp_request(ch, cmd, &req, sizeof(req), xfer->rx_buf, xfer->len, NULL, NULL);
 	} else {
 		return -EINVAL;
@@ -170,7 +171,6 @@ static int lstp_spi_transfer_one_message(struct spi_controller *ctrl, struct spi
 	struct lstp_channel *ch = spi_controller_get_devdata(ctrl);
 	struct spi_transfer *xfer;
 	u8 chip_select = spi_get_chipselect(mesg->spi, 0);
-	u8 cs_bits;
 	int ret = 0;
 	bool cs_active = false;
 
@@ -180,7 +180,8 @@ static int lstp_spi_transfer_one_message(struct spi_controller *ctrl, struct spi
 		ret = -EINVAL;
 		goto finalize;
 	}
-	cs_bits = lstp_spi_cs_map[chip_select];
+
+	u8 cs_bits = lstp_spi_cs_map[chip_select];
 
 	list_for_each_entry(xfer, &mesg->transfers, transfer_list) {
 		u8 cs_flags = 0;
@@ -248,10 +249,9 @@ static int lstp_spi_set_cs_timing(struct spi_device *spi)
  */
 static size_t lstp_spi_max_xfer_size(struct spi_device *spi)
 {
-	struct lstp_channel *ch;
-
 	if (spi) {
-		ch = spi_controller_get_devdata(spi->controller);
+		struct lstp_channel *ch = spi_controller_get_devdata(spi->controller);
+
 		return min(ch->max_tx_payload, ch->max_rx_payload);
 	}
 
@@ -273,15 +273,14 @@ static size_t lstp_spi_max_xfer_size(struct spi_device *spi)
 static void lstp_spi_create_spidev(struct spi_controller *ctrl, struct lstp_channel *ch)
 {
 	struct lstp_spi_priv *priv = ch->priv;
-	u8 cs;
-	struct spi_board_info info;
 
-	for (cs = 0; cs < ctrl->num_chipselect; cs++) {
-		info = (struct spi_board_info){
+	for (u8 cs = 0; cs < ctrl->num_chipselect; cs++) {
+		struct spi_board_info info = {
 			.max_speed_hz = priv->current_speed_hz,
 			.mode = SPI_MODE_0,
 			.chip_select = cs,
 		};
+
 		strscpy(info.modalias, "spidev", sizeof(info.modalias));
 
 		if (!spi_new_device(ctrl, &info)) {
@@ -306,18 +305,18 @@ static void lstp_spi_create_spidev(struct spi_controller *ctrl, struct lstp_chan
  */
 static int lstp_spi_init(struct lstp_channel *ch, const struct lstp_channel_init_info *info)
 {
-	struct lstp_spi_priv *priv;
-	struct spi_controller *ctrl;
 	const struct lstp_spi_config *config = info->config_len >= sizeof(*config) ? info->config :
 										     NULL;
 	u8 num_devices;
 	u32 speed_hz;
 
-	priv = devm_kzalloc(ch->dev, sizeof(*priv), GFP_KERNEL);
+	struct lstp_spi_priv *priv = devm_kzalloc(ch->dev, sizeof(*priv), GFP_KERNEL);
+
 	if (!priv)
 		return -ENOMEM;
 
-	ctrl = devm_spi_alloc_host(ch->dev, 0);
+	struct spi_controller *ctrl = devm_spi_alloc_host(ch->dev, 0);
+
 	if (!ctrl)
 		return -ENOMEM;
 
@@ -378,9 +377,7 @@ static int lstp_spi_init(struct lstp_channel *ch, const struct lstp_channel_init
  */
 static int lstp_spi_start(struct lstp_channel *ch)
 {
-	int ret;
 	struct lstp_spi_priv *priv = ch->priv;
-	struct spi_controller *ctrl;
 
 	if (!priv || !priv->ctrl) {
 		dev_err(ch->dev, "%s: ch_%d: SPI controller not initialized\n", __func__,
@@ -388,9 +385,10 @@ static int lstp_spi_start(struct lstp_channel *ch)
 		return -EINVAL;
 	}
 
-	ctrl = priv->ctrl;
+	struct spi_controller *ctrl = priv->ctrl;
 
-	ret = devm_spi_register_controller(ch->dev, ctrl);
+	int ret = devm_spi_register_controller(ch->dev, ctrl);
+
 	if (ret) {
 		dev_err(ch->dev, "%s: ch_%d: Could not register SPI controller (%pe)\n", __func__,
 			ch->ch_id, ERR_PTR(ret));

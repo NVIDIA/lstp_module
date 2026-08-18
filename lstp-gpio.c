@@ -193,6 +193,9 @@ struct lstp_gpio_led {
  */
 static int lstp_gpio_read_direction(struct lstp_gpio_priv *priv, unsigned int pin, u8 *direction)
 {
+	if (pin >= priv->npins)
+		return -EINVAL;
+
 	struct lstp_channel *ch = priv->ch;
 	struct lstp_ch0_read_resp *resp __free(kfree) = NULL;
 	u16 pin_offset = sizeof(struct lstp_gpio_config) + pin * sizeof(struct lstp_gpio_pin);
@@ -200,12 +203,8 @@ static int lstp_gpio_read_direction(struct lstp_gpio_priv *priv, unsigned int pi
 		     offsetof(struct lstp_gpio_pin_config, direction);
 	size_t actual;
 	int lstp_status;
-	int ret;
-
-	if (pin >= priv->npins)
-		return -EINVAL;
-
-	ret = lstp_ch0_read_config(ch, offset, sizeof(*direction), &resp, &actual, &lstp_status);
+	int ret =
+		lstp_ch0_read_config(ch, offset, sizeof(*direction), &resp, &actual, &lstp_status);
 	if (lstp_status == LSTP_ERROR || lstp_status == LSTP_NOT_SUPP) {
 		/*
 		 * TODO: Legacy support - remove this at some point
@@ -242,10 +241,9 @@ static int lstp_gpio_get_value(struct gpio_chip *gc, unsigned int pin)
 	struct lstp_channel *ch = priv->ch;
 	struct lstp_gpio_get_value_req req = { .pin = cpu_to_le16(pin) };
 	struct lstp_gpio_get_value_resp resp;
-	int ret;
 
-	ret = lstp_request(ch, LSTP_GPIO_CMD_GET_VALUE, &req, sizeof(req), &resp, sizeof(resp),
-			   NULL, NULL);
+	int ret = lstp_request(ch, LSTP_GPIO_CMD_GET_VALUE, &req, sizeof(req), &resp, sizeof(resp),
+			       NULL, NULL);
 	if (ret) {
 		dev_err(ch->dev, "%s: ch_%d: Could not get value for pin %u (%pe)\n", __func__,
 			ch->ch_id, pin, ERR_PTR(ret));
@@ -276,9 +274,9 @@ static void lstp_gpio_set_value(struct gpio_chip *gc, unsigned int pin, int valu
 		.pin = cpu_to_le16(pin),
 		.value = !!value,
 	};
-	int ret;
 
-	ret = lstp_request(ch, LSTP_GPIO_CMD_SET_VALUE, &req, sizeof(req), NULL, 0, NULL, NULL);
+	int ret = lstp_request(ch, LSTP_GPIO_CMD_SET_VALUE, &req, sizeof(req), NULL, 0, NULL, NULL);
+
 	if (ret)
 		dev_err(ch->dev, "%s: ch_%d: Could not set value %d for pin %u (%pe)\n", __func__,
 			ch->ch_id, value, pin, ERR_PTR(ret));
@@ -317,7 +315,6 @@ static int lstp_gpio_get_multiple(struct gpio_chip *gc, unsigned long *mask, uns
 	int total_pins = bitmap_weight(mask, gc->ngpio);
 	unsigned int bit_off = 0;
 	int pins_sent = 0;
-	int pins_in_pkt;
 	int ret;
 
 	/* Probe enforces bulk_*_size >= LSTP_USB_EP_MIN_SIZE; anchor it here. */
@@ -347,7 +344,7 @@ static int lstp_gpio_get_multiple(struct gpio_chip *gc, unsigned long *mask, uns
 	bitmap_zero(bits, gc->ngpio);
 
 	while (pins_sent < total_pins) {
-		pins_in_pkt = min(max_pins_per_pkt, total_pins - pins_sent);
+		int pins_in_pkt = min(max_pins_per_pkt, total_pins - pins_sent);
 
 		for (int i = 0; i < pins_in_pkt; i++) {
 			bit_off = find_next_bit(mask, gc->ngpio, bit_off);
@@ -409,7 +406,6 @@ static void lstp_gpio_set_multiple(struct gpio_chip *gc, unsigned long *mask, un
 	int total_pins = bitmap_weight(mask, gc->ngpio);
 	unsigned int bit_off = 0;
 	int pins_sent = 0;
-	int pins_in_pkt;
 	int ret = 0;
 
 	/* Probe enforces bulk_tx_size >= LSTP_USB_EP_MIN_SIZE; anchor it here. */
@@ -432,7 +428,7 @@ static void lstp_gpio_set_multiple(struct gpio_chip *gc, unsigned long *mask, un
 	}
 
 	while (pins_sent < total_pins) {
-		pins_in_pkt = min(max_pins_per_pkt, total_pins - pins_sent);
+		int pins_in_pkt = min(max_pins_per_pkt, total_pins - pins_sent);
 
 		for (int i = 0; i < pins_in_pkt; i++) {
 			bit_off = find_next_bit(mask, gc->ngpio, bit_off);
@@ -477,10 +473,9 @@ static int lstp_gpio_get_irq_config(struct lstp_gpio_priv *priv, u16 pin)
 	struct lstp_channel *ch = priv->ch;
 	struct lstp_gpio_get_irq_config_req req = { .pin = cpu_to_le16(pin) };
 	struct lstp_gpio_get_irq_config_resp resp;
-	int ret;
 
-	ret = lstp_request(ch, LSTP_GPIO_CMD_GET_IRQ_CONFIG, &req, sizeof(req), &resp, sizeof(resp),
-			   NULL, NULL);
+	int ret = lstp_request(ch, LSTP_GPIO_CMD_GET_IRQ_CONFIG, &req, sizeof(req), &resp,
+			       sizeof(resp), NULL, NULL);
 	if (ret) {
 		dev_err(ch->dev, "%s: ch_%d: GET_IRQ_CONFIG failed for pin %u (%pe)\n", __func__,
 			ch->ch_id, pin, ERR_PTR(ret));
@@ -505,10 +500,9 @@ static int lstp_gpio_set_irq_config(struct lstp_gpio_priv *priv, u16 pin, u8 irq
 		.pin = cpu_to_le16(pin),
 		.irq_type = irq_type,
 	};
-	int ret;
 
-	ret = lstp_request(ch, LSTP_GPIO_CMD_SET_IRQ_CONFIG, &req, sizeof(req), NULL, 0, NULL,
-			   NULL);
+	int ret = lstp_request(ch, LSTP_GPIO_CMD_SET_IRQ_CONFIG, &req, sizeof(req), NULL, 0, NULL,
+			       NULL);
 	if (ret)
 		dev_err(ch->dev, "%s: ch_%d: SET_IRQ_CONFIG failed for pin %u (%pe)\n", __func__,
 			ch->ch_id, pin, ERR_PTR(ret));
@@ -533,8 +527,6 @@ static int lstp_led_set_pattern(struct lstp_gpio_led *led, u32 repeats,
 	struct lstp_gpio_set_led_pattern_req *req;
 	size_t req_len = struct_size(req, pattern, num_steps);
 	unsigned int max_brightness = led->cdev.max_brightness;
-	int ret;
-	u8 i;
 
 	/* Probe enforces bulk_tx_size >= LSTP_USB_EP_MIN_SIZE; anchor base here. */
 	BUILD_BUG_ON(sizeof(struct lstp_header) + sizeof(*req) > LSTP_USB_EP_MIN_SIZE);
@@ -542,7 +534,7 @@ static int lstp_led_set_pattern(struct lstp_gpio_led *led, u32 repeats,
 	if (led->cdev.flags & LED_UNREGISTERING)
 		return 0;
 
-	for (i = 0; i < num_steps; i++) {
+	for (u8 i = 0; i < num_steps; i++) {
 		if (pattern[i].brightness > max_brightness)
 			return -EINVAL;
 	}
@@ -561,12 +553,13 @@ static int lstp_led_set_pattern(struct lstp_gpio_led *led, u32 repeats,
 	req->pin = cpu_to_le16(led->pin);
 	req->repeats = cpu_to_le32(repeats);
 	req->num_steps = num_steps;
-	for (i = 0; i < num_steps; i++) {
+	for (u8 i = 0; i < num_steps; i++) {
 		req->pattern[i].brightness = (u8)pattern[i].brightness;
 		req->pattern[i].time_ms = cpu_to_le32(pattern[i].delta_t);
 	}
 
-	ret = lstp_request(ch, LSTP_GPIO_CMD_SET_LED_PATTERN, req, req_len, NULL, 0, NULL, NULL);
+	int ret =
+		lstp_request(ch, LSTP_GPIO_CMD_SET_LED_PATTERN, req, req_len, NULL, 0, NULL, NULL);
 	if (ret)
 		dev_err(ch->dev,
 			"%s: ch_%d: SET_LED_PATTERN failed for led '%s' (repeats=%u, num_steps=%u) (%pe)\n",
@@ -593,9 +586,9 @@ static int lstp_led_set_pattern(struct lstp_gpio_led *led, u32 repeats,
 static int lstp_gpio_require_direction(struct lstp_gpio_priv *priv, unsigned int pin, u8 direction)
 {
 	u8 cur_direction;
-	int ret;
 
-	ret = lstp_gpio_read_direction(priv, pin, &cur_direction);
+	int ret = lstp_gpio_read_direction(priv, pin, &cur_direction);
+
 	if (ret)
 		return ret;
 
@@ -617,9 +610,9 @@ static int lstp_gpio_get_direction(struct gpio_chip *gc, unsigned int pin)
 {
 	struct lstp_gpio_priv *priv = gpiochip_get_data(gc);
 	u8 direction;
-	int ret;
 
-	ret = lstp_gpio_read_direction(priv, pin, &direction);
+	int ret = lstp_gpio_read_direction(priv, pin, &direction);
+
 	if (ret)
 		return ret;
 
@@ -656,9 +649,8 @@ static int lstp_gpio_direction_input(struct gpio_chip *gc, unsigned int pin)
 static int lstp_gpio_direction_output(struct gpio_chip *gc, unsigned int pin, int value)
 {
 	struct lstp_gpio_priv *priv = gpiochip_get_data(gc);
-	int ret;
+	int ret = lstp_gpio_require_direction(priv, pin, LSTP_GPIO_OUTPUT);
 
-	ret = lstp_gpio_require_direction(priv, pin, LSTP_GPIO_OUTPUT);
 	if (ret)
 		return ret;
 
@@ -750,14 +742,13 @@ static int lstp_gpio_sync_hw_irq_state(struct lstp_gpio_priv *priv)
 {
 	struct lstp_channel *ch = priv->ch;
 	unsigned int active = 0;
-	unsigned int pin;
-	int ret;
 
-	for (pin = 0; pin < priv->npins; pin++) {
+	for (unsigned int pin = 0; pin < priv->npins; pin++) {
 		if (priv->leds[pin])
 			continue;
 
-		ret = lstp_gpio_get_irq_config(priv, pin);
+		int ret = lstp_gpio_get_irq_config(priv, pin);
+
 		if (ret < 0)
 			return ret;
 		if (ret > LSTP_GPIO_IRQ_MAX)
@@ -834,9 +825,9 @@ static int lstp_gpio_irq_set_type(struct irq_data *d, unsigned int type)
 	struct lstp_gpio_priv *priv = gpiochip_get_data(gc);
 	unsigned int pin = irqd_to_hwirq(d);
 	u8 irq_type;
-	int ret;
 
-	ret = lstp_gpio_linux_irq_to_lstp(type, &irq_type);
+	int ret = lstp_gpio_linux_irq_to_lstp(type, &irq_type);
+
 	if (ret)
 		return ret;
 
@@ -925,9 +916,6 @@ static void lstp_gpio_irq_event_work(struct work_struct *work)
 	struct gpio_chip *gc = &priv->gc;
 	const struct lstp_gpio_irq_event_req *event;
 	const struct lstp_gpio_irq_event_req *end;
-	u16 pin;
-	u8 value;
-	int irq;
 
 	/* Probe enforces bulk_rx_size >= LSTP_USB_EP_MIN_SIZE; anchor base here. */
 	BUILD_BUG_ON(sizeof(struct lstp_header) + sizeof(*event) > LSTP_USB_EP_MIN_SIZE);
@@ -947,14 +935,16 @@ static void lstp_gpio_irq_event_work(struct work_struct *work)
 
 	end = (void *)(batch->payload + batch->payload_len);
 	for (event = (void *)batch->payload; event < end; event++) {
-		pin = le16_to_cpu(event->pin);
+		u16 pin = le16_to_cpu(event->pin);
+
 		if (pin >= priv->npins || priv->leds[pin]) {
 			dev_warn_ratelimited(ch->dev, "%s: ch_%d: IRQ on non-GPIO pin %u\n",
 					     __func__, ch->ch_id, pin);
 			continue;
 		}
 
-		value = event->value;
+		u8 value = event->value;
+
 		dev_dbg(ch->dev, "%s: ch=%d: IRQ event: pin=%u, value=%u\n", __func__, ch->ch_id,
 			pin, value);
 
@@ -970,7 +960,8 @@ static void lstp_gpio_irq_event_work(struct work_struct *work)
 			continue;
 		}
 
-		irq = irq_find_mapping(gc->irq.domain, pin);
+		int irq = irq_find_mapping(gc->irq.domain, pin);
+
 		if (irq) {
 			handle_nested_irq(irq);
 			synchronize_irq(irq);
@@ -998,8 +989,6 @@ out:
 static void lstp_gpio_irq_event(struct lstp_channel *ch, struct lstp_packet *pkt)
 {
 	struct lstp_gpio_priv *priv = ch->priv;
-	struct lstp_gpio_irq_event_work *batch;
-	u16 payload_len;
 
 	if (!priv) {
 		dev_err(ch->dev, "%s: ch_%d: No GPIO private data found in channel\n", __func__,
@@ -1007,7 +996,8 @@ static void lstp_gpio_irq_event(struct lstp_channel *ch, struct lstp_packet *pkt
 		return;
 	}
 
-	payload_len = le16_to_cpu(pkt->hdr.length);
+	u16 payload_len = le16_to_cpu(pkt->hdr.length);
+
 	if (!payload_len)
 		return;
 
@@ -1018,7 +1008,8 @@ static void lstp_gpio_irq_event(struct lstp_channel *ch, struct lstp_packet *pkt
 		return;
 	}
 
-	batch = kzalloc(struct_size(batch, payload, payload_len), GFP_ATOMIC);
+	struct lstp_gpio_irq_event_work *batch =
+		kzalloc(struct_size(batch, payload, payload_len), GFP_ATOMIC);
 	if (!batch)
 		return;
 
@@ -1093,14 +1084,14 @@ static int lstp_led_pattern_set(struct led_classdev *cdev, struct led_pattern *p
 				int repeat)
 {
 	struct lstp_gpio_led *led = container_of(cdev, struct lstp_gpio_led, cdev);
-	u32 mapped_repeat;
 
 	if (len > U8_MAX)
 		return -EMSGSIZE;
 	if (repeat == 0 || repeat < LSTP_LED_LINUX_REPEAT_FOREVER)
 		return -EINVAL;
-	mapped_repeat = (repeat == LSTP_LED_LINUX_REPEAT_FOREVER) ? LSTP_LED_REPEAT_FOREVER :
-								    (u32)repeat;
+
+	u32 mapped_repeat = (repeat == LSTP_LED_LINUX_REPEAT_FOREVER) ? LSTP_LED_REPEAT_FOREVER :
+									(u32)repeat;
 	return lstp_led_set_pattern(led, mapped_repeat, pattern, (u8)len);
 }
 
@@ -1160,9 +1151,7 @@ static bool lstp_gpio_pin_is_led(u8 led_support)
 static void lstp_gpio_clear_led_valid_mask(struct lstp_gpio_priv *priv, unsigned long *valid_mask,
 					   unsigned int ngpios)
 {
-	unsigned int i;
-
-	for (i = 0; i < ngpios; i++) {
+	for (unsigned int i = 0; i < ngpios; i++) {
 		if (priv->leds[i])
 			clear_bit(i, valid_mask);
 	}
@@ -1250,7 +1239,6 @@ static int lstp_gpio_create_irq_chip(struct lstp_gpio_priv *priv)
 	struct device *dev = ch->dev;
 	struct gpio_chip *gc = &priv->gc;
 	struct gpio_irq_chip *girq = &gc->irq;
-	int ret;
 
 	if (!priv->ngpio)
 		return 0;
@@ -1282,7 +1270,8 @@ static int lstp_gpio_create_irq_chip(struct lstp_gpio_priv *priv)
 		return -ENOMEM;
 	}
 
-	ret = devm_add_action_or_reset(dev, lstp_gpio_destroy_wq, priv->wq);
+	int ret = devm_add_action_or_reset(dev, lstp_gpio_destroy_wq, priv->wq);
+
 	if (ret)
 		return ret;
 
@@ -1355,12 +1344,12 @@ static int lstp_gpio_create_led(struct lstp_gpio_priv *priv, u16 pin, const char
 static int lstp_gpio_register_led(struct lstp_gpio_priv *priv, unsigned int pin)
 {
 	struct device *parent = priv->ch->dev;
-	int ret;
 
 	if (pin >= priv->npins || !priv->leds[pin] || priv->leds[pin]->cdev.dev)
 		return 0;
 
-	ret = devm_led_classdev_register(parent, &priv->leds[pin]->cdev);
+	int ret = devm_led_classdev_register(parent, &priv->leds[pin]->cdev);
+
 	if (ret)
 		dev_warn(parent, "%s: ch_%d: Could not register LED '%s', pin %u (%pe)\n", __func__,
 			 priv->ch->ch_id, priv->leds[pin]->cdev.name, pin, ERR_PTR(ret));
@@ -1381,18 +1370,18 @@ static int lstp_gpio_pin_setup_on_entry(struct lstp_channel *ch, unsigned int pi
 {
 	struct lstp_gpio_priv *priv = ctx;
 	const struct lstp_gpio_pin *pin_cfg = entry;
-	char *name;
 	u8 led_support = pin_cfg->config.led_support;
-	int ret;
+	char *name = devm_kzalloc(ch->dev, GPIO_MAX_NAME_SIZE, GFP_KERNEL);
 
-	name = devm_kzalloc(ch->dev, GPIO_MAX_NAME_SIZE, GFP_KERNEL);
 	if (!name)
 		return -ENOMEM;
 	snprintf(name, GPIO_MAX_NAME_SIZE, "%.*s", (int)LSTP_GPIO_PIN_NAME_LEN, pin_cfg->pin_name);
 	priv->pin_names[pin] = name;
 
 	if (lstp_gpio_pin_is_led(led_support)) {
-		ret = lstp_gpio_create_led(priv, pin, name, pin_cfg->config.direction, led_support);
+		int ret = lstp_gpio_create_led(priv, pin, name, pin_cfg->config.direction,
+					       led_support);
+
 		if (ret == -ENOMEM)
 			return ret;
 		if (!ret) {
@@ -1423,8 +1412,6 @@ static int lstp_gpio_pin_setup_on_entry(struct lstp_channel *ch, unsigned int pi
  */
 static int lstp_gpio_init(struct lstp_channel *ch, const struct lstp_channel_init_info *info)
 {
-	int ret;
-	struct lstp_gpio_priv *priv;
 	const struct lstp_gpio_config *config = info->config;
 
 	if (info->config_len < sizeof(*config)) {
@@ -1437,7 +1424,8 @@ static int lstp_gpio_init(struct lstp_channel *ch, const struct lstp_channel_ini
 		return -EINVAL;
 	}
 
-	priv = devm_kzalloc(ch->dev, sizeof(*priv), GFP_KERNEL);
+	struct lstp_gpio_priv *priv = devm_kzalloc(ch->dev, sizeof(*priv), GFP_KERNEL);
+
 	if (!priv)
 		return -ENOMEM;
 
@@ -1462,7 +1450,8 @@ static int lstp_gpio_init(struct lstp_channel *ch, const struct lstp_channel_ini
 		ch->display_name[GPIO_MAX_NAME_SIZE - 1] = '\0';
 	}
 
-	ret = lstp_gpio_create_gpiochip(priv);
+	int ret = lstp_gpio_create_gpiochip(priv);
+
 	if (ret)
 		return ret;
 
@@ -1500,20 +1489,18 @@ static int lstp_gpio_init(struct lstp_channel *ch, const struct lstp_channel_ini
  */
 static int lstp_gpio_start(struct lstp_channel *ch)
 {
-	int ret;
 	struct lstp_gpio_priv *priv = ch->priv;
-	struct gpio_chip *gc;
-	unsigned int pin;
 
 	if (!priv) {
 		dev_err(ch->dev, "%s: ch_%d: GPIO chip not initialized\n", __func__, ch->ch_id);
 		return -EINVAL;
 	}
 
-	gc = &priv->gc;
+	struct gpio_chip *gc = &priv->gc;
 
 	if (priv->ngpio) {
-		ret = lstp_gpio_sync_hw_irq_state(priv);
+		int ret = lstp_gpio_sync_hw_irq_state(priv);
+
 		if (ret)
 			return ret;
 
@@ -1527,7 +1514,7 @@ static int lstp_gpio_start(struct lstp_channel *ch)
 		deprecated_lstp_channel_publish_child_dev(ch, gpio_device_to_device(gc->gpiodev));
 	}
 
-	for (pin = 0; pin < priv->npins; pin++)
+	for (unsigned int pin = 0; pin < priv->npins; pin++)
 		lstp_gpio_register_led(priv, pin);
 
 	/*
@@ -1537,7 +1524,7 @@ static int lstp_gpio_start(struct lstp_channel *ch)
 	 * name every LED, but some target is required: the framework warns when
 	 * a channel exposes no device.
 	 */
-	for (pin = 0; !priv->ngpio && pin < priv->npins; pin++) {
+	for (unsigned int pin = 0; !priv->ngpio && pin < priv->npins; pin++) {
 		if (priv->leds[pin] && priv->leds[pin]->cdev.dev) {
 			deprecated_lstp_channel_publish_child_dev(ch, priv->leds[pin]->cdev.dev);
 			break;

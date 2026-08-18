@@ -218,9 +218,6 @@ static int lstp_validate_rx_pkt(struct lstp_usb *dev, struct lstp_packet *rx_pkt
 				size_t actual_length)
 {
 	struct lstp_header *rx_hdr = &rx_pkt->hdr;
-	size_t claimed_payload_len;
-	size_t max_payload_len;
-	u8 ch_id;
 
 	/* Validate header size */
 	if (actual_length < sizeof(struct lstp_header)) {
@@ -230,16 +227,16 @@ static int lstp_validate_rx_pkt(struct lstp_usb *dev, struct lstp_packet *rx_pkt
 	}
 
 	/* Validate channel ID */
-	ch_id = rx_hdr->ch_id;
+	u8 ch_id = rx_hdr->ch_id;
+
 	if (ch_id > dev->max_ch_id) {
 		dev_err(&dev->intf->dev, "%s: Invalid channel ID (got %u, max %u)\n", __func__,
 			ch_id, dev->max_ch_id);
 		return -EIO;
 	}
 
-	claimed_payload_len = le16_to_cpu(rx_hdr->length);
-	max_payload_len = dev->bulk_rx_size - sizeof(struct lstp_header);
-
+	size_t claimed_payload_len = le16_to_cpu(rx_hdr->length);
+	size_t max_payload_len = dev->bulk_rx_size - sizeof(struct lstp_header);
 	/* Overflow protection: validate payload length against buffer capacity */
 	/* TODO: remove/change these checks when we implement the multi-packet support */
 	if (claimed_payload_len > max_payload_len) {
@@ -279,13 +276,12 @@ static int lstp_validate_rx_pkt(struct lstp_usb *dev, struct lstp_packet *rx_pkt
 static int lstp_validate_resp(struct lstp_usb *dev, struct lstp_packet *rx_pkt,
 			      size_t min_payload_len, int *lstp_status)
 {
-	int ret;
 	struct lstp_header *rx_hdr = &rx_pkt->hdr;
-	size_t payload_len;
 	u8 ch_id = rx_hdr->ch_id;
 
 	/* Validate LSTP status */
-	ret = lstp_status_to_errno(GET_BIT_0_6(rx_hdr->status));
+	int ret = lstp_status_to_errno(GET_BIT_0_6(rx_hdr->status));
+
 	if (ret) {
 		if (lstp_status)
 			*lstp_status = GET_BIT_0_6(rx_hdr->status);
@@ -295,7 +291,8 @@ static int lstp_validate_resp(struct lstp_usb *dev, struct lstp_packet *rx_pkt,
 	}
 
 	/* Validate payload length meets minimum */
-	payload_len = le16_to_cpu(rx_hdr->length);
+	size_t payload_len = le16_to_cpu(rx_hdr->length);
+
 	if (payload_len < min_payload_len) {
 		dev_err(&dev->intf->dev,
 			"%s: ch_%u: Payload too short (need at least %zu, got %zu)\n", __func__,
@@ -337,30 +334,25 @@ static int lstp_validate_resp(struct lstp_usb *dev, struct lstp_packet *rx_pkt,
 int lstp_ch0_read_config(struct lstp_channel *ch, u16 offset, u16 length,
 			 struct lstp_ch0_read_resp **resp_out, size_t *len_out, int *lstp_status)
 {
-	struct lstp_channel *ch0;
-	struct lstp_channel_priv *priv;
-	size_t max_payload_len, actual, need;
-	u16 max_config_len, config_len;
-	struct lstp_ch0_read_req req;
 	struct lstp_ch0_read_resp *resp __free(kfree) = NULL;
 	int request_status = LSTP_NO_RESPONSE_STATUS;
-	int ret;
 
 	if (lstp_status)
 		*lstp_status = LSTP_NO_RESPONSE_STATUS;
 	if (!ch)
 		return -ENODEV;
-	priv = to_lstp_priv(ch);
+	struct lstp_channel_priv *priv = to_lstp_priv(ch);
+
 	if (!priv->usb || !priv->usb->channels[0])
 		return -ENODEV;
 	if (!resp_out || !len_out)
 		return -EINVAL;
 
-	ch0 = priv->usb->channels[0];
-	max_payload_len = ch0->max_rx_payload;
-	max_config_len = max_payload_len - offsetof(struct lstp_ch0_read_resp, ch_config);
+	struct lstp_channel *ch0 = priv->usb->channels[0];
+	size_t max_payload_len = ch0->max_rx_payload;
+	u16 max_config_len = max_payload_len - offsetof(struct lstp_ch0_read_resp, ch_config);
+	u16 config_len = length;
 
-	config_len = length;
 	if (length == LSTP_READ_CONFIG_MAX)
 		config_len = max_config_len;
 	else if (length > max_config_len)
@@ -370,14 +362,15 @@ int lstp_ch0_read_config(struct lstp_channel *ch, u16 offset, u16 length,
 	if (!resp)
 		return -ENOMEM;
 
-	req = (struct lstp_ch0_read_req){
+	struct lstp_ch0_read_req req = {
 		.ch_id = ch->ch_id,
 		.offset = cpu_to_le16(offset),
 		.length = cpu_to_le16(config_len),
 	};
 
-	ret = lstp_request(ch0, LSTP_CH0_CMD_READ_CONFIG, &req, sizeof(req), resp, max_payload_len,
-			   &actual, &request_status);
+	size_t actual;
+	int ret = lstp_request(ch0, LSTP_CH0_CMD_READ_CONFIG, &req, sizeof(req), resp,
+			       max_payload_len, &actual, &request_status);
 	if (request_status == LSTP_ERROR && offset == 0 && length == LSTP_READ_CONFIG_MAX) {
 		/*
 		 * TODO: Legacy support - remove this at some point
@@ -400,7 +393,8 @@ int lstp_ch0_read_config(struct lstp_channel *ch, u16 offset, u16 length,
 		return ret;
 	}
 
-	need = sizeof(*resp);
+	size_t need = sizeof(*resp);
+
 	if (length != LSTP_READ_CONFIG_MAX)
 		need += length;
 	if (actual < need) {
@@ -432,35 +426,36 @@ int lstp_read_config_table(struct lstp_channel *ch, size_t config_head_size,
 			   size_t config_entry_size, unsigned int total_entries,
 			   lstp_config_entry_fn entry_fn, void *entry_ctx)
 {
-	unsigned int max_entries, n_chunks, chunk, start_entry, n_entries, entry;
-	size_t avail, max_entry_bytes, offset, length;
-	int ret;
-
 	if (!total_entries)
 		return 0;
 
-	avail = ch->max_rx_payload - sizeof(struct lstp_ch0_read_resp);
+	size_t avail = ch->max_rx_payload - sizeof(struct lstp_ch0_read_resp);
+
 	if (!entry_fn || !config_entry_size || config_head_size > avail)
 		return -EINVAL;
 
 	/* Conservative cap: one response must hold the read head plus its entries. */
-	max_entry_bytes = avail - config_head_size;
-	max_entries = max_entry_bytes / config_entry_size; /* max entries per chunk */
+	size_t max_entry_bytes = avail - config_head_size;
+	unsigned int max_entries = max_entry_bytes / config_entry_size; /* max entries per chunk */
+
 	if (!max_entries)
 		return -ENOSPC;
 
-	n_chunks = DIV_ROUND_UP(total_entries, max_entries);
-	for (chunk = 0; chunk < n_chunks; chunk++) {
-		struct lstp_ch0_read_resp *resp __free(kfree) = NULL;
-		size_t resp_len;
+	unsigned int n_chunks = DIV_ROUND_UP(total_entries, max_entries);
 
-		start_entry = chunk * max_entries;
-		n_entries = min(total_entries - start_entry, max_entries);
-		offset = config_head_size + (size_t)start_entry * config_entry_size;
+	for (unsigned int chunk = 0; chunk < n_chunks; chunk++) {
+		struct lstp_ch0_read_resp *resp __free(kfree) = NULL;
+		unsigned int start_entry = chunk * max_entries;
+		unsigned int n_entries = min(total_entries - start_entry, max_entries);
+		size_t offset = config_head_size + (size_t)start_entry * config_entry_size;
+		size_t length;
+
 		if (check_mul_overflow(n_entries, config_entry_size, &length))
 			return -EINVAL;
 
-		ret = lstp_ch0_read_config(ch, offset, length, &resp, &resp_len, NULL);
+		size_t resp_len;
+		int ret = lstp_ch0_read_config(ch, offset, length, &resp, &resp_len, NULL);
+
 		if (ret) {
 			dev_err(ch->dev,
 				"%s: ch_%d: config chunk %u (entries %u-%u) failed (%pe)\n",
@@ -469,9 +464,9 @@ int lstp_read_config_table(struct lstp_channel *ch, size_t config_head_size,
 			return ret;
 		}
 
-		for (entry = 0; entry < n_entries; entry++) {
-			ret = entry_fn(ch, start_entry + entry,
-				       resp->ch_config + entry * config_entry_size, entry_ctx);
+		for (unsigned int entry = 0; entry < n_entries; entry++) {
+			int ret = entry_fn(ch, start_entry + entry,
+					   resp->ch_config + entry * config_entry_size, entry_ctx);
 			if (ret)
 				return ret;
 		}
@@ -493,27 +488,23 @@ int lstp_read_config_table(struct lstp_channel *ch, size_t config_head_size,
  */
 static int lstp_ch0_read_desc(struct lstp_channel *ch, struct lstp_ch_desc *desc)
 {
-	struct lstp_channel_priv *priv;
-	struct lstp_channel *ch0;
-	struct lstp_ch0_read_req req;
-	int ret;
-
 	if (!ch)
 		return -ENODEV;
-	priv = to_lstp_priv(ch);
+	struct lstp_channel_priv *priv = to_lstp_priv(ch);
+
 	if (!priv->usb || !priv->usb->channels[0])
 		return -ENODEV;
-	ch0 = priv->usb->channels[0];
+	struct lstp_channel *ch0 = priv->usb->channels[0];
 
-	req = (struct lstp_ch0_read_req){
+	struct lstp_ch0_read_req req = {
 		.ch_id = ch->ch_id,
 		.offset = cpu_to_le16(0),
 		.length = cpu_to_le16(0),
 	};
 
 	/* Fixed read: firmware may append a config trailer; keep only the desc head. */
-	ret = lstp_request(ch0, LSTP_CH0_CMD_READ_CONFIG, &req, sizeof(req), desc, sizeof(*desc),
-			   NULL, NULL);
+	int ret = lstp_request(ch0, LSTP_CH0_CMD_READ_CONFIG, &req, sizeof(req), desc,
+			       sizeof(*desc), NULL, NULL);
 	if (ret)
 		dev_err(ch->dev, "%s: ch_%d: READ_CONFIG failed (%pe)\n", __func__, ch->ch_id,
 			ERR_PTR(ret));
@@ -539,26 +530,23 @@ static int __lstp_ch0_write_config(struct lstp_channel *ch, u16 offset,
 				   const struct lstp_ch_desc *desc, const void *config,
 				   u16 config_len)
 {
-	struct lstp_channel_priv *priv;
-	struct lstp_channel *ch0;
-	struct lstp_ch0_write_req *req __free(kfree) = NULL;
-	size_t req_len;
-	int ret;
-
 	if (!ch || !desc)
 		return -ENODEV;
-	priv = to_lstp_priv(ch);
+	struct lstp_channel_priv *priv = to_lstp_priv(ch);
+
 	if (!priv->usb || !priv->usb->channels[0])
 		return -ENODEV;
 	if (config_len && !config)
 		return -EINVAL;
 
-	ch0 = priv->usb->channels[0];
+	struct lstp_channel *ch0 = priv->usb->channels[0];
+	size_t req_len;
+
 	if (check_add_overflow(offsetof(struct lstp_ch0_write_req, ch_config), config_len,
 			       &req_len))
 		return -EINVAL;
 
-	req = kmalloc(req_len, GFP_KERNEL);
+	struct lstp_ch0_write_req *req __free(kfree) = kmalloc(req_len, GFP_KERNEL);
 	if (!req)
 		return -ENOMEM;
 
@@ -568,7 +556,8 @@ static int __lstp_ch0_write_config(struct lstp_channel *ch, u16 offset,
 	if (config_len)
 		memcpy(req->ch_config, config, config_len);
 
-	ret = lstp_request(ch0, LSTP_CH0_CMD_WRITE_CONFIG, req, req_len, NULL, 0, NULL, NULL);
+	int ret = lstp_request(ch0, LSTP_CH0_CMD_WRITE_CONFIG, req, req_len, NULL, 0, NULL, NULL);
+
 	if (ret)
 		dev_warn_ratelimited(ch->dev,
 				     "%s: ch_%d: WRITE_CONFIG failed (%pe). Config locked?\n",
@@ -593,14 +582,14 @@ static int __lstp_ch0_write_config(struct lstp_channel *ch, u16 offset,
 static int lstp_ch0_set_enable(struct lstp_channel *ch, bool enable)
 {
 	struct lstp_ch_desc desc;
-	int ret;
 
 	if (!ch)
 		return -ENODEV;
 
 	guard(mutex)(&to_lstp_priv(ch)->cfg_lock);
 
-	ret = lstp_ch0_read_desc(ch, &desc);
+	int ret = lstp_ch0_read_desc(ch, &desc);
+
 	if (ret)
 		return ret;
 
@@ -705,9 +694,7 @@ static void lstp_put_fwnode(void *data)
  */
 static struct lstp_channel *lstp_sysfs_get_channel(struct kobject *kobj)
 {
-	struct lstp_channel_priv *priv;
-
-	priv = container_of(kobj, struct lstp_channel_priv, kobj);
+	struct lstp_channel_priv *priv = container_of(kobj, struct lstp_channel_priv, kobj);
 
 	if (!priv->usb)
 		return ERR_PTR(-ENODEV);
@@ -746,20 +733,18 @@ static ssize_t lstp_name_show(struct kobject *kobj, struct kobj_attribute *attr,
 static ssize_t lstp_channel_enable_show(struct kobject *kobj, struct kobj_attribute *attr,
 					char *buf)
 {
-	struct lstp_channel *ch;
-	struct lstp_ch_desc desc;
-	u8 enable_bit;
-	int ret;
+	struct lstp_channel *ch = lstp_sysfs_get_channel(kobj);
 
-	ch = lstp_sysfs_get_channel(kobj);
 	if (IS_ERR(ch))
 		return PTR_ERR(ch);
 
-	ret = lstp_ch0_read_desc(ch, &desc);
+	struct lstp_ch_desc desc;
+	int ret = lstp_ch0_read_desc(ch, &desc);
+
 	if (ret)
 		return ret;
 
-	enable_bit = (desc.ch_flags & LSTP_CH_FLAG_ENABLE) ? 1 : 0;
+	u8 enable_bit = (desc.ch_flags & LSTP_CH_FLAG_ENABLE) ? 1 : 0;
 
 	return sysfs_emit(buf, "%u\n", enable_bit);
 }
@@ -776,15 +761,14 @@ static ssize_t lstp_channel_enable_show(struct kobject *kobj, struct kobj_attrib
 static ssize_t lstp_channel_enable_store(struct kobject *kobj, struct kobj_attribute *attr,
 					 const char *buf, size_t count)
 {
-	struct lstp_channel *ch;
-	unsigned int enable;
-	int ret;
+	struct lstp_channel *ch = lstp_sysfs_get_channel(kobj);
 
-	ch = lstp_sysfs_get_channel(kobj);
 	if (IS_ERR(ch))
 		return PTR_ERR(ch);
 
-	ret = kstrtouint(buf, 0, &enable);
+	unsigned int enable;
+	int ret = kstrtouint(buf, 0, &enable);
+
 	if (ret)
 		return ret;
 
@@ -810,9 +794,8 @@ static ssize_t lstp_channel_enable_store(struct kobject *kobj, struct kobj_attri
  */
 static ssize_t lstp_channel_name_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	struct lstp_channel *ch;
+	struct lstp_channel *ch = lstp_sysfs_get_channel(kobj);
 
-	ch = lstp_sysfs_get_channel(kobj);
 	if (IS_ERR(ch))
 		return PTR_ERR(ch);
 
@@ -833,10 +816,10 @@ static ssize_t lstp_channel_name_show(struct kobject *kobj, struct kobj_attribut
 static int lstp_create_sysfs_hierarchy(struct lstp_usb *dev)
 {
 	struct device *parent_dev = &dev->intf->dev;
-	int ret;
 
 	/* Create lstp directory (name attribute provided by lstp_ktype) */
-	ret = kobject_init_and_add(&dev->lstp_kobj, &lstp_ktype, &parent_dev->kobj, "lstp");
+	int ret = kobject_init_and_add(&dev->lstp_kobj, &lstp_ktype, &parent_dev->kobj, "lstp");
+
 	if (ret) {
 		kobject_put(&dev->lstp_kobj);
 		return ret;
@@ -880,13 +863,13 @@ static int lstp_channel_link_device(struct lstp_channel *ch)
 {
 	struct lstp_channel_priv *priv = to_lstp_priv(ch);
 	struct device *parent_dev = ch->dev;
-	int ret;
 
 	if (WARN(!priv->child_dev, "lstp: ch_%d (%s): child_dev not set\n", ch->ch_id,
 		 priv->subsys ? priv->subsys->name : "?"))
 		return 0;
 
-	ret = sysfs_create_link(&priv->kobj, &priv->child_dev->kobj, "device");
+	int ret = sysfs_create_link(&priv->kobj, &priv->child_dev->kobj, "device");
+
 	if (ret) {
 		dev_err(parent_dev, "%s: ch_%d: Failed to create device symlink (%pe)\n", __func__,
 			ch->ch_id, ERR_PTR(ret));
@@ -917,10 +900,9 @@ static int lstp_create_channel_sysfs(struct lstp_channel *ch)
 {
 	struct lstp_channel_priv *priv = to_lstp_priv(ch);
 	struct device *dev = ch->dev;
-	int ret;
 
-	ret = kobject_init_and_add(&priv->kobj, &lstp_channel_ktype, priv->usb->channel_kobj, "%d",
-				   ch->ch_id);
+	int ret = kobject_init_and_add(&priv->kobj, &lstp_channel_ktype, priv->usb->channel_kobj,
+				       "%d", ch->ch_id);
 	if (ret) {
 		dev_err(dev, "%s: Failed to create sysfs for ch_%d (%pe)\n", __func__, ch->ch_id,
 			ERR_PTR(ret));
@@ -1052,7 +1034,6 @@ static int lstp_init_channel_fwnode(struct lstp_channel *ch, const char *compati
 static int lstp_alloc_channel_bufs(struct lstp_channel *ch)
 {
 	struct lstp_channel_priv *priv = to_lstp_priv(ch);
-	int ret;
 
 	priv->resp_buf = devm_kzalloc(ch->dev, priv->usb->bulk_rx_size, GFP_KERNEL);
 	if (!priv->resp_buf)
@@ -1070,8 +1051,8 @@ static int lstp_alloc_channel_bufs(struct lstp_channel *ch)
 		priv->bulk_tx_resp_urb = usb_alloc_urb(0, GFP_KERNEL);
 		if (!priv->bulk_tx_resp_urb)
 			return -ENOMEM;
-		ret = devm_add_action_or_reset(ch->dev, lstp_release_urb_slot,
-					       &priv->bulk_tx_resp_urb);
+		int ret = devm_add_action_or_reset(ch->dev, lstp_release_urb_slot,
+						   &priv->bulk_tx_resp_urb);
 		if (ret)
 			return ret;
 	}
@@ -1088,13 +1069,11 @@ static int lstp_alloc_channel_bufs(struct lstp_channel *ch)
  */
 static struct lstp_channel *lstp_create_channel(struct lstp_usb *dev, u8 ch_id)
 {
-	struct lstp_channel_priv *priv;
-	struct lstp_channel *ch;
+	struct lstp_channel_priv *priv = devm_kzalloc(&dev->intf->dev, sizeof(*priv), GFP_KERNEL);
 
-	priv = devm_kzalloc(&dev->intf->dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return NULL;
-	ch = &priv->pub;
+	struct lstp_channel *ch = &priv->pub;
 
 	priv->tx_buf = devm_kzalloc(&dev->intf->dev, dev->bulk_tx_size, GFP_KERNEL);
 	if (!priv->tx_buf)
@@ -1130,25 +1109,24 @@ static struct lstp_channel *lstp_create_channel(struct lstp_usb *dev, u8 ch_id)
 static int lstp_ch0_init(struct lstp_usb *dev)
 {
 	struct lstp_ch0_read_resp *resp __free(kfree) = NULL;
-	const struct lstp_ch0_config *config;
-	struct lstp_channel *ch0;
-	struct lstp_channel_priv *priv0;
-	size_t actual;
-	int ret;
 
 	/* Create CH_0 and get READ request */
-	ch0 = lstp_create_channel(dev, 0);
+	struct lstp_channel *ch0 = lstp_create_channel(dev, 0);
+
 	if (!ch0) {
 		dev_err(&dev->intf->dev, "%s: Could not allocate channel 0\n", __func__);
 		return -ENOMEM;
 	}
-	priv0 = to_lstp_priv(ch0);
+	struct lstp_channel_priv *priv0 = to_lstp_priv(ch0);
+
 	priv0->ch_type = LSTP_CHANNEL_TYPE_MGMT;
 	priv0->resp_buf = devm_kzalloc(&dev->intf->dev, dev->bulk_rx_size, GFP_KERNEL);
 	if (!priv0->resp_buf)
 		return -ENOMEM;
 
-	ret = lstp_ch0_read_config(ch0, 0, LSTP_READ_CONFIG_MAX, &resp, &actual, NULL);
+	size_t actual;
+	int ret = lstp_ch0_read_config(ch0, 0, LSTP_READ_CONFIG_MAX, &resp, &actual, NULL);
+
 	if (ret)
 		return ret;
 
@@ -1158,7 +1136,7 @@ static int lstp_ch0_init(struct lstp_usb *dev)
 			actual, sizeof(*resp) + sizeof(struct lstp_ch0_config));
 		return -EIO;
 	}
-	config = (const struct lstp_ch0_config *)resp->ch_config;
+	const struct lstp_ch0_config *config = (const struct lstp_ch0_config *)resp->ch_config;
 
 	/* Parse READ response for CH0 */
 	if (resp->desc.ch_type != LSTP_CHANNEL_TYPE_MGMT) {
@@ -1221,7 +1199,6 @@ static void lstp_set_display_name(struct lstp_channel *ch, const char *ch_name, 
 {
 	struct lstp_channel_priv *priv = to_lstp_priv(ch);
 	size_t name_len = strnlen(ch_name, ch_name_len);
-	const char *tag;
 
 	if (name_len) {
 		snprintf(ch->display_name, sizeof(ch->display_name), "%s_%.*s",
@@ -1229,8 +1206,9 @@ static void lstp_set_display_name(struct lstp_channel *ch, const char *ch_name, 
 		return;
 	}
 
-	tag = (priv->ch_type < ARRAY_SIZE(lstp_ch_type_tags)) ? lstp_ch_type_tags[priv->ch_type] :
-								NULL;
+	const char *tag = (priv->ch_type < ARRAY_SIZE(lstp_ch_type_tags)) ?
+				  lstp_ch_type_tags[priv->ch_type] :
+				  NULL;
 	if (!tag)
 		tag = "UNKNOWN";
 
@@ -1253,18 +1231,16 @@ static void lstp_set_display_name(struct lstp_channel *ch, const char *ch_name, 
 static int lstp_init_subsys_channel(struct lstp_usb *dev, u8 ch_id)
 {
 	struct lstp_ch0_read_resp *resp __free(kfree) = NULL;
-	struct lstp_channel_init_info info;
-	struct lstp_channel_priv *priv;
-	struct lstp_channel *ch;
-	size_t resp_len;
-	int ret;
 
-	ch = lstp_create_channel(dev, ch_id);
+	struct lstp_channel *ch = lstp_create_channel(dev, ch_id);
+
 	if (!ch)
 		return -ENOMEM;
-	priv = to_lstp_priv(ch);
+	struct lstp_channel_priv *priv = to_lstp_priv(ch);
 
-	ret = lstp_ch0_read_config(ch, 0, LSTP_READ_CONFIG_MAX, &resp, &resp_len, NULL);
+	size_t resp_len;
+	int ret = lstp_ch0_read_config(ch, 0, LSTP_READ_CONFIG_MAX, &resp, &resp_len, NULL);
+
 	if (ret)
 		return ret;
 
@@ -1286,7 +1262,7 @@ static int lstp_init_subsys_channel(struct lstp_usb *dev, u8 ch_id)
 	if (ret)
 		goto err_clear_subsys;
 
-	info = (struct lstp_channel_init_info){
+	struct lstp_channel_init_info info = {
 		.config = resp->ch_config,
 		.config_len = resp_len - sizeof(*resp),
 	};
@@ -1314,14 +1290,12 @@ err_clear_subsys:
  */
 static int lstp_init_channels(struct lstp_usb *dev)
 {
-	int ret;
-	int ch_id;
+	int ret = lstp_ch0_init(dev);
 
-	ret = lstp_ch0_init(dev);
 	if (ret)
 		return ret;
 
-	for (ch_id = 1; ch_id <= dev->max_ch_id; ch_id++) {
+	for (int ch_id = 1; ch_id <= dev->max_ch_id; ch_id++) {
 		ret = lstp_init_subsys_channel(dev, ch_id);
 		if (ret) {
 			dev_err(&dev->intf->dev,
@@ -1346,21 +1320,19 @@ static int lstp_init_channels(struct lstp_usb *dev)
 static int lstp_start_channels(struct lstp_usb *dev)
 {
 	int started_count = 0;
-	int ret;
-	int i;
-	struct lstp_channel *ch;
 
-	for (i = 1; i < LSTP_MAX_CHANNELS; i++) {
+	for (int i = 1; i < LSTP_MAX_CHANNELS; i++) {
+		struct lstp_channel *ch = dev->channels[i];
 		struct lstp_channel_priv *priv;
 
-		ch = dev->channels[i];
 		if (!ch)
 			continue;
 		priv = to_lstp_priv(ch);
 		if (!priv->subsys)
 			continue;
 
-		ret = priv->subsys->channel_start(ch);
+		int ret = priv->subsys->channel_start(ch);
+
 		if (ret) {
 			dev_err(&dev->intf->dev, "%s: ch_%d: Channel failed to start. (%pe)\n",
 				__func__, i, ERR_PTR(ret));
@@ -1406,17 +1378,16 @@ static int lstp_start_channels(struct lstp_usb *dev)
 static int lstp_probe(struct usb_interface *intf, const struct usb_device_id *id)
 {
 	struct usb_device *udev = usb_get_dev(interface_to_usbdev(intf));
+	struct lstp_usb *dev = devm_kzalloc(&intf->dev, sizeof(*dev), GFP_KERNEL);
 	struct usb_endpoint_descriptor *ep_in, *ep_out;
-	struct lstp_usb *dev;
-	int ret;
 
-	dev = devm_kzalloc(&intf->dev, sizeof(*dev), GFP_KERNEL);
 	if (!dev) {
 		usb_put_dev(udev);
 		return -ENOMEM;
 	}
 
-	ret = devm_add_action_or_reset(&intf->dev, lstp_put_usb_dev, udev);
+	int ret = devm_add_action_or_reset(&intf->dev, lstp_put_usb_dev, udev);
+
 	if (ret)
 		return ret;
 
@@ -1577,11 +1548,9 @@ static void lstp_record_timeout(struct lstp_channel *ch)
 static void lstp_signal_disconnect(struct lstp_usb *dev)
 {
 	for (int i = 0; i < LSTP_MAX_CHANNELS; i++) {
-		struct lstp_channel_priv *priv;
-
 		if (!dev->channels[i])
 			continue;
-		priv = to_lstp_priv(dev->channels[i]);
+		struct lstp_channel_priv *priv = to_lstp_priv(dev->channels[i]);
 		/*
 		 * Pairs with smp_load_acquire() in lstp_channel_disconnected().
 		 * Ensures the flag is visible to the waiter before wake_up_all().
@@ -1659,11 +1628,10 @@ static void lstp_stop_channels(struct lstp_usb *dev)
 {
 	for (int i = LSTP_MAX_CHANNELS - 1; i >= 1; i--) {
 		struct lstp_channel *ch = dev->channels[i];
-		struct lstp_channel_priv *priv;
 
 		if (!ch)
 			continue;
-		priv = to_lstp_priv(ch);
+		struct lstp_channel_priv *priv = to_lstp_priv(ch);
 
 		if (priv->started && priv->subsys && priv->subsys->channel_stop)
 			priv->subsys->channel_stop(ch);
@@ -1682,11 +1650,10 @@ static void lstp_stop_tx(struct lstp_usb *dev)
 {
 	for (int i = 0; i < LSTP_MAX_CHANNELS; i++) {
 		struct lstp_channel *ch = dev->channels[i];
-		struct lstp_channel_priv *priv;
 
 		if (!ch)
 			continue;
-		priv = to_lstp_priv(ch);
+		struct lstp_channel_priv *priv = to_lstp_priv(ch);
 
 		usb_poison_urb(priv->bulk_tx_urb);
 		usb_poison_urb(priv->bulk_tx_resp_urb);
@@ -1713,11 +1680,11 @@ static void lstp_drain_inflight(struct lstp_usb *dev)
 {
 	for (int i = 0; i < LSTP_MAX_CHANNELS; i++) {
 		struct lstp_channel *ch = dev->channels[i];
-		struct lstp_channel_priv *priv;
 
 		if (!ch)
 			continue;
-		priv = to_lstp_priv(ch);
+		struct lstp_channel_priv *priv = to_lstp_priv(ch);
+
 		mutex_lock(&priv->tx_mutex);
 		mutex_unlock(&priv->tx_mutex);
 	}
@@ -1827,13 +1794,10 @@ static void lstp_usb_resp_tx_callback(struct urb *urb)
  */
 void lstp_send_irq_resp(struct lstp_channel *ch, u8 status)
 {
-	struct lstp_channel_priv *priv;
-	struct lstp_packet *tx_pkt;
-	int ret;
-
 	if (!ch)
 		return;
-	priv = to_lstp_priv(ch);
+	struct lstp_channel_priv *priv = to_lstp_priv(ch);
+
 	if (!priv->usb || !priv->usb->udev || lstp_channel_disconnected(ch))
 		return;
 
@@ -1852,7 +1816,8 @@ void lstp_send_irq_resp(struct lstp_channel *ch, u8 status)
 		return;
 	}
 
-	tx_pkt = (struct lstp_packet *)priv->tx_resp_buf;
+	struct lstp_packet *tx_pkt = (struct lstp_packet *)priv->tx_resp_buf;
+
 	tx_pkt->hdr.ch_id = ch->ch_id;
 	tx_pkt->hdr.length = cpu_to_le16(0);
 	tx_pkt->hdr.status = SET_U8_BYTE(status, 1);
@@ -1861,7 +1826,8 @@ void lstp_send_irq_resp(struct lstp_channel *ch, u8 status)
 			  usb_sndbulkpipe(priv->usb->udev, priv->usb->bulk_out_ep), tx_pkt,
 			  sizeof(struct lstp_header), lstp_usb_resp_tx_callback, ch);
 
-	ret = usb_submit_urb(priv->bulk_tx_resp_urb, GFP_ATOMIC);
+	int ret = usb_submit_urb(priv->bulk_tx_resp_urb, GFP_ATOMIC);
+
 	if (ret) {
 		clear_bit(LSTP_BUFFER_LOCK_BIT, &priv->irq_resp_buffer_lock);
 		dev_err_ratelimited(ch->dev, "%s: ch_%d: Failed to submit TX URB (%pe)\n", __func__,
@@ -1964,19 +1930,20 @@ static void lstp_rx_retry_work(struct work_struct *work)
 	struct lstp_rx_retry *rxr = container_of(to_delayed_work(work), struct lstp_rx_retry, work);
 	struct lstp_usb *dev = container_of(rxr, struct lstp_usb, bulk_rx_retry);
 	int last_err = READ_ONCE(rxr->last_err);
-	int ret;
 
 	if (lstp_device_recovery_queued(dev))
 		return;
 
 	if (last_err == -EPIPE) {
-		ret = usb_clear_halt(dev->udev, usb_rcvbulkpipe(dev->udev, dev->bulk_in_ep));
+		int ret = usb_clear_halt(dev->udev, usb_rcvbulkpipe(dev->udev, dev->bulk_in_ep));
+
 		if (ret)
 			dev_warn(&dev->intf->dev, "%s: usb_clear_halt failed (%pe)\n", __func__,
 				 ERR_PTR(ret));
 	}
 
-	ret = usb_submit_urb(dev->bulk_rx_urb, GFP_KERNEL);
+	int ret = usb_submit_urb(dev->bulk_rx_urb, GFP_KERNEL);
+
 	if (ret == 0) {
 		if (rxr->failures)
 			dev_info(&dev->intf->dev, "%s: RX URB resubmitted after %u failure(s)\n",
@@ -2024,13 +1991,12 @@ static void lstp_usb_rx_callback(struct urb *urb)
 	/* Get channel - ch_id already bound checked by lstp_validate_rx_pkt() */
 	u8 ch_id = rx_pkt->hdr.ch_id;
 	struct lstp_channel *ch = dev->channels[ch_id];
-	struct lstp_channel_priv *priv;
 
 	if (!ch) {
 		dev_err(&dev->intf->dev, "%s: ch_%d: Channel not registered\n", __func__, ch_id);
 		goto resubmit;
 	}
-	priv = to_lstp_priv(ch);
+	struct lstp_channel_priv *priv = to_lstp_priv(ch);
 
 	bool in_service = smp_load_acquire(&priv->started); /* pairs w/ start_channels */
 
@@ -2103,13 +2069,12 @@ bool lstp_channel_disconnected(const struct lstp_channel *ch)
  */
 int lstp_send(struct lstp_channel *ch, u8 cmd, const void *payload, size_t len)
 {
-	struct lstp_channel_priv *priv;
-	struct lstp_packet *tx_pkt;
 	size_t total;
 
 	if (!ch)
 		return -ENODEV;
-	priv = to_lstp_priv(ch);
+	struct lstp_channel_priv *priv = to_lstp_priv(ch);
+
 	if (!priv->usb || !priv->tx_buf)
 		return -ENODEV;
 
@@ -2123,7 +2088,8 @@ int lstp_send(struct lstp_channel *ch, u8 cmd, const void *payload, size_t len)
 	if (lstp_channel_disconnected(ch) || lstp_device_recovery_queued(priv->usb))
 		return -ENODEV;
 
-	tx_pkt = (struct lstp_packet *)priv->tx_buf;
+	struct lstp_packet *tx_pkt = (struct lstp_packet *)priv->tx_buf;
+
 	tx_pkt->hdr.ch_id = ch->ch_id;
 	tx_pkt->hdr.cmd = SET_U8_BYTE(cmd, 0); /* bit 7 = 0 for request */
 	tx_pkt->hdr.length = cpu_to_le16(len);
@@ -2214,8 +2180,6 @@ static int lstp_request_xfer(struct lstp_channel *ch, u8 cmd, u16 req_len, void 
 	 */
 	u16 wire_min = resp_len ? LSTP_ANY_RX_LEN : (u16)resp_cap;
 	size_t to_copy = 0;
-	size_t actual;
-	int ret;
 
 	/* Try to claim rx buffer - if already in use, that's a bug */
 	if (test_and_set_bit(LSTP_BUFFER_LOCK_BIT, &priv->resp_buffer_lock)) {
@@ -2242,7 +2206,8 @@ static int lstp_request_xfer(struct lstp_channel *ch, u8 cmd, u16 req_len, void 
 	/* Pairs with smp_store_release()/smp_load_acquire() on rx_ready. */
 	WRITE_ONCE(priv->rx_ready, false);
 
-	ret = usb_submit_urb(priv->bulk_tx_urb, GFP_KERNEL);
+	int ret = usb_submit_urb(priv->bulk_tx_urb, GFP_KERNEL);
+
 	if (ret) {
 		/*
 		 * If teardown raced our submit, return -ENODEV (same as the
@@ -2284,7 +2249,8 @@ static int lstp_request_xfer(struct lstp_channel *ch, u8 cmd, u16 req_len, void 
 	if (ret)
 		goto out_release;
 
-	actual = le16_to_cpu(rx_pkt->hdr.length);
+	size_t actual = le16_to_cpu(rx_pkt->hdr.length);
+
 	dev_dbg(ch->dev, "%s: ch_%d: RX rx_len=%zu\n", __func__, ch->ch_id, actual);
 
 	if (resp_len) {
@@ -2417,11 +2383,7 @@ int lstp_request(struct lstp_channel *ch, u8 cmd, const void *req, size_t req_le
 int lstp_requestv(struct lstp_channel *ch, u8 cmd, const struct kvec *vecs, size_t nvecs,
 		  void *resp, size_t resp_cap, size_t *resp_len, int *lstp_status)
 {
-	struct lstp_channel_priv *priv;
-	struct lstp_packet *tx_pkt;
 	size_t req_total = 0;
-	size_t off = 0;
-	size_t i;
 
 	/* Fail-safe default: only the xfer/validation publish a real status. */
 	if (lstp_status)
@@ -2429,7 +2391,8 @@ int lstp_requestv(struct lstp_channel *ch, u8 cmd, const struct kvec *vecs, size
 
 	if (!ch)
 		return -ENODEV;
-	priv = to_lstp_priv(ch);
+	struct lstp_channel_priv *priv = to_lstp_priv(ch);
+
 	if (!priv->usb || !priv->tx_buf || !priv->resp_buf)
 		return -ENODEV;
 
@@ -2438,7 +2401,7 @@ int lstp_requestv(struct lstp_channel *ch, u8 cmd, const struct kvec *vecs, size
 	if (!resp_len && resp_cap && !resp)
 		return -EINVAL;
 
-	for (i = 0; i < nvecs; i++) {
+	for (size_t i = 0; i < nvecs; i++) {
 		if (vecs[i].iov_len && !vecs[i].iov_base)
 			return -EINVAL;
 		if (check_add_overflow(req_total, vecs[i].iov_len, &req_total))
@@ -2452,8 +2415,10 @@ int lstp_requestv(struct lstp_channel *ch, u8 cmd, const struct kvec *vecs, size
 	if (lstp_channel_disconnected(ch) || lstp_device_recovery_queued(priv->usb))
 		return -ENODEV;
 
-	tx_pkt = (struct lstp_packet *)priv->tx_buf;
-	for (i = 0; i < nvecs; i++) {
+	struct lstp_packet *tx_pkt = (struct lstp_packet *)priv->tx_buf;
+	size_t off = 0;
+
+	for (size_t i = 0; i < nvecs; i++) {
 		if (vecs[i].iov_len) {
 			memcpy(tx_pkt->payload + off, vecs[i].iov_base, vecs[i].iov_len);
 			off += vecs[i].iov_len;
@@ -2502,9 +2467,7 @@ static const struct lstp_subsys *const lstp_subsystems[] = {
 
 const struct lstp_subsys *lstp_subsys_by_channel_type(u8 channel_type)
 {
-	size_t i;
-
-	for (i = 0; i < ARRAY_SIZE(lstp_subsystems); i++)
+	for (size_t i = 0; i < ARRAY_SIZE(lstp_subsystems); i++)
 		if (lstp_subsystems[i]->channel_type == channel_type)
 			return lstp_subsystems[i];
 	return NULL;

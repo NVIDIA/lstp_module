@@ -112,9 +112,9 @@ static int lstp_i2c_bus_recovery(struct i2c_adapter *adap)
 {
 	struct lstp_channel *ch = adap->algo_data;
 	int lstp_status = LSTP_NO_RESPONSE_STATUS;
-	int ret;
 
-	ret = lstp_request(ch, LSTP_I2C_CMD_BUS_RECOVERY, NULL, 0, NULL, 0, NULL, &lstp_status);
+	int ret = lstp_request(ch, LSTP_I2C_CMD_BUS_RECOVERY, NULL, 0, NULL, 0, NULL, &lstp_status);
+
 	if (ret && !lstp_i2c_suppress_error_logs(lstp_status))
 		dev_err(&adap->dev, "%s: ch_%d: Bus recovery failed (%pe)\n", __func__, ch->ch_id,
 			ERR_PTR(ret));
@@ -163,9 +163,9 @@ static int lstp_i2c_read(struct i2c_adapter *adap, struct i2c_msg *msg, bool no_
 		.rd_len = cpu_to_le16(msg->len),
 	};
 	int lstp_status = LSTP_NO_RESPONSE_STATUS;
-	int ret;
 
-	ret = lstp_i2c_validate_msg(msg);
+	int ret = lstp_i2c_validate_msg(msg);
+
 	if (ret) {
 		dev_err(&adap->dev, "%s: ch_%d: Invalid message to addr=0x%02x (%pe)\n", __func__,
 			ch->ch_id, msg->addr, ERR_PTR(ret));
@@ -212,9 +212,9 @@ static int lstp_i2c_write(struct i2c_adapter *adap, struct i2c_msg *msg, bool no
 		{ .iov_base = msg->buf, .iov_len = msg->len },
 	};
 	int lstp_status = LSTP_NO_RESPONSE_STATUS;
-	int ret;
 
-	ret = lstp_i2c_validate_msg(msg);
+	int ret = lstp_i2c_validate_msg(msg);
+
 	if (ret) {
 		dev_err(&adap->dev, "%s: ch_%d: Invalid message to addr=0x%02x (%pe)\n", __func__,
 			ch->ch_id, msg->addr, ERR_PTR(ret));
@@ -267,12 +267,10 @@ static int lstp_i2c_read_recvlen_deprecated(struct i2c_adapter *adap, struct i2c
 	/* I2C_M_RECV_LEN: msg->len is framing (count [+ PEC]); caller guarantees +BLOCK_MAX room.
 	 */
 	size_t rx_buf_len = (size_t)msg->len + I2C_SMBUS_BLOCK_MAX;
-	u16 rx_len;
-	u8 block_len;
 	int lstp_status = LSTP_NO_RESPONSE_STATUS;
-	int ret;
 
-	ret = lstp_i2c_validate_msg(msg);
+	int ret = lstp_i2c_validate_msg(msg);
+
 	if (ret) {
 		dev_err(&adap->dev, "%s: ch_%d: Invalid message to addr=0x%02x (%pe)\n", __func__,
 			ch->ch_id, msg->addr, ERR_PTR(ret));
@@ -306,14 +304,16 @@ static int lstp_i2c_read_recvlen_deprecated(struct i2c_adapter *adap, struct i2c
 		return -EIO;
 	}
 
-	block_len = msg->buf[0];
+	u8 block_len = msg->buf[0];
+
 	if (block_len > I2C_SMBUS_BLOCK_MAX) {
 		dev_err(&adap->dev, "%s: ch_%d: Invalid block length %u\n", __func__, ch->ch_id,
 			block_len);
 		return -EPROTO;
 	}
 
-	rx_len = block_len + 1;
+	u16 rx_len = block_len + 1;
+
 	if (pkt_len < rx_len) {
 		dev_err(&adap->dev, "%s: ch_%d: Invalid response length (%zu)\n", __func__,
 			ch->ch_id, pkt_len);
@@ -347,9 +347,9 @@ static int lstp_i2c_write_read(struct i2c_adapter *adap, struct i2c_msg *wr_msg,
 		{ .iov_base = wr_msg->buf, .iov_len = wr_msg->len },
 	};
 	int lstp_status = LSTP_NO_RESPONSE_STATUS;
-	int ret;
 
-	ret = lstp_i2c_validate_msg(wr_msg);
+	int ret = lstp_i2c_validate_msg(wr_msg);
+
 	if (ret) {
 		dev_err(&adap->dev, "%s: ch_%d: Invalid write message to addr=0x%02x (%pe)\n",
 			__func__, ch->ch_id, wr_msg->addr, ERR_PTR(ret));
@@ -418,22 +418,20 @@ static int lstp_i2c_smbus_block_read(struct i2c_adapter *adap, struct i2c_msg *w
 	DEFINE_RAW_FLEX(struct lstp_i2c_smbus_block_read_req, req, wr_data,
 			LSTP_I2C_SMBUS_BLOCK_READ_WR_MAX);
 	size_t pkt_len = 0;
-	u16 rx_len;
 	u16 wr_len = wr_msg ? wr_msg->len : 0;
 	u8 *wr_buf = wr_msg ? wr_msg->buf : NULL;
-	u8 block_len;
 	bool pec = rd_msg->flags & I2C_CLIENT_PEC;
 	/* I2C_M_RECV_LEN: rd_msg->len is framing (count [+ PEC]); caller guarantees +BLOCK_MAX
 	 * room.
 	 */
 	size_t rx_buf_len = (size_t)rd_msg->len + I2C_SMBUS_BLOCK_MAX;
 	int lstp_status = LSTP_NO_RESPONSE_STATUS;
-	int ret;
 
 	if (lstp_status_out)
 		*lstp_status_out = LSTP_NO_RESPONSE_STATUS;
 
-	ret = lstp_i2c_validate_msg(rd_msg);
+	int ret = lstp_i2c_validate_msg(rd_msg);
+
 	if (ret) {
 		dev_err(&adap->dev, "%s: ch_%d: Invalid read message to addr=0x%02x (%pe)\n",
 			__func__, ch->ch_id, rd_msg->addr, ERR_PTR(ret));
@@ -517,14 +515,16 @@ static int lstp_i2c_smbus_block_read(struct i2c_adapter *adap, struct i2c_msg *w
 		return -EIO;
 	}
 
-	block_len = rd_msg->buf[0];
+	u8 block_len = rd_msg->buf[0];
+
 	if (block_len > I2C_SMBUS_BLOCK_MAX) {
 		dev_err(&adap->dev, "%s: ch_%d: Invalid block length %u\n", __func__, ch->ch_id,
 			block_len);
 		return -EPROTO;
 	}
 
-	rx_len = block_len + (pec ? 2 : 1);
+	u16 rx_len = block_len + (pec ? 2 : 1);
+
 	if (pkt_len < rx_len) {
 		dev_err(&adap->dev, "%s: ch_%d: Invalid response length (%zu)\n", __func__,
 			ch->ch_id, pkt_len);
@@ -560,10 +560,10 @@ static int lstp_i2c_smbus_block_read_wrapper(struct i2c_adapter *adap, struct i2
 	struct lstp_i2c_priv *priv = ch->priv;
 	u16 wr_len = wr_msg ? wr_msg->len : 0;
 	int lstp_status = LSTP_NO_RESPONSE_STATUS;
-	int ret;
 
 	if (READ_ONCE(priv->use_smbus_block_read)) {
-		ret = lstp_i2c_smbus_block_read(adap, wr_msg, rd_msg, no_stop, &lstp_status);
+		int ret = lstp_i2c_smbus_block_read(adap, wr_msg, rd_msg, no_stop, &lstp_status);
+
 		if (lstp_status != LSTP_NOT_SUPP)
 			return ret;
 
@@ -586,7 +586,8 @@ static int lstp_i2c_smbus_block_read_wrapper(struct i2c_adapter *adap, struct i2
 	}
 
 	if (wr_msg && wr_len > 0) {
-		ret = lstp_i2c_write(adap, wr_msg, true /* no_stop */);
+		int ret = lstp_i2c_write(adap, wr_msg, true /* no_stop */);
+
 		if (ret)
 			return ret;
 	}
@@ -616,8 +617,6 @@ static bool lstp_i2c_is_combined_pair(const struct i2c_msg *wr_msg, const struct
  */
 static int lstp_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 {
-	int ret = 0;
-	int i;
 	struct lstp_channel *ch = adap->algo_data;
 
 	if (!msgs || num <= 0)
@@ -626,8 +625,9 @@ static int lstp_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num
 	dev_dbg(&adap->dev, "%s: ch_%d: I2C transfer with %d message(s)\n", __func__, ch->ch_id,
 		num);
 
-	for (i = 0; i < num; i++) {
+	for (int i = 0; i < num; i++) {
 		bool no_stop;
+		int ret;
 
 		if (i + 1 < num && lstp_i2c_is_combined_pair(&msgs[i], &msgs[i + 1])) {
 			struct i2c_msg *wr_msg = &msgs[i++];
@@ -737,8 +737,6 @@ static void lstp_i2c_configure_retry_policy(struct i2c_adapter *adap,
  */
 static int lstp_i2c_init(struct lstp_channel *ch, const struct lstp_channel_init_info *info)
 {
-	struct i2c_adapter *adap;
-	struct lstp_i2c_priv *priv;
 	const struct lstp_i2c_config *cfg = info->config;
 
 	if (info->config_len < LSTP_I2C_LEGACY_CONFIG_LEN) {
@@ -748,10 +746,12 @@ static int lstp_i2c_init(struct lstp_channel *ch, const struct lstp_channel_init
 	}
 
 	/* Allocate memory */
-	priv = devm_kzalloc(ch->dev, sizeof(*priv), GFP_KERNEL);
+	struct lstp_i2c_priv *priv = devm_kzalloc(ch->dev, sizeof(*priv), GFP_KERNEL);
+
 	if (!priv)
 		return -ENOMEM;
-	adap = devm_kzalloc(ch->dev, sizeof(*adap), GFP_KERNEL);
+	struct i2c_adapter *adap = devm_kzalloc(ch->dev, sizeof(*adap), GFP_KERNEL);
+
 	if (!adap)
 		return -ENOMEM;
 
@@ -787,7 +787,6 @@ static int lstp_i2c_init(struct lstp_channel *ch, const struct lstp_channel_init
  */
 static int lstp_i2c_start(struct lstp_channel *ch)
 {
-	int ret;
 	struct lstp_i2c_priv *priv = ch->priv;
 	struct i2c_adapter *adap = priv ? priv->adap : NULL;
 
@@ -796,7 +795,8 @@ static int lstp_i2c_start(struct lstp_channel *ch)
 		return -EINVAL;
 	}
 
-	ret = devm_i2c_add_adapter(ch->dev, adap);
+	int ret = devm_i2c_add_adapter(ch->dev, adap);
+
 	if (ret) {
 		dev_err(ch->dev, "%s: ch_%d: Could not register I2C adapter (%pe)\n", __func__,
 			ch->ch_id, ERR_PTR(ret));
