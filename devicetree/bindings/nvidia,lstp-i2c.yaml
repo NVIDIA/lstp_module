@@ -42,10 +42,10 @@ properties:
       Number of times the I2C core re-issues a transfer that fails with
       -EAGAIN (arbitration loss or bus busy) before giving up.
 
-      Ignored (forced to 0) when the channel config reports a non-zero
-      bus_arbitration_retries value.  Such a device performs its own bus
-      retries, covering both arbitration loss and bus-busy, before returning
-      failure to the host, so no host-side retries are added on top.
+      Ignored when the channel config reports non-zero bus arbitration
+      retries.  Such a device is expected to retry both arbitration loss and
+      a busy bus itself before reporting failure, so the host adds no
+      attempts on top.
     $ref: /schemas/types.yaml#/definitions/uint32
     maximum: 255
     default: 3

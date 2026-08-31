@@ -15,8 +15,10 @@
  */
 
 #include <linux/i2c.h>
+#include <linux/build_bug.h>
 #include <linux/err.h>
 #include <linux/overflow.h>
+#include <linux/string.h>
 #include <linux/version.h>
 
 #include "lstp-main.h"
@@ -85,7 +87,15 @@ struct lstp_i2c_config {
 	u8 bus_arbitration_retries;
 } __packed;
 
-#define LSTP_I2C_LEGACY_CONFIG_LEN offsetofend(struct lstp_i2c_config, speed)
+/*
+ * Offsets in this struct are wire offsets: inserting or resizing a field
+ * still compiles and quietly shifts every field after it.
+ */
+static_assert(sizeof(struct lstp_i2c_config) == 11,
+	      "I2C channel config must match the LSTP specification");
+
+/* Shortest blob the channel accepts; every field after speed is optional. */
+#define LSTP_I2C_CONFIG_MIN_LEN offsetofend(struct lstp_i2c_config, speed)
 
 struct lstp_i2c_priv {
 	struct i2c_adapter *adap;
@@ -689,31 +699,34 @@ static const struct i2c_algorithm lstp_i2c_algorithm = {
 
 /**
  * lstp_i2c_configure_retry_policy() - Set adapter retry count and timeout.
- * @adap:       I2C adapter to configure (firmware node must already be set)
- * @cfg:        Channel config blob from firmware
- * @config_len: Length of @cfg in bytes
+ * @adap: I2C adapter to configure (firmware node must already be set)
+ * @cfg:  Channel config, normalized to the full struct
  *
- * Sets adap->retries / adap->timeout for I2C-core -EAGAIN reissues, which
- * cover both LSTP_BUSY and LSTP_ARB_LOST. A non-zero bus_arbitration_retries
- * means the device performs its own bus retries, so the host adds none;
- * otherwise use DT "retries", else LSTP_I2C_DEFAULT_RETRIES. Timeout is
- * (retries + 1) USB response windows.
+ * The I2C core only re-issues a transfer that returns -EAGAIN (LSTP_BUSY or
+ * LSTP_ARB_LOST) while adap->retries is non-zero, and it bounds the whole
+ * retry loop by adap->timeout rather than each attempt, so the timeout has
+ * to span every attempt the count allows.
+ *
+ * A device reporting bus arbitration retries is expected to cover both
+ * statuses itself before reporting failure, so the host stands down and the
+ * "retries" property does not apply.
  */
 static void lstp_i2c_configure_retry_policy(struct i2c_adapter *adap,
-					    const struct lstp_i2c_config *cfg, size_t config_len)
+					    const struct lstp_i2c_config *cfg)
 {
 	u32 retries = LSTP_I2C_DEFAULT_RETRIES;
 	u32 configured_retries;
+	bool have_configured;
 
-	if (config_len >= offsetofend(struct lstp_i2c_config, bus_arbitration_retries) &&
-	    cfg->bus_arbitration_retries) {
-		if (!device_property_read_u32(&adap->dev, "retries", &configured_retries) &&
-		    configured_retries)
+	have_configured = !device_property_read_u32(&adap->dev, "retries", &configured_retries);
+
+	if (cfg->bus_arbitration_retries) {
+		if (have_configured && configured_retries)
 			dev_warn(&adap->dev,
-				 "Ignoring DT retries=%u; device already retries the bus %u time(s)\n",
+				 "Ignoring retries=%u; device retries the bus %u time(s) itself\n",
 				 configured_retries, cfg->bus_arbitration_retries);
 		retries = 0;
-	} else if (!device_property_read_u32(&adap->dev, "retries", &configured_retries)) {
+	} else if (have_configured) {
 		if (configured_retries <= U8_MAX)
 			retries = configured_retries;
 		else
@@ -728,7 +741,7 @@ static void lstp_i2c_configure_retry_policy(struct i2c_adapter *adap,
 /**
  * lstp_i2c_init() - Initialize I2C adapter for an LSTP channel.
  * @ch:   LSTP channel configured as I2C type
- * @info: Channel config blob (struct lstp_i2c_config; legacy speed-only OK)
+ * @info: Channel init info; @info->config is a struct lstp_i2c_config
  *
  * Allocates adapter and parses config. Adapter stored in
  * ch->priv but not registered; call lstp_i2c_start() after RX URB setup.
@@ -737,13 +750,19 @@ static void lstp_i2c_configure_retry_policy(struct i2c_adapter *adap,
  */
 static int lstp_i2c_init(struct lstp_channel *ch, const struct lstp_channel_init_info *info)
 {
-	const struct lstp_i2c_config *cfg = info->config;
-
-	if (info->config_len < LSTP_I2C_LEGACY_CONFIG_LEN) {
+	if (info->config_len < LSTP_I2C_CONFIG_MIN_LEN) {
 		dev_err(ch->dev, "%s: ch_%d: I2C config too short: %zu < %zu\n", __func__,
-			ch->ch_id, info->config_len, LSTP_I2C_LEGACY_CONFIG_LEN);
+			ch->ch_id, info->config_len, LSTP_I2C_CONFIG_MIN_LEN);
 		return -EINVAL;
 	}
+
+	/*
+	 * Work on a full-size copy so field reads need no length checks;
+	 * whatever the device did not report reads as zero.
+	 */
+	struct lstp_i2c_config cfg;
+
+	memcpy_and_pad(&cfg, sizeof(cfg), info->config, info->config_len, 0);
 
 	/* Allocate memory */
 	struct lstp_i2c_priv *priv = devm_kzalloc(ch->dev, sizeof(*priv), GFP_KERNEL);
@@ -763,7 +782,7 @@ static int lstp_i2c_init(struct lstp_channel *ch, const struct lstp_channel_init
 	adap->dev.parent = ch->dev;
 	adap->bus_recovery_info = &lstp_i2c_recovery_info;
 	device_set_node(&adap->dev, ch->fwnode);
-	lstp_i2c_configure_retry_policy(adap, cfg, info->config_len);
+	lstp_i2c_configure_retry_policy(adap, &cfg);
 	strscpy(adap->name, ch->display_name, sizeof(adap->name));
 	/* TODO: save i2c speed from config */
 
