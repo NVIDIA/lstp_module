@@ -274,9 +274,8 @@ static int lstp_i2c_read_recvlen_deprecated(struct i2c_adapter *adap, struct i2c
 	struct lstp_channel *ch = adap->algo_data;
 	struct lstp_i2c_rd_recvlen_deprecated_req req = { .addr = msg->addr };
 	size_t pkt_len = 0;
-	/* I2C_M_RECV_LEN: msg->len is framing (count [+ PEC]); caller guarantees +BLOCK_MAX room.
-	 */
-	size_t rx_buf_len = (size_t)msg->len + I2C_SMBUS_BLOCK_MAX;
+	/* A PEC client never reaches this opcode, so a count byte is the whole framing. */
+	u16 rx_buf_len = I2C_SMBUS_BLOCK_MAX + 1;
 	int lstp_status = LSTP_NO_RESPONSE_STATUS;
 
 	int ret = lstp_i2c_validate_msg(msg);
@@ -289,7 +288,7 @@ static int lstp_i2c_read_recvlen_deprecated(struct i2c_adapter *adap, struct i2c
 
 	if (rx_buf_len > ch->max_rx_payload) {
 		dev_err(&adap->dev,
-			"%s: ch_%d: Read recvlen message to addr=0x%02x too long (%zu bytes, max %zu)\n",
+			"%s: ch_%d: Read recvlen message to addr=0x%02x too long (%u bytes, max %zu)\n",
 			__func__, ch->ch_id, msg->addr, rx_buf_len, ch->max_rx_payload);
 		return -EINVAL;
 	}
@@ -427,15 +426,19 @@ static int lstp_i2c_smbus_block_read(struct i2c_adapter *adap, struct i2c_msg *w
 	struct lstp_channel *ch = adap->algo_data;
 	DEFINE_RAW_FLEX(struct lstp_i2c_smbus_block_read_req, req, wr_data,
 			LSTP_I2C_SMBUS_BLOCK_READ_WR_MAX);
-	size_t pkt_len = 0;
 	u16 wr_len = wr_msg ? wr_msg->len : 0;
 	u8 *wr_buf = wr_msg ? wr_msg->buf : NULL;
 	bool pec = rd_msg->flags & I2C_CLIENT_PEC;
-	/* I2C_M_RECV_LEN: rd_msg->len is framing (count [+ PEC]); caller guarantees +BLOCK_MAX
-	 * room.
-	 */
-	size_t rx_buf_len = (size_t)rd_msg->len + I2C_SMBUS_BLOCK_MAX;
+	/* The slave frames the block with a count byte, plus a trailing PEC byte when asked for. */
+	u8 framing = pec ? 2 : 1;
+	u16 rx_buf_len = I2C_SMBUS_BLOCK_MAX + framing;
+	size_t pkt_len = 0;
 	int lstp_status = LSTP_NO_RESPONSE_STATUS;
+
+	/* Probe enforces bulk_tx_size >= LSTP_USB_EP_MIN_SIZE; anchor the largest write phase. */
+	BUILD_BUG_ON(sizeof(struct lstp_header) +
+			     struct_size(req, wr_data, LSTP_I2C_SMBUS_BLOCK_READ_WR_MAX) >
+		     LSTP_USB_EP_MIN_SIZE);
 
 	if (lstp_status_out)
 		*lstp_status_out = LSTP_NO_RESPONSE_STATUS;
@@ -448,11 +451,14 @@ static int lstp_i2c_smbus_block_read(struct i2c_adapter *adap, struct i2c_msg *w
 		return ret;
 	}
 
-	/* A PEC read frames a trailing byte on top of the count byte, so it needs room for both. */
-	if (pec && rd_msg->len < 2) {
+	/*
+	 * An I2C_M_RECV_LEN read reserves rd_msg->len bytes on top of I2C_SMBUS_BLOCK_MAX, so the
+	 * framing has to fit in there for a maximum-size block to still land inside the buffer.
+	 */
+	if (rd_msg->len < framing) {
 		dev_err(&adap->dev,
-			"%s: ch_%d: PEC read from addr=0x%02x leaves no room for the PEC byte\n",
-			__func__, ch->ch_id, rd_msg->addr);
+			"%s: ch_%d: Read from addr=0x%02x reserves %u bytes, needs %u for framing\n",
+			__func__, ch->ch_id, rd_msg->addr, rd_msg->len, framing);
 		return -EINVAL;
 	}
 
@@ -483,17 +489,9 @@ static int lstp_i2c_smbus_block_read(struct i2c_adapter *adap, struct i2c_msg *w
 
 	if (rx_buf_len > ch->max_rx_payload) {
 		dev_err(&adap->dev,
-			"%s: ch_%d: Read message to addr=0x%02x too long (%zu bytes, max %zu)\n",
+			"%s: ch_%d: Read message to addr=0x%02x too long (%u bytes, max %zu)\n",
 			__func__, ch->ch_id, rd_msg->addr, rx_buf_len, ch->max_rx_payload);
 		return -EINVAL;
-	}
-
-	if (struct_size(req, wr_data, wr_len) > ch->max_tx_payload) {
-		dev_err(&adap->dev,
-			"%s: ch_%d: SMBus write phase to addr=0x%02x too long (%zu bytes, max %zu)\n",
-			__func__, ch->ch_id, rd_msg->addr, struct_size(req, wr_data, wr_len),
-			ch->max_tx_payload);
-		return -EMSGSIZE;
 	}
 
 	*req = (struct lstp_i2c_smbus_block_read_req){
@@ -533,7 +531,7 @@ static int lstp_i2c_smbus_block_read(struct i2c_adapter *adap, struct i2c_msg *w
 		return -EPROTO;
 	}
 
-	u16 rx_len = block_len + (pec ? 2 : 1);
+	u16 rx_len = block_len + framing;
 
 	if (pkt_len < rx_len) {
 		dev_err(&adap->dev, "%s: ch_%d: Invalid response length (%zu)\n", __func__,
@@ -620,8 +618,9 @@ static bool lstp_i2c_is_combined_pair(const struct i2c_msg *wr_msg, const struct
  * @msgs: Array of I2C messages to transfer
  * @num:  Number of messages in the array
  *
- * Implements the i2c_algorithm.xfer callback. Processes an array of I2C
- * messages, handling read, write, and combined transactions.
+ * Implements the i2c_algorithm.xfer callback. Each message becomes one device request, except a
+ * write/read pair to the same target, which folds into a single combined request. Every request
+ * but the last omits STOP so the array stays one bus transaction.
  *
  * Return: Number of messages transferred on success, negative errno on failure.
  */
@@ -636,32 +635,27 @@ static int lstp_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num
 		num);
 
 	for (int i = 0; i < num; i++) {
-		bool no_stop;
+		struct i2c_msg *wr_msg = NULL;
+		struct i2c_msg *msg = &msgs[i];
+
+		if (i + 1 < num && lstp_i2c_is_combined_pair(msg, &msgs[i + 1])) {
+			wr_msg = msg;
+			msg = &msgs[++i];
+		}
+
+		bool recv_len = msg->flags & I2C_M_RECV_LEN;
+		bool read = msg->flags & I2C_M_RD;
+		bool no_stop = i != num - 1;
 		int ret;
 
-		if (i + 1 < num && lstp_i2c_is_combined_pair(&msgs[i], &msgs[i + 1])) {
-			struct i2c_msg *wr_msg = &msgs[i++];
-			struct i2c_msg *rd_msg = &msgs[i];
-
-			no_stop = i != num - 1;
-			if (rd_msg->flags & I2C_M_RECV_LEN)
-				ret = lstp_i2c_smbus_block_read_wrapper(adap, wr_msg, rd_msg,
-									no_stop);
-			else
-				ret = lstp_i2c_write_read(adap, wr_msg, rd_msg, no_stop);
-		} else {
-			no_stop = i != num - 1;
-
-			if (msgs[i].flags & I2C_M_RD) {
-				if (msgs[i].flags & I2C_M_RECV_LEN)
-					ret = lstp_i2c_smbus_block_read_wrapper(adap, NULL,
-										&msgs[i], no_stop);
-				else
-					ret = lstp_i2c_read(adap, &msgs[i], no_stop);
-			} else {
-				ret = lstp_i2c_write(adap, &msgs[i], no_stop);
-			}
-		}
+		if (!read)
+			ret = lstp_i2c_write(adap, msg, no_stop);
+		else if (read && recv_len)
+			ret = lstp_i2c_smbus_block_read_wrapper(adap, wr_msg, msg, no_stop);
+		else if (read && !recv_len && wr_msg)
+			ret = lstp_i2c_write_read(adap, wr_msg, msg, no_stop);
+		else
+			ret = lstp_i2c_read(adap, msg, no_stop);
 
 		if (ret)
 			return ret;
