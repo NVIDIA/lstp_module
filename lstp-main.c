@@ -314,6 +314,31 @@ static int lstp_validate_resp(struct lstp_usb *dev, struct lstp_packet *rx_pkt,
 }
 
 /**
+ * lstp_ch0_config_window() - Bytes of ch_config[] one READ_CONFIG reply can carry.
+ * @ch: Channel whose config is being read
+ *
+ * ch0 serves every config read, so the window follows its RX payload rather
+ * than @ch's.
+ *
+ * Return: window size in bytes, never more than %LSTP_USB_EP_MAX_SIZE because
+ * probe caps the endpoint there; 0 if ch0 is unreachable.
+ */
+static size_t lstp_ch0_config_window(struct lstp_channel *ch)
+{
+	struct lstp_channel_priv *priv = to_lstp_priv(ch);
+
+	/* Probe enforces bulk_rx_size >= LSTP_USB_EP_MIN_SIZE; anchor a nonzero window. */
+	BUILD_BUG_ON(sizeof(struct lstp_header) + sizeof(struct lstp_ch0_read_resp) >=
+		     LSTP_USB_EP_MIN_SIZE);
+
+	if (!priv->usb || !priv->usb->channels[0])
+		return 0;
+
+	return priv->usb->channels[0]->max_rx_payload -
+	       offsetof(struct lstp_ch0_read_resp, ch_config);
+}
+
+/**
  * lstp_ch0_read_config() - Read a config slice via ch0 READ_CONFIG.
  * @ch:       Target LSTP channel to read config from
  * @offset:   Byte offset starting at ch_config[0]
@@ -329,6 +354,7 @@ static int lstp_validate_resp(struct lstp_usb *dev, struct lstp_packet *rx_pkt,
  * @lstp_status: Optional out-param for the raw status from the final LSTP
  *               request; see lstp_request()
  *
+ * Context: Process context. Performs blocking USB I/O.
  * Return: 0 on success, negative errno on failure.
  */
 int lstp_ch0_read_config(struct lstp_channel *ch, u16 offset, u16 length,
@@ -350,7 +376,7 @@ int lstp_ch0_read_config(struct lstp_channel *ch, u16 offset, u16 length,
 
 	struct lstp_channel *ch0 = priv->usb->channels[0];
 	size_t max_payload_len = ch0->max_rx_payload;
-	u16 max_config_len = max_payload_len - offsetof(struct lstp_ch0_read_resp, ch_config);
+	u16 max_config_len = lstp_ch0_config_window(ch);
 	u16 config_len = length;
 
 	if (length == LSTP_READ_CONFIG_MAX)
@@ -361,6 +387,10 @@ int lstp_ch0_read_config(struct lstp_channel *ch, u16 offset, u16 length,
 	resp = kzalloc(max_payload_len, GFP_KERNEL);
 	if (!resp)
 		return -ENOMEM;
+
+	/* Probe enforces bulk_tx_size >= LSTP_USB_EP_MIN_SIZE; anchor the fixed request here. */
+	BUILD_BUG_ON(sizeof(struct lstp_header) + sizeof(struct lstp_ch0_read_req) >
+		     LSTP_USB_EP_MIN_SIZE);
 
 	struct lstp_ch0_read_req req = {
 		.ch_id = ch->ch_id,
@@ -409,16 +439,70 @@ int lstp_ch0_read_config(struct lstp_channel *ch, u16 offset, u16 length,
 }
 
 /**
+ * lstp_ch0_read_config_bytes() - Read a byte range of ch_config[], reassembling packets.
+ * @ch:     Target LSTP channel to read config from
+ * @offset: Byte offset starting at ch_config[0]
+ * @buf:    Destination buffer of at least @len bytes
+ * @len:    Bytes to read
+ *
+ * A single READ_CONFIG response carries at most one USB RX packet worth of
+ * ch_config[] bytes, which is 42 at Full Speed and smaller than several wire
+ * config entries. Splits @len into per-packet reads at successive offsets so
+ * callers can read ranges larger than one packet.
+ *
+ * Context: Process context. Performs blocking USB I/O, once per packet.
+ * Return: 0 on success, negative errno on failure.
+ */
+int lstp_ch0_read_config_bytes(struct lstp_channel *ch, u16 offset, void *buf, size_t len)
+{
+	if (!ch)
+		return -ENODEV;
+	if (!buf)
+		return -EINVAL;
+
+	size_t avail = lstp_ch0_config_window(ch);
+	size_t end;
+
+	if (!avail)
+		return -ENODEV;
+	if (check_add_overflow((size_t)offset, len, &end) || end > U16_MAX)
+		return -EINVAL;
+
+	for (size_t done = 0; done < len;) {
+		struct lstp_ch0_read_resp *resp __free(kfree) = NULL;
+		u16 length = min(len - done, avail);
+		size_t resp_len;
+		int ret = lstp_ch0_read_config(ch, offset + done, length, &resp, &resp_len, NULL);
+
+		if (ret)
+			return ret;
+
+		/*
+		 * @length bytes are present: an explicit byte count makes
+		 * lstp_ch0_read_config() reject a reply shorter than its head
+		 * plus that many config bytes, which is why @resp_len is not
+		 * consulted here.
+		 */
+		memcpy(buf + done, resp->ch_config, length);
+		done += length;
+	}
+	return 0;
+}
+
+/**
  * lstp_read_config_table() - Walk a channel's variable-length config entry array.
  * @ch:                Target LSTP channel to read config from
  * @config_head_size:  Bytes before the entry array starts (sizeof the fixed config head)
  * @config_entry_size: Size of one wire config entry
  * @total_entries:     Number of entries to walk
- * @entry_fn:          Per-entry callback; @entry points into the READ_CONFIG
- *                     response and is valid only for the duration of the call
+ * @entry_fn:          Per-entry callback; @entry points into a scratch buffer
+ *                     and is valid only for the duration of the call
  * @entry_ctx:         Opaque context passed to @entry_fn
  *
- * Each chunk is fetched via ch0 READ_CONFIG at the computed offset into ch_config[].
+ * Requests stay on an entry boundary while a whole entry fits the per-packet
+ * ch_config[] window. Once it does not -- Full Speed, for most entry sizes --
+ * the array is read as a byte stream and an entry straddling two responses is
+ * carried across reads.
  *
  * Return: 0 on success, or the first negative errno from a read or from @entry_fn.
  */
@@ -428,48 +512,64 @@ int lstp_read_config_table(struct lstp_channel *ch, size_t config_head_size,
 {
 	if (!total_entries)
 		return 0;
-
-	size_t avail = ch->max_rx_payload - sizeof(struct lstp_ch0_read_resp);
-
-	if (!entry_fn || !config_entry_size || config_head_size > avail)
+	if (!entry_fn || !config_entry_size)
 		return -EINVAL;
 
-	/* Conservative cap: one response must hold the read head plus its entries. */
-	size_t max_entry_bytes = avail - config_head_size;
-	unsigned int max_entries = max_entry_bytes / config_entry_size; /* max entries per chunk */
+	size_t avail = lstp_ch0_config_window(ch);
+	size_t table_bytes;
+	size_t table_end;
 
-	if (!max_entries)
-		return -ENOSPC;
+	if (!avail)
+		return -ENODEV;
+	if (check_mul_overflow((size_t)total_entries, config_entry_size, &table_bytes) ||
+	    check_add_overflow(config_head_size, table_bytes, &table_end) || table_end > U16_MAX)
+		return -EINVAL;
 
-	unsigned int n_chunks = DIV_ROUND_UP(total_entries, max_entries);
+	/*
+	 * Fill the window, but keep every offset entry-aligned while a whole
+	 * entry fits it, so firmware that honours nothing else keeps working
+	 * wherever it already did. Only a window too narrow for one entry
+	 * streams mid-entry.
+	 */
+	size_t chunk = rounddown(avail, config_entry_size) ?: avail;
 
-	for (unsigned int chunk = 0; chunk < n_chunks; chunk++) {
-		struct lstp_ch0_read_resp *resp __free(kfree) = NULL;
-		unsigned int start_entry = chunk * max_entries;
-		unsigned int n_entries = min(total_entries - start_entry, max_entries);
-		size_t offset = config_head_size + (size_t)start_entry * config_entry_size;
-		size_t length;
+	/*
+	 * Holds one full window on top of the largest partial entry that can be
+	 * left over, so the buffer stays small no matter how many entries the
+	 * device reports.
+	 */
+	u8 *buf __free(kfree) = kmalloc(config_entry_size + avail, GFP_KERNEL);
 
-		if (check_mul_overflow(n_entries, config_entry_size, &length))
-			return -EINVAL;
+	if (!buf)
+		return -ENOMEM;
 
-		size_t resp_len;
-		int ret = lstp_ch0_read_config(ch, offset, length, &resp, &resp_len, NULL);
+	unsigned int next_entry = 0;
+	size_t carried = 0;
+
+	for (size_t done = 0; done < table_bytes;) {
+		size_t length = min(table_bytes - done, chunk);
+		int ret = lstp_ch0_read_config_bytes(ch, config_head_size + done, buf + carried,
+						     length);
 
 		if (ret) {
-			dev_err(ch->dev,
-				"%s: ch_%d: config chunk %u (entries %u-%u) failed (%pe)\n",
-				__func__, ch->ch_id, chunk, start_entry,
-				start_entry + n_entries - 1, ERR_PTR(ret));
+			dev_err(ch->dev, "%s: ch_%d: config read for entry %u failed (%pe)\n",
+				__func__, ch->ch_id, next_entry, ERR_PTR(ret));
 			return ret;
 		}
+		done += length;
+		carried += length;
 
-		for (unsigned int entry = 0; entry < n_entries; entry++) {
-			int ret = entry_fn(ch, start_entry + entry,
-					   resp->ch_config + entry * config_entry_size, entry_ctx);
+		size_t consumed = 0;
+
+		while (carried - consumed >= config_entry_size) {
+			ret = entry_fn(ch, next_entry++, buf + consumed, entry_ctx);
 			if (ret)
 				return ret;
+			consumed += config_entry_size;
 		}
+
+		carried -= consumed;
+		memmove(buf, buf + consumed, carried);
 	}
 	return 0;
 }
@@ -541,6 +641,10 @@ static int __lstp_ch0_write_config(struct lstp_channel *ch, u16 offset,
 
 	struct lstp_channel *ch0 = priv->usb->channels[0];
 	size_t req_len;
+
+	/* Probe enforces bulk_tx_size >= LSTP_USB_EP_MIN_SIZE; anchor the fixed head here. */
+	BUILD_BUG_ON(sizeof(struct lstp_header) + offsetof(struct lstp_ch0_write_req, ch_config) >
+		     LSTP_USB_EP_MIN_SIZE);
 
 	if (check_add_overflow(offsetof(struct lstp_ch0_write_req, ch_config), config_len,
 			       &req_len))

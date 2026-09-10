@@ -212,14 +212,18 @@ static int lstp_gpio_read_direction(struct lstp_gpio_priv *priv, unsigned int pi
 		/*
 		 * TODO: Legacy support - remove this at some point
 		 * Fallback for firmware that only supports whole pin reads.
+		 * A pin exceeds the Full Speed ch_config[] window, so there the
+		 * whole-pin read is itself split and such firmware stays broken.
 		 */
 		dev_warn_ratelimited(ch->dev, "%s: ch_%d: Partial pin config read rejected.\n",
 				     __func__, ch->ch_id);
-		ret = lstp_ch0_read_config(ch, pin_offset, sizeof(struct lstp_gpio_pin), &resp,
-					   &actual, NULL);
+
+		struct lstp_gpio_pin pin_cfg;
+
+		ret = lstp_ch0_read_config_bytes(ch, pin_offset, &pin_cfg, sizeof(pin_cfg));
 		if (ret)
 			return ret;
-		*direction = ((const struct lstp_gpio_pin *)resp->ch_config)->config.direction;
+		*direction = pin_cfg.config.direction;
 		return 0;
 	} else if (ret) {
 		dev_err(ch->dev, "%s: ch_%d: Failed to read direction config for pin %u (%pe)\n",

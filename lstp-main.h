@@ -335,6 +335,8 @@ void lstp_send_irq_resp(struct lstp_channel *ch, u8 status);
 int lstp_ch0_read_config(struct lstp_channel *ch, u16 offset, u16 length,
 			 struct lstp_ch0_read_resp **resp_out, size_t *len_out, int *lstp_status);
 
+int lstp_ch0_read_config_bytes(struct lstp_channel *ch, u16 offset, void *buf, size_t len);
+
 typedef int (*lstp_config_entry_fn)(struct lstp_channel *ch, unsigned int entry_idx,
 				    const void *entry, void *entry_ctx);
 int lstp_read_config_table(struct lstp_channel *ch, size_t config_head_size,
