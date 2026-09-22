@@ -41,15 +41,23 @@ static DEFINE_IDA(lstp_ipmi_ida);
 #define IPMI_LSTP_PAYLOAD_MAX 254
 #define IPMI_MIN_MSG_LEN 2 /* netfn/lun + cmd */
 
+/*
+ * read(2) layout. Deployed userspace parses these bytes, so the field widths
+ * and offsets are fixed; native byte order, as both ends are the same host.
+ */
 struct ipmi_lstp_msg_header {
-	unsigned int len;
-	u8 msg_num;
+	__u32 len;
+	__u8 msg_num;
 } __packed;
 
 struct ipmi_lstp_msg {
 	struct ipmi_lstp_msg_header header;
 	__u8 payload[IPMI_LSTP_PAYLOAD_MAX];
 };
+
+static_assert(sizeof(struct ipmi_lstp_msg_header) == 5, "IPMI read(2) header layout is ABI");
+static_assert(offsetof(struct ipmi_lstp_msg_header, msg_num) == 4,
+	      "IPMI read(2) header layout is ABI");
 
 /**
  * struct lstp_ipmi_ctx - Per-channel IPMI userspace state.
