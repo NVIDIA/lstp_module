@@ -1022,9 +1022,9 @@ static const struct irq_chip lstp_gpio_irq_chip = {
  * lstp_gpio_irq_event_work() - Deferred GPIO interrupt batch handler.
  * @work: Work structure containing a snapshot of one unsolicited RX payload
  *
- * Delivers matching events in payload order via handle_nested_irq();
- * synchronize_irq() after each keeps threaded handlers from reordering.
- * The ordered workqueue serializes batches in USB receive order.
+ * handle_nested_irq() runs the line's threaded handler inline in this
+ * context, and the ordered workqueue serializes batches, so events reach
+ * handlers in USB receive order.
  */
 static void lstp_gpio_irq_event_work(struct work_struct *work)
 {
@@ -1085,7 +1085,6 @@ static void lstp_gpio_irq_event_work(struct work_struct *work)
 
 		if (irq) {
 			handle_nested_irq(irq);
-			synchronize_irq(irq);
 			dev_dbg(gc->parent, "%s: Nested IRQ %d handled for pin %u\n", __func__, irq,
 				pin);
 		} else {
