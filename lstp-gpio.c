@@ -933,28 +933,22 @@ static void lstp_gpio_irq_unmask(struct irq_data *d)
  * @d:    IRQ data
  * @type: IRQ type flags (IRQ_TYPE_EDGE_*, IRQ_TYPE_LEVEL_*)
  *
- * IRQCHIP_SET_TYPE_MASKED ensures the IRQ is masked, so this only validates
- * the type; the shadow update is deferred to irq_unmask().
+ * Validates the trigger type and nothing else. The callback still has to
+ * exist: with no .irq_set_type at all, __irq_set_trigger() accepts whatever
+ * it was given without consulting the driver, so an unsupported type would
+ * be taken silently and only fail later in irq_unmask().
+ *
+ * IRQCHIP_SET_TYPE_MASKED is what makes the core mask around this call and
+ * unmask after, and irq_unmask() is what writes the shadow, so the type
+ * still reaches the device.
  *
  * Return: 0 on success, -EINVAL if type unsupported.
  */
 static int lstp_gpio_irq_set_type(struct irq_data *d, unsigned int type)
 {
-	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
-	struct lstp_gpio_priv *priv = gpiochip_get_data(gc);
-	unsigned int pin = irqd_to_hwirq(d);
 	u8 irq_type;
 
-	int ret = lstp_gpio_linux_irq_to_lstp(type, &irq_type);
-
-	if (ret)
-		return ret;
-
-	if (irqd_irq_masked(d))
-		return 0;
-
-	priv->shadow_irq_type[pin] = irq_type;
-	return 0;
+	return lstp_gpio_linux_irq_to_lstp(type, &irq_type);
 }
 
 /**
