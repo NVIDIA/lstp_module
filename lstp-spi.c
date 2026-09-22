@@ -257,23 +257,15 @@ static int lstp_spi_set_cs_timing(struct spi_device *spi)
  * lstp_spi_max_xfer_size() - Report maximum transfer size for the SPI controller.
  * @spi: SPI device querying the maximum size
  *
- * Returns the maximum number of bytes that can be transferred in a single
- * SPI transaction. This is limited by the USB endpoint buffer size minus
- * the LSTP header overhead.
- *
  * Context: Any context.
  *
- * Return: Maximum transfer size in bytes.
+ * Return: The smaller of the channel's TX and RX payload limits, in bytes.
  */
 static size_t lstp_spi_max_xfer_size(struct spi_device *spi)
 {
-	if (spi) {
-		struct lstp_channel *ch = spi_controller_get_devdata(spi->controller);
+	struct lstp_channel *ch = spi_controller_get_devdata(spi->controller);
 
-		return min(ch->max_tx_payload, ch->max_rx_payload);
-	}
-
-	return LSTP_USB_EP_MAX_SIZE - sizeof(struct lstp_header);
+	return min(ch->max_tx_payload, ch->max_rx_payload);
 }
 
 /*******************************************************************************
