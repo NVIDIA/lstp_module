@@ -190,11 +190,18 @@ static const int lstp_errno_map[] = {
  * lstp_status_to_errno() - Convert LSTP protocol status to Linux errno.
  * @status: LSTP status code from device response
  *
+ * A status the table does not map is an error, not a success: the array is
+ * built from designated initializers, so any gap in the status numbering
+ * reads back as 0. Only LSTP_SUCCESS may return 0.
+ *
  * Return: Negative errno, or 0 on LSTP_SUCCESS.
  */
 static int lstp_status_to_errno(u8 status)
 {
-	if (status < ARRAY_SIZE(lstp_errno_map))
+	if (status == LSTP_SUCCESS)
+		return 0;
+
+	if (status < ARRAY_SIZE(lstp_errno_map) && lstp_errno_map[status])
 		return lstp_errno_map[status];
 
 	return -EIO;
