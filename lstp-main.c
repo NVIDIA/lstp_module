@@ -2158,7 +2158,7 @@ void deprecated_lstp_channel_publish_child_dev(struct lstp_channel *ch, struct d
  * * @resp_cap <= @ch->max_rx_payload.
  * * Caller holds priv->tx_mutex via guard(lstp_channel)().
  * * Caller has verified the channel is not disconnected under that lock,
- *   so the shared TX URB is not reused after a kill-skipped timeout.
+ *   so the shared TX URB is never reused while left queued.
  * * priv->tx_buf->payload already carries the request payload bytes.
  *
  * Return: 0 on success; -EBUSY if the inflight slot was somehow already
@@ -2224,18 +2224,8 @@ static int lstp_request_xfer(struct lstp_channel *ch, u8 cmd, u16 req_len, void 
 
 	if (!lstp_ch_got_response(ch)) {
 		if (lstp_channel_disconnected(ch) || lstp_device_recovery_queued(priv->usb)) {
-			/*
-			 * usb_kill_urb() blocks until the URB is retired. A
-			 * synchronous accessor can reach here holding a lock that
-			 * teardown waits on (e.g. gpiolib's SRCU section, drained
-			 * by gpiochip_remove()); under load the wait can exceed
-			 * the hung-task timeout and wedge teardown. Leave the
-			 * queued URB for lstp_stop_tx() to reclaim.
-			 */
 			ret = -ENODEV;
 		} else {
-			/* Live timeout: reclaim the URB so tx_buf can be reused. */
-			usb_kill_urb(priv->bulk_tx_urb);
 			ret = -ETIMEDOUT;
 			lstp_record_timeout(ch);
 		}
@@ -2277,6 +2267,25 @@ static int lstp_request_xfer(struct lstp_channel *ch, u8 cmd, u16 req_len, void 
 		*lstp_status = LSTP_SUCCESS;
 
 out_release:
+	/*
+	 * A response does not mean the TX URB has been given back:
+	 *  - the HCD may give back the RX URB first when both complete in one
+	 *    schedule scan (EHCI gives back in schedule order), or
+	 *  - nothing on the wire ties a response to its request, so a late
+	 *    reply to an earlier, timed-out request can complete this one
+	 *    before the device has taken this request's transfer.
+	 * The next request reuses the URB and tx_buf, so retire it on every
+	 * path. A given-back URB returns at once; a pending one is waited for
+	 * or cancelled.
+	 *
+	 * Not once I/O has stopped: usb_kill_urb() blocks until the URB retires
+	 * and the caller may hold a lock teardown waits on (e.g. gpiolib's
+	 * SRCU section, drained by gpiochip_remove()). lstp_stop_tx() reclaims
+	 * the URB there.
+	 */
+	if (!lstp_channel_disconnected(ch) && !lstp_device_recovery_queued(priv->usb))
+		usb_kill_urb(priv->bulk_tx_urb);
+
 	clear_bit(LSTP_BUFFER_LOCK_BIT, &priv->resp_buffer_lock);
 	return ret;
 }
