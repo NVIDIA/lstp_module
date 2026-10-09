@@ -22,6 +22,7 @@
 #include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/leds.h>
+#include <linux/mutex.h>
 #include <linux/seq_file.h>
 #include <linux/string.h>
 #include <linux/version.h>
@@ -1361,6 +1362,22 @@ static int lstp_gpio_create_led(struct lstp_gpio_priv *priv, u16 pin, const char
 	return 0;
 }
 
+/*
+ * led_classdev_unregister() flushes set_brightness_work before it removes the
+ * sysfs files, and the LED core does not refuse brightness or trigger writes in
+ * between: such a write would queue work or attach a trigger that outlives
+ * @data. Disable sysfs first, under led_access, so they fail with -EBUSY.
+ */
+static void lstp_gpio_led_unregister(void *data)
+{
+	struct led_classdev *cdev = data;
+
+	mutex_lock(&cdev->led_access);
+	led_sysfs_disable(cdev);
+	mutex_unlock(&cdev->led_access);
+	led_classdev_unregister(cdev);
+}
+
 /**
  * lstp_gpio_register_led() - Register @pin's LED with the LED class core.
  * @priv: GPIO private data
@@ -1378,8 +1395,11 @@ static int lstp_gpio_register_led(struct lstp_gpio_priv *priv, unsigned int pin)
 	if (pin >= priv->npins || !priv->leds[pin] || priv->leds[pin]->cdev.dev)
 		return 0;
 
-	int ret = devm_led_classdev_register(parent, &priv->leds[pin]->cdev);
+	int ret = led_classdev_register(parent, &priv->leds[pin]->cdev);
 
+	if (!ret)
+		ret = devm_add_action_or_reset(parent, lstp_gpio_led_unregister,
+					       &priv->leds[pin]->cdev);
 	if (ret)
 		dev_warn(parent, "%s: ch_%d: Could not register LED '%s', pin %u (%pe)\n", __func__,
 			 priv->ch->ch_id, priv->leds[pin]->cdev.name, pin, ERR_PTR(ret));
