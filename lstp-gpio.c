@@ -996,6 +996,14 @@ static void lstp_gpio_irq_event(struct lstp_channel *ch, struct lstp_packet *pkt
 		return;
 	}
 
+	/* No GPIO lines: no irqchip and no workqueue, so nothing to deliver. */
+	if (!priv->ngpio) {
+		dev_warn_ratelimited(ch->dev,
+				     "%s: ch_%d: Dropping IRQ event on a channel without GPIO lines\n",
+				     __func__, ch->ch_id);
+		return;
+	}
+
 	u16 payload_len = le16_to_cpu(pkt->hdr.length);
 
 	if (!payload_len)
