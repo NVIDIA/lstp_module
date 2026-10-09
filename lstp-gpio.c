@@ -15,11 +15,13 @@
  */
 
 #include <linux/bitmap.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>
 #include <linux/irq.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/leds.h>
 #include <linux/mutex.h>
@@ -750,6 +752,34 @@ static bool lstp_gpio_irq_event_matches(u8 irq_type, u8 value)
 	}
 }
 
+/*
+ * Read every GPIO line's IRQ type into @types, in descending pin order if
+ * @reverse. With @send_by, return -ETIME instead of sending a request after it.
+ */
+static int lstp_gpio_read_irq_types(struct lstp_gpio_priv *priv, u8 *types, bool reverse,
+				    const unsigned long *send_by)
+{
+	for (unsigned int i = 0; i < priv->npins; i++) {
+		unsigned int pin = reverse ? priv->npins - 1 - i : i;
+
+		if (priv->leds[pin])
+			continue;
+		if (send_by && time_after(jiffies, *send_by))
+			return -ETIME;
+
+		int ret = lstp_gpio_get_irq_config(priv, pin);
+
+		if (ret < 0)
+			return ret;
+		types[pin] = ret;
+	}
+
+	return 0;
+}
+
+#define LSTP_GPIO_IRQ_SYNC_PASSES 5
+#define LSTP_GPIO_IRQ_SYNC_BUDGET_MS 10000
+
 /**
  * lstp_gpio_sync_hw_irq_state() - Read device IRQ state for all GPIO lines at probe time.
  * @priv: GPIO channel private data (shadow_irq_type and hw_irq_type must be
@@ -759,27 +789,82 @@ static bool lstp_gpio_irq_event_matches(u8 irq_type, u8 value)
  * and shadow_irq_type so the driver starts in sync with the device, even after
  * a module reload without a device reset.
  *
- * Return: 0 on success, negative errno on first failure.
+ * A reply carries no tag; the first one after a request is its answer. The
+ * reply to a timed-out request can therefore answer a later request, whose
+ * own reply then answers the request after it, and every pin from there on
+ * reads the type of the pin read before it. So once a pass times out, all
+ * pins are read again until two consecutive passes without a timeout agree.
+ * Each pass follows a response timeout with no request waiting, in which an
+ * owed reply is dropped, and goes in the opposite pin order to the one before.
+ * A pass that agrees with an unshifted one is right, so two passes can agree
+ * on a wrong result only if both were shifted, in opposite directions.
+ *
+ * This runs from the USB interface probe, usually in the hub's worker, so the
+ * re-reads and the final wait end within LSTP_GPIO_IRQ_SYNC_BUDGET_MS of the
+ * first timeout, or the channel fails to start.
+ *
+ * Return: 0 on success, negative errno on failure.
  */
 static int lstp_gpio_sync_hw_irq_state(struct lstp_gpio_priv *priv)
 {
 	struct lstp_channel *ch = priv->ch;
+	u8 *types[2] = { priv->hw_irq_type, priv->shadow_irq_type };
+	bool timed_out = false, have_prev = false;
+	unsigned long send_by = 0;
 	unsigned int active = 0;
+	int pass, ret;
 
+	for (pass = 0; pass < LSTP_GPIO_IRQ_SYNC_PASSES; pass++) {
+		if (timed_out)
+			msleep(LSTP_USB_RESPONSE_TIMEOUT_MS);
+
+		ret = lstp_gpio_read_irq_types(priv, types[pass & 1], pass & 1,
+					       timed_out ? &send_by : NULL);
+		if (ret == -ETIME) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		if (ret == -ETIMEDOUT) {
+			if (!timed_out) {
+				dev_warn(ch->dev,
+					 "%s: ch_%d: Reading the IRQ config of all pins again\n",
+					 __func__, ch->ch_id);
+				/* Leave room for the last request's timeout and the final wait. */
+				send_by = jiffies +
+					  msecs_to_jiffies(LSTP_GPIO_IRQ_SYNC_BUDGET_MS -
+							   2 * LSTP_USB_RESPONSE_TIMEOUT_MS);
+			}
+			timed_out = true;
+			have_prev = false;
+			continue;
+		}
+		if (ret)
+			return ret;
+		if (!timed_out || (have_prev && !memcmp(types[0], types[1], priv->npins)))
+			break;
+		have_prev = true;
+		ret = -EIO;
+	}
+	if (ret) {
+		dev_err(ch->dev, "%s: ch_%d: No consistent IRQ config (%pe)\n", __func__, ch->ch_id,
+			ERR_PTR(ret));
+		return ret;
+	}
+	/* A reply a shifted pass left owed must not answer the first request after probe. */
+	if (timed_out)
+		msleep(LSTP_USB_RESPONSE_TIMEOUT_MS);
+
+	if (pass & 1)
+		memcpy(priv->hw_irq_type, priv->shadow_irq_type, priv->npins);
+	else
+		memcpy(priv->shadow_irq_type, priv->hw_irq_type, priv->npins);
 	for (unsigned int pin = 0; pin < priv->npins; pin++) {
 		if (priv->leds[pin])
 			continue;
-
-		int ret = lstp_gpio_get_irq_config(priv, pin);
-
-		if (ret < 0)
-			return ret;
-		if (ret > LSTP_GPIO_IRQ_MAX)
+		if (priv->hw_irq_type[pin] > LSTP_GPIO_IRQ_MAX)
 			dev_warn(ch->dev, "%s: ch_%d: pin %u has unknown IRQ type %u\n", __func__,
-				 ch->ch_id, pin, ret);
-		priv->hw_irq_type[pin] = ret;
-		priv->shadow_irq_type[pin] = ret;
-		if (ret != LSTP_GPIO_IRQ_NONE)
+				 ch->ch_id, pin, priv->hw_irq_type[pin]);
+		if (priv->hw_irq_type[pin] != LSTP_GPIO_IRQ_NONE)
 			active++;
 	}
 
