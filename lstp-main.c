@@ -2014,8 +2014,13 @@ static void lstp_usb_rx_callback(struct urb *urb)
 			clear_bit(LSTP_BUFFER_LOCK_BIT, &priv->irq_buffer_lock);
 		}
 	} else if (GET_BIT_7(rx_pkt->hdr.status) == 1 && priv->resp_buf) {
-		/* Solicited response -> rx_buf + wake helper */
-		if (!test_bit(LSTP_BUFFER_LOCK_BIT, &priv->resp_buffer_lock)) {
+		/*
+		 * Solicited response -> rx_buf + wake helper. The first reply after a
+		 * request answers it; the waiter may still be reading @resp_buf, so a
+		 * second one must not overwrite it.
+		 */
+		if (!test_bit(LSTP_BUFFER_LOCK_BIT, &priv->resp_buffer_lock) ||
+		    lstp_ch_got_response(ch)) {
 			dev_warn(ch->dev, "%s: ch_%d: Dropping response - no one waiting\n",
 				 __func__, ch_id);
 		} else {
