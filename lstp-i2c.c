@@ -770,7 +770,6 @@ static int lstp_i2c_init(struct lstp_channel *ch, const struct lstp_channel_init
 
 	/* Initialize I2C adapter */
 	adap->owner = THIS_MODULE;
-	adap->class = I2C_CLASS_HWMON;
 	adap->algo = &lstp_i2c_algorithm;
 	adap->algo_data = ch;
 	adap->dev.parent = ch->dev;
