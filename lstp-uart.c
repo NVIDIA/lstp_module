@@ -100,6 +100,7 @@ struct lstp_uart_ctx {
 	struct tty_port port;
 	struct lstp_channel *ch;
 	int minor;
+	bool registered; /* tty device live for @minor; under lstp_minors_lock */
 	size_t max_payload;
 	tcflag_t hw_cflag;
 	tcflag_t hw_iflag;
@@ -389,6 +390,16 @@ static int lstp_port_activate(struct tty_port *port, struct tty_struct *tty)
 {
 	struct lstp_uart_ctx *ctx = container_of(port, struct lstp_uart_ctx, port);
 
+	/*
+	 * lstp_uart_stop() clears @registered before it samples @port->tty,
+	 * and tty_port_open() publishes the tty before calling us, so an open
+	 * that gets past here is hung up by stop(). This also covers a reopen
+	 * of a tty that still has fds, which skips .install().
+	 */
+	scoped_guard(mutex, &lstp_minors_lock)
+		if (!ctx->registered)
+			return -ENODEV;
+
 	tty->termios.c_cflag = ctx->hw_cflag;
 	tty->termios.c_iflag = ctx->hw_iflag;
 
@@ -672,12 +683,23 @@ static int lstp_uart_init(struct lstp_channel *ch, const struct lstp_channel_ini
 static int lstp_uart_start(struct lstp_channel *ch)
 {
 	struct lstp_uart_ctx *ctx = ch->priv;
+
+	/*
+	 * Mark registered before publishing: the uevent of
+	 * tty_port_register_device() can send udev straight to open(), and
+	 * lstp_port_activate() refuses a port that is not marked.
+	 */
+	scoped_guard(mutex, &lstp_minors_lock)
+		ctx->registered = true;
+
 	struct device *tty_dev =
 		tty_port_register_device(&ctx->port, lstp_tty_driver, ctx->minor, ch->dev);
 
 	if (IS_ERR(tty_dev)) {
 		dev_err(ch->dev, "%s: ch_%d: Failed to register TTY (%pe)\n", __func__, ch->ch_id,
 			tty_dev);
+		scoped_guard(mutex, &lstp_minors_lock)
+			ctx->registered = false;
 		return PTR_ERR(tty_dev);
 	}
 
@@ -708,6 +730,16 @@ static int lstp_uart_start(struct lstp_channel *ch)
 static void lstp_uart_stop(struct lstp_channel *ch)
 {
 	struct lstp_uart_ctx *ctx = ch->priv;
+
+	/*
+	 * Clear @registered before sampling @port->tty, not after:
+	 * tty_port_open() publishes the tty before it calls .activate(), so an
+	 * open can go live between a sample and a later clear and never be
+	 * hung up here.
+	 */
+	scoped_guard(mutex, &lstp_minors_lock)
+		ctx->registered = false;
+
 	struct tty_struct *tty = tty_port_tty_get(&ctx->port);
 
 	if (tty) {
