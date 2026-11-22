@@ -76,14 +76,15 @@ run the board's `*_defconfig` and `modules_prepare` against it, then
 
 ### enable_recovery
 
-Automatic device recovery when errors are detected is enabled by default. Disable with flag:
+Automatic device recovery when errors are detected is disabled by default.
+Enable it with:
 
 ```bash
-make load enable_recovery=0
+make load enable_recovery=1
 ```
 
 When the driver is built in-tree, the compile-time default is controlled by
-`CONFIG_USB_LSTP_RECOVERY`, which defaults to enabled.
+`CONFIG_USB_LSTP_RECOVERY`, which defaults to disabled.
 
 ### auto_bind_spidev
 

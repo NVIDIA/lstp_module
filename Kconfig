@@ -36,14 +36,13 @@ config USB_LSTP_SPI_SPIDEV
 config USB_LSTP_RECOVERY
 	bool "Recover unresponsive LSTP devices"
 	depends on USB_LSTP
-	default y
 	help
 	  Enable automatic device recovery when errors are detected.
 
 	  This only sets the compile-time default for the enable_recovery module
 	  parameter. The default can still be overridden at module load time.
 
-	  If unsure, say Y.
+	  If unsure, say N.
 
 config SEPARATE_LSTP_IPMI_POSTCODES
 	bool "Separate LSTP IPMI post code writes to separate miscdevice"
