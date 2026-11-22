@@ -245,8 +245,19 @@ static int lstp_gpio_get_value(struct gpio_chip *gc, unsigned int pin)
 	int ret = lstp_request(ch, LSTP_GPIO_CMD_GET_VALUE, &req, sizeof(req), &resp, sizeof(resp),
 			       NULL, NULL);
 	if (ret) {
-		dev_err(ch->dev, "%s: ch_%d: Could not get value for pin %u (%pe)\n", __func__,
-			ch->ch_id, pin, ERR_PTR(ret));
+		/*
+		 * The firmware refuses with -EOPNOTSUPP to read back a pin it
+		 * cannot read, such as an output-only line, and gpiolib passes
+		 * reads of output lines on. Log that at debug level and
+		 * ratelimit the other errors. The errno is returned unchanged.
+		 */
+		if (ret == -EOPNOTSUPP)
+			dev_dbg(ch->dev, "%s: ch_%d: pin %u is not readable (%pe)\n", __func__,
+				ch->ch_id, pin, ERR_PTR(ret));
+		else
+			dev_err_ratelimited(ch->dev,
+					    "%s: ch_%d: Could not get value for pin %u (%pe)\n",
+					    __func__, ch->ch_id, pin, ERR_PTR(ret));
 		return ret;
 	}
 
@@ -355,8 +366,19 @@ static int lstp_gpio_get_multiple(struct gpio_chip *gc, unsigned long *mask, uns
 		ret = lstp_request(ch, LSTP_GPIO_CMD_GET_VALUE, req, pins_in_pkt * sizeof(*req),
 				   resp, pins_in_pkt * sizeof(*resp), NULL, NULL);
 		if (ret) {
-			dev_err(ch->dev, "%s: ch_%d: Could not get values for %d pins (%pe)\n",
-				__func__, ch->ch_id, pins_in_pkt, ERR_PTR(ret));
+			/*
+			 * A batch that includes a pin the firmware cannot read
+			 * back is refused with -EOPNOTSUPP: log it at debug
+			 * level and ratelimit the other errors.
+			 */
+			if (ret == -EOPNOTSUPP)
+				dev_dbg(ch->dev,
+					"%s: ch_%d: %d pins include an unreadable pin (%pe)\n",
+					__func__, ch->ch_id, pins_in_pkt, ERR_PTR(ret));
+			else
+				dev_err_ratelimited(ch->dev,
+						    "%s: ch_%d: Could not get values for %d pins (%pe)\n",
+						    __func__, ch->ch_id, pins_in_pkt, ERR_PTR(ret));
 			goto out_free;
 		}
 
