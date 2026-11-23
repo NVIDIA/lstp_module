@@ -1,0 +1,156 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# lstp-gpio-consumers DEVPATH
+#
+# Run by 60-lstp-gpio-consumers.rules when the gpiochip of an LSTP GPIO
+# channel is added; DEVPATH is the chip's path below /sys.
+#
+# When an LSTP device is reset or enumerated again, or its interface or
+# the driver is bound again, the channel's gpiochip is removed and a new
+# one is added for the same device tree node. The kernel does not probe
+# the device tree consumers of the removed chip again: a consumer that
+# names the lines in its own node (for example "reset-gpios") is left
+# unbound, and one that names them in child nodes (gpio-leds, gpio-keys)
+# is left bound to the removed chip, where every access fails.
+#
+# This script finds the devices whose device tree node, or a child node
+# of it that is not a device itself, names a line of the new chip in a
+# "gpios", "gpio", "*-gpios" or "*-gpio" property, and binds them
+# again: an unbound one is probed; a bound one is unbound and probed,
+# but only for a new chip of a node seen before since boot, so neither
+# the first chip of each node nor a second add of the same chip changes
+# anything that is bound. Devices below the same USB device as the chip
+# are left alone: they are created again with it. Each action is logged
+# to the kernel log.
+set -u
+
+sys=${LSTP_GPIO_SYSFS:-/sys}
+run=${LSTP_GPIO_RUN:-/run/lstp-gpio-consumers}
+kmsg=${LSTP_GPIO_KMSG:-/dev/kmsg}
+dt=$sys/firmware/devicetree/base
+
+log() {
+	echo "<5>lstp-gpio-consumers: $*" >"$kmsg" 2>/dev/null || :
+}
+
+# words FILE: the 32-bit big-endian cells of a property, as 8 hex digits
+# each, one per line.
+words() {
+	od -An -tx1 -v "$1" | tr -d ' \n' | fold -w 8
+	echo
+}
+
+chip=$sys${1:-/nonexistent}
+[ -e "$chip/of_node" ] || exit 0
+node=$(readlink -f "$chip/of_node") || exit 0
+[ -f "$node/phandle" ] && [ -f "$node/#gpio-cells" ] || exit 0
+ph=$(words "$node/phandle")
+cells=$(($(printf '%d' "0x$(words "$node/#gpio-cells")")))
+name=${chip##*/}
+usbdev=$(readlink -f "$chip")
+# The USB device that carries the chip: the parent of its interface
+# (the first path component of the form B-P[.P...]:C.I).
+usbdev=$(echo "$usbdev" | sed -n 's#^\(.*\)/[0-9][0-9.-]*:[0-9]*\.[0-9]*/.*#\1#p')
+[ -n "$usbdev" ] || usbdev=/nonexistent
+
+mkdir -p "$run" || exit 0
+# One mark file per node, named by the node's path with "%" and "/"
+# escaped, so that no two paths share a mark. It holds the inode number
+# of the chip's directory, which sysfs does not give to the next chip,
+# so that an add replayed for the same chip (the coldplug at boot,
+# "udevadm trigger") leaves bound consumers alone. The number is read
+# when this runs, which is enough: a new chip gets the path of a removed
+# one only once no line of the removed chip is requested, so no
+# consumer is left on it.
+mark=$run/$(printf '%s\n' "${node#"$dt"/}" | sed 's/%/%25/g; s#/#%2F#g')
+# shellcheck disable=SC2012 # only the inode number is read
+id=$(ls -di "$chip" 2>/dev/null | awk '{ print $1 }')
+again=0
+if [ -e "$mark" ]; then
+	again=1
+	old=
+	read -r old <"$mark" || :
+	[ -n "$id" ] && [ "$old" = "$id" ] && again=0
+fi
+printf '%s\n' "$id" >"$mark"
+
+tmp=$(mktemp -d) || exit 0
+trap 'rm -rf "$tmp"' EXIT
+
+# Every bus device with a device tree node: "NODE BUS NAME".
+for d in "$sys"/bus/*/devices/*; do
+	[ -e "$d/of_node" ] || continue
+	n=$(readlink -f "$d/of_node") || continue
+	b=${d%/devices/*}
+	echo "$n ${b##*/} ${d##*/}"
+done >"$tmp/devs"
+
+# gpio_cells PHANDLE: #gpio-cells of the node with that phandle.
+gpio_cells() {
+	[ "$1" = "$ph" ] && { echo "$cells"; return; }
+	[ -f "$tmp/phandles" ] ||
+		find "$dt" -name phandle -type f 2>/dev/null | while read -r f; do
+			echo "$(words "$f") ${f%/phandle}"
+		done >"$tmp/phandles"
+	p=$(awk -v h="$1" '$1 == h { print $2; exit }' "$tmp/phandles")
+	if [ -n "$p" ] && [ -f "$p/#gpio-cells" ]; then
+		echo $(($(printf '%d' "0x$(words "$p/#gpio-cells")")))
+	else
+		echo 0
+	fi
+}
+
+# names_chip PROPERTY: true when a specifier of PROPERTY is <ph ...>.
+names_chip() {
+	# shellcheck disable=SC2046 # one word per cell
+	set -- $(words "$1")
+	while [ $# -gt 0 ]; do
+		h=$1
+		shift
+		[ "$h" = 00000000 ] && continue
+		[ "$h" = "$ph" ] && return 0
+		c=$(gpio_cells "$h")
+		[ "$c" -gt 0 ] || return 1
+		[ $# -ge "$c" ] || return 1
+		shift "$c"
+	done
+	return 1
+}
+
+find "$dt" -type f \( -name gpios -o -name gpio -o -name '*-gpios' -o -name '*-gpio' \) \
+	! -name nr-gpios 2>/dev/null | while read -r p; do
+	n=${p%/*}
+	[ -e "$n/gpio-hog" ] && continue
+	names_chip "$p" || continue
+	# The nearest node at or above the property's that is a device's.
+	while [ "${#n}" -gt "${#dt}" ]; do
+		[ "$n" = "$node" ] && break
+		hit=$(awk -v n="$n" '$1 == n { print $2, $3; exit }' "$tmp/devs")
+		[ -n "$hit" ] && { echo "$hit"; break; }
+		n=${n%/*}
+	done
+done | sort -u >"$tmp/cons"
+
+while read -r bus dev; do
+	d=$sys/bus/$bus/devices/$dev
+	case $(readlink -f "$d") in "$usbdev"/*) continue ;; esac
+	what=bound
+	if [ -e "$d/driver" ]; then
+		[ "$again" = 1 ] || continue
+		drv=$(readlink -f "$d/driver")
+		if ! echo "$dev" >"$drv/unbind"; then
+			log "$name: $bus $dev: unbind from ${drv##*/} failed"
+			continue
+		fi
+		what=rebound
+	fi
+	echo "$dev" >"$sys/bus/$bus/drivers_probe" 2>/dev/null
+	if [ -e "$d/driver" ]; then
+		drv=$(readlink -f "$d/driver")
+		log "$name: $what $bus $dev (${drv##*/})"
+	else
+		log "$name: $bus $dev: no driver bound (deferred or no match)"
+	fi
+done <"$tmp/cons"
+exit 0

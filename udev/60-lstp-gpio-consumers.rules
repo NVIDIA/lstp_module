@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Bind the device tree consumers of an LSTP GPIO channel (gpio-leds,
+# gpio-keys, reset lines, ...) again when the channel's gpiochip is
+# created again: after a reset or re-enumeration of the LSTP device, an
+# unbind and bind of its interface, or a reload of the driver. See
+# README.md in this directory.
+ACTION=="add", SUBSYSTEM=="gpio", KERNEL=="gpiochip[0-9]*", DRIVERS=="lstp", TEST=="of_node", RUN+="lstp-gpio-consumers %p"
