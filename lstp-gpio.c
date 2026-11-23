@@ -793,6 +793,11 @@ static int lstp_gpio_read_irq_types(struct lstp_gpio_priv *priv, u8 *types, bool
  * and shadow_irq_type so the driver starts in sync with the device, even after
  * a module reload without a device reset.
  *
+ * No consumer can hold a line yet, so a pin found armed was left so by an
+ * earlier binding (an unbind stops I/O before the IRQs are released) and is set
+ * to IRQ_NONE. From the first pin the device does not clear on, the pins keep
+ * the type read, as bus_sync_unlock() keeps the old type when a change fails.
+ *
  * A reply carries no tag; the first one after a request is its answer. The
  * reply to a timed-out request can therefore answer a later request, whose
  * own reply then answers the request after it, and every pin from there on
@@ -863,19 +868,21 @@ static int lstp_gpio_sync_hw_irq_state(struct lstp_gpio_priv *priv)
 	else
 		memcpy(priv->shadow_irq_type, priv->hw_irq_type, priv->npins);
 	for (unsigned int pin = 0; pin < priv->npins; pin++) {
-		if (priv->leds[pin])
+		if (priv->leds[pin] || priv->hw_irq_type[pin] == LSTP_GPIO_IRQ_NONE)
 			continue;
 		if (priv->hw_irq_type[pin] > LSTP_GPIO_IRQ_MAX)
 			dev_warn(ch->dev, "%s: ch_%d: pin %u has unknown IRQ type %u\n", __func__,
 				 ch->ch_id, pin, priv->hw_irq_type[pin]);
-		if (priv->hw_irq_type[pin] != LSTP_GPIO_IRQ_NONE)
-			active++;
+		if (lstp_gpio_set_irq_config(priv, pin, LSTP_GPIO_IRQ_NONE))
+			break;
+		priv->hw_irq_type[pin] = LSTP_GPIO_IRQ_NONE;
+		priv->shadow_irq_type[pin] = LSTP_GPIO_IRQ_NONE;
+		active++;
 	}
 
 	if (active)
-		dev_info(ch->dev,
-			 "%s: ch_%d: Synced IRQ state, %u/%u pins with active IRQ config\n",
-			 __func__, ch->ch_id, active, priv->ngpio);
+		dev_info(ch->dev, "%s: ch_%d: Cleared the IRQ config of %u/%u pins\n", __func__,
+			 ch->ch_id, active, priv->ngpio);
 
 	return 0;
 }
