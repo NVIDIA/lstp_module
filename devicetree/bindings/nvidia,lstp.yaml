@@ -171,8 +171,15 @@ patternProperties:
 required:
   - compatible
   - reg
-  - "#address-cells"
-  - "#size-cells"
+
+if:
+  not:
+    patternProperties:
+      "^interface@": false
+then:
+  required:
+    - "#address-cells"
+    - "#size-cells"
 
 additionalProperties: false
 
