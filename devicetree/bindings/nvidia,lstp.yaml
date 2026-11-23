@@ -47,7 +47,7 @@ description: |
       ──────────────   ───────────────────    ─────────
       1-               usb-controller/        (target)
       1-1              hub@1 { reg=<1>; }     <1>
-      1-1.3            lstp-mcu@3 { ... }     <3>
+      1-1.3            device@3 { ... }       <3>
       1-1.3:1.2        interface@2 { ... }    <2>
 
 properties:
@@ -178,59 +178,64 @@ examples:
      *
      * This snippet goes under the USB controller node.
      */
-    lstp-mcu@3 {
-        compatible = "usb0955,cf11";
-        reg = <3>;
+    usb {
         #address-cells = <1>;
         #size-cells = <0>;
 
-        interface@2 {
-            reg = <2>;
+        device@3 {
+            compatible = "usb0955,cf11";
+            reg = <3>;
             #address-cells = <1>;
             #size-cells = <0>;
 
-            channel@1 {
-                compatible = "nvidia,lstp-spi";
-                reg = <1>;
-                #address-cells = <1>;
-                #size-cells = <0>;
-
-                spidev@0 {
-                    compatible = "nvidia,lstp-spidev";
-                    reg = <0>;
-                    spi-max-frequency = <24000000>;
-                };
-            };
-
-            channel@2 {
-                compatible = "nvidia,lstp-i2c";
+            interface@2 {
                 reg = <2>;
                 #address-cells = <1>;
                 #size-cells = <0>;
 
-                sensor@48 {
-                    compatible = "ti,tmp102";
-                    reg = <0x48>;
+                spi@1 {
+                    compatible = "nvidia,lstp-spi";
+                    reg = <1>;
+                    #address-cells = <1>;
+                    #size-cells = <0>;
+
+                    flash@0 {
+                        compatible = "jedec,spi-nor";
+                        reg = <0>;
+                        spi-max-frequency = <24000000>;
+                    };
                 };
-            };
 
-            channel@3 {
-                compatible = "nvidia,lstp-gpio";
-                reg = <3>;
-                gpio-controller;
-                #gpio-cells = <2>;
-                gpio-line-names = "LED", "INT";
-            };
+                i2c@2 {
+                    compatible = "nvidia,lstp-i2c";
+                    reg = <2>;
+                    #address-cells = <1>;
+                    #size-cells = <0>;
 
-            channel@4 {
-                compatible = "nvidia,lstp-ipmi";
-                reg = <4>;
-                label = "ipmi-lstp-mcu";
-            };
+                    temperature-sensor@48 {
+                        compatible = "ti,tmp102";
+                        reg = <0x48>;
+                    };
+                };
 
-            channel@5 {
-                compatible = "nvidia,lstp-uart";
-                reg = <5>;
+                gpio@3 {
+                    compatible = "nvidia,lstp-gpio";
+                    reg = <3>;
+                    #gpio-cells = <2>;
+                    gpio-controller;
+                    gpio-line-names = "LED", "INT";
+                };
+
+                ipmi@4 {
+                    compatible = "nvidia,lstp-ipmi";
+                    reg = <4>;
+                    label = "ipmi-lstp-mcu";
+                };
+
+                serial@5 {
+                    compatible = "nvidia,lstp-uart";
+                    reg = <5>;
+                };
             };
         };
     };

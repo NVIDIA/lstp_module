@@ -60,18 +60,28 @@ additionalProperties: false
 examples:
   - |
     /* Bare UART exposed as /dev/ttyLSTPN */
-    channel@5 {
-        compatible = "nvidia,lstp-uart";
-        reg = <5>;
+    interface {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        serial@5 {
+            compatible = "nvidia,lstp-uart";
+            reg = <5>;
+        };
     };
   - |
     /* UART with an attached serdev child */
-    channel@5 {
-        compatible = "nvidia,lstp-uart";
-        reg = <5>;
+    interface {
+        #address-cells = <1>;
+        #size-cells = <0>;
 
-        bluetooth {
-            compatible = "brcm,bcm43438-bt";
-            max-speed = <3000000>;
+        serial@5 {
+            compatible = "nvidia,lstp-uart";
+            reg = <5>;
+
+            bluetooth {
+                compatible = "brcm,bcm43438-bt";
+                max-speed = <3000000>;
+            };
         };
     };

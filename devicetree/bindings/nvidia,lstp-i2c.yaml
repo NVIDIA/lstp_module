@@ -81,15 +81,20 @@ additionalProperties: false
 examples:
   - |
     /* Minimal: dynamic bus number, one child device */
-    channel@2 {
-        compatible = "nvidia,lstp-i2c";
-        reg = <2>;
+    interface {
         #address-cells = <1>;
         #size-cells = <0>;
-        retries = <5>;
 
-        sensor@48 {
-            compatible = "ti,tmp102";
-            reg = <0x48>;
+        i2c@2 {
+            compatible = "nvidia,lstp-i2c";
+            reg = <2>;
+            #address-cells = <1>;
+            retries = <5>;
+            #size-cells = <0>;
+
+            temperature-sensor@48 {
+                compatible = "ti,tmp102";
+                reg = <0x48>;
+            };
         };
     };

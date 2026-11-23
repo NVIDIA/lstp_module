@@ -45,14 +45,24 @@ additionalProperties: false
 examples:
   - |
     /* With explicit label */
-    channel@4 {
-        compatible = "nvidia,lstp-ipmi";
-        reg = <4>;
-        label = "ipmi-lstp-mcu";
+    interface {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        ipmi@4 {
+            compatible = "nvidia,lstp-ipmi";
+            reg = <4>;
+            label = "ipmi-lstp-mcu";
+        };
     };
   - |
     /* Without label — driver auto-names as ipmi-lstp0 */
-    channel@4 {
-        compatible = "nvidia,lstp-ipmi";
-        reg = <4>;
+    interface {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        ipmi@4 {
+            compatible = "nvidia,lstp-ipmi";
+            reg = <4>;
+        };
     };

@@ -195,7 +195,7 @@ done
                         #address-cells = <1>;
                         #size-cells = <0>;
 
-                        channel@1 {
+                        spi@1 {
                             reg = <1>;
                             compatible = "nvidia,lstp-spi";
                             label = "spi-lstp-host0";
@@ -215,7 +215,7 @@ done
                             };
                         };
 
-                        channel@2 {
+                        ipmi@2 {
                             reg = <2>;
                             compatible = "nvidia,lstp-ipmi";
                             label = "ipmi-lstp-host0";
