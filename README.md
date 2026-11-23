@@ -227,3 +227,29 @@ done
     };
 };
 ```
+
+## Known Limitations
+
+### Device tree GPIO consumers after the device re-enumerates
+
+The gpiochip of a GPIO channel is removed and created again whenever the
+LSTP device resets or enumerates again on USB, its interface is unbound
+and bound, or the driver is reloaded. The kernel does not probe the
+device tree consumers of the removed chip again:
+
+- a consumer that names its lines in child nodes (`gpio-leds`,
+  `gpio-keys`) stays bound to the removed chip: its LEDs or keys are
+  still listed but do nothing;
+- a consumer that names its lines in its own node (for example the
+  `reset-gpios` of another device) is unbound and not probed again.
+
+Either way the consumer does not work again until the next reboot. LEDs
+that the LSTP device reports itself are created again with the channel
+and are not affected.
+
+Quick fix: the udev rule in [`udev/`](udev/README.md) binds the device
+tree consumers again when the new gpiochip appears.
+
+The cause is in the kernel's driver core, not in this driver. It is
+reported upstream, with no fix yet:
+https://lore.kernel.org/all/20261125110739.3760281-2-aambrozewicz@nvidia.com/
