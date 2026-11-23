@@ -731,7 +731,7 @@ static int lstp_gpio_linux_irq_to_lstp(unsigned int type, u8 *irq_type)
 
 /**
  * lstp_gpio_irq_event_matches() - Check whether a wire event matches IRQ config.
- * @irq_type: Committed LSTP_GPIO_IRQ_* type for the pin (hw_irq_type)
+ * @irq_type: Requested LSTP_GPIO_IRQ_* type for the pin (shadow_irq_type)
  * @value:    Logical line level reported with the event
  *
  * Host-side defense against stale batches or firmware that skips filtering.
@@ -1056,13 +1056,15 @@ static void lstp_gpio_irq_event_work(struct work_struct *work)
 		}
 
 		u8 value = event->value;
+		/* Requested type: its events can arrive before the SET_IRQ_CONFIG reply. */
+		u8 irq_type = READ_ONCE(priv->shadow_irq_type[pin]);
 
 		dev_dbg(ch->dev, "%s: ch=%d: IRQ event: pin=%u, value=%u\n", __func__, ch->ch_id,
 			pin, value);
 
-		if (!lstp_gpio_irq_event_matches(priv->hw_irq_type[pin], value)) {
+		if (!lstp_gpio_irq_event_matches(irq_type, value)) {
 			dev_dbg(gc->parent, "%s: Skipping pin %u value %u (irq_type %u)\n",
-				__func__, pin, value, priv->hw_irq_type[pin]);
+				__func__, pin, value, irq_type);
 			continue;
 		}
 
