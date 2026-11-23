@@ -22,7 +22,7 @@ description: |
 
   A DT node is optional.  When present, it is attached to the tty device
   so that udev rules can produce stable /dev/serial/by-* symlinks and so
-  that serdev-attached child devices (Bluetooth, GNSS, NFC, etc.) can be
+  that serdev-attached child devices (Bluetooth, GNSS, etc.) can be
   enumerated as DT children.
 
 properties:
@@ -34,12 +34,14 @@ properties:
     maxItems: 1
 
 patternProperties:
-  "^[a-zA-Z][a-zA-Z0-9,-]*$":
+  "^(bluetooth|bluetooth-gnss|embedded-controller|gnss|gps|mcu|onewire)$":
     type: object
     description: |
       Optional serdev child device attached to this UART (e.g. Bluetooth
-      HCI, GNSS module).  Enumerated by the serdev core when the tty is
-      opened.
+      HCI, GNSS module), named for its device type as serial.yaml names
+      the devices on a serial port.  Enumerated by the serdev core when
+      the tty is opened.
+    $ref: /schemas/serial/serial-peripheral-props.yaml#
     additionalProperties: true
 
     properties:
