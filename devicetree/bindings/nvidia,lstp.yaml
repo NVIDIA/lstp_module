@@ -59,21 +59,27 @@ properties:
     maxItems: 1
 
   "#address-cells":
-    const: 1
+    description:
+      1 when the interface nodes' reg holds the interface number alone, 2
+      when it also holds the configuration value, as usb-device.yaml
+      defines interface nodes.
+    enum: [1, 2]
 
   "#size-cells":
     const: 0
 
 patternProperties:
-  "^interface@[0-9]+$":
+  "^interface@[0-9a-f]+(,[0-9a-f]+)?$":
     type: object
     description: |
       USB interface node.  reg is the bInterfaceNumber used for LSTP
-      channel communication.
+      channel communication, optionally followed by the configuration
+      value.
 
     properties:
       reg:
-        description: USB bInterfaceNumber.
+        description: USB bInterfaceNumber, then optionally the
+          configuration value.
         maxItems: 1
 
       "#address-cells":
