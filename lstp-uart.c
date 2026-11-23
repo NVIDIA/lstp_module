@@ -125,31 +125,29 @@ static DEFINE_MUTEX(lstp_minors_lock);
  * Minor number management
  *****************************************************************************/
 
-static int lstp_alloc_minor(struct lstp_channel *ch)
+static int lstp_alloc_minor(struct lstp_uart_ctx *ctx)
 {
 	guard(mutex)(&lstp_minors_lock);
-	return idr_alloc(&lstp_minors, ch, 0, LSTP_UART_MINORS, GFP_KERNEL);
+	return idr_alloc(&lstp_minors, ctx, 0, LSTP_UART_MINORS, GFP_KERNEL);
 }
 
 /*
- * Look up a live channel by minor and take a tty_port reference.
+ * Look up a registered port by minor and take a reference to it.
  * Returns NULL if the minor is unregistered or the channel disconnected.
+ * The minor stays mapped until the last port put, but the channel is freed
+ * once lstp_uart_stop() has cleared @registered: test that first.
  */
-static struct lstp_channel *lstp_get_by_minor(unsigned int minor)
+static struct lstp_uart_ctx *lstp_get_by_minor(unsigned int minor)
 {
 	guard(mutex)(&lstp_minors_lock);
-	struct lstp_channel *ch = idr_find(&lstp_minors, minor);
+	struct lstp_uart_ctx *ctx = idr_find(&lstp_minors, minor);
 
-	if (!ch)
+	if (!ctx || !ctx->registered || lstp_channel_disconnected(ctx->ch))
 		return NULL;
 
-	struct lstp_uart_ctx *ctx = ch->priv;
-
-	if (!ctx || lstp_channel_disconnected(ch))
+	if (!tty_port_get(&ctx->port))
 		return NULL;
-
-	tty_port_get(&ctx->port);
-	return ch;
+	return ctx;
 }
 
 /*****************************************************************************
@@ -440,12 +438,11 @@ static const struct tty_port_operations lstp_port_ops = {
 
 static int lstp_tty_install(struct tty_driver *driver, struct tty_struct *tty)
 {
-	struct lstp_channel *ch = lstp_get_by_minor(tty->index);
+	struct lstp_uart_ctx *ctx = lstp_get_by_minor(tty->index);
 
-	if (!ch)
+	if (!ctx)
 		return -ENODEV;
 
-	struct lstp_uart_ctx *ctx = ch->priv;
 	int ret = tty_standard_install(driver, tty);
 
 	if (ret) {
@@ -453,7 +450,7 @@ static int lstp_tty_install(struct tty_driver *driver, struct tty_struct *tty)
 		return ret;
 	}
 
-	tty->driver_data = ch;
+	tty->driver_data = ctx->ch;
 	return 0;
 }
 
@@ -657,7 +654,7 @@ static int lstp_uart_init(struct lstp_channel *ch, const struct lstp_channel_ini
 	if (!ctx->tx_snapshot)
 		return -ENOMEM;
 
-	ret = lstp_alloc_minor(ch);
+	ret = lstp_alloc_minor(ctx);
 	if (ret < 0) {
 		dev_err(ch->dev, "%s: ch_%d: Failed to allocate minor (%pe)\n", __func__, ch->ch_id,
 			ERR_PTR(ret));
