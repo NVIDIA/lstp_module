@@ -20,17 +20,21 @@ description: |
   Device tree nodes describe the USB device, the USB interface used for
   channel communication, and the individual channel sub-devices.  The
   driver matches channels by their firmware-reported channel ID (reg) and
-  compatible string.
+  compatible string, not by node name.
 
   Hierarchy:
 
     usb-device (compatible = "usb0955,cf11")
       └─ interface@N (bInterfaceNumber)
-           ├─ channel@1  compatible = "nvidia,lstp-spi"
-           ├─ channel@2  compatible = "nvidia,lstp-i2c"
-           ├─ channel@3  compatible = "nvidia,lstp-gpio"
-           ├─ channel@4  compatible = "nvidia,lstp-ipmi"
-           └─ channel@5  compatible = "nvidia,lstp-uart"
+           ├─ spi@1     compatible = "nvidia,lstp-spi"
+           ├─ i2c@2     compatible = "nvidia,lstp-i2c"
+           ├─ gpio@3    compatible = "nvidia,lstp-gpio"
+           ├─ ipmi@4    compatible = "nvidia,lstp-ipmi"
+           └─ serial@5  compatible = "nvidia,lstp-uart"
+
+  Channel nodes are named after their type, as above.  The name channel@N
+  is accepted as well, except for an SPI channel, which spi-controller.yaml
+  requires to be named spi@N.
 
   Channel IDs and types are reported by the device firmware at probe time.
   The reg value in each channel node must match the firmware channel ID.
@@ -79,7 +83,7 @@ patternProperties:
         const: 0
 
     patternProperties:
-      "^channel@[0-9]+$":
+      "^channel@[0-9a-f]+$":
         type: object
         description: |
           LSTP channel sub-device.  The compatible string selects the
@@ -133,6 +137,23 @@ patternProperties:
                   const: nvidia,lstp-uart
             then:
               $ref: nvidia,lstp-uart.yaml#
+
+        unevaluatedProperties: false
+
+      "^spi@[0-9a-f]+$":
+        $ref: nvidia,lstp-spi.yaml#
+
+      "^i2c@[0-9a-f]+$":
+        $ref: nvidia,lstp-i2c.yaml#
+
+      "^gpio@[0-9a-f]+$":
+        $ref: nvidia,lstp-gpio.yaml#
+
+      "^ipmi@[0-9a-f]+$":
+        $ref: nvidia,lstp-ipmi.yaml#
+
+      "^serial@[0-9a-f]+$":
+        $ref: nvidia,lstp-uart.yaml#
 
     required:
       - reg
