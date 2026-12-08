@@ -247,9 +247,6 @@ Either way the consumer does not work again until the next reboot. LEDs
 that the LSTP device reports itself are created again with the channel
 and are not affected.
 
-Quick fix: the udev rule in [`udev/`](udev/README.md) binds the device
-tree consumers again when the new gpiochip appears.
-
 The cause is in the kernel's driver core, not in this driver. It is
 reported upstream, with no fix yet:
 https://lore.kernel.org/all/20261125110739.3760281-2-aambrozewicz@nvidia.com/
