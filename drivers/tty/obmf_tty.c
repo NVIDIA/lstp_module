@@ -57,6 +57,19 @@ struct obmf_tty_cfg {
 #define OBMF_TTY_NACK_RETRIES 20
 /* Between tries of a request the device refused or did not answer */
 #define OBMF_TTY_RETRY_DELAY_MS 10
+/*
+ * Each wait for an owed answer, short so that a close, a hangup or an
+ * unbind that forgets the characters does not wait it out. A device that
+ * never sends the answer costs about nine wake-ups a second per port,
+ * these steps and the retry delay after each, until the late answer, a
+ * close or a hangup. A close or a hangup ends only these waits: the core
+ * keeps the channel held for the answer, so each later write is refused
+ * busy after its own wait and tried again, until the late answer, a
+ * transport failure, the unbind or a new binding of the interface ends
+ * the hold.
+ */
+#define OBMF_TTY_OWED_MS 100
+
 /* How long the head of the FIFO stays refused before a warning */
 #define OBMF_TTY_STALL_MS 5000
 
@@ -71,7 +84,11 @@ struct obmf_tty_cfg {
  * @fifo: bytes written and not yet accepted by the device
  * @req: request buffer, Character Count and Character Data
  * @max_chars: most characters in one request
- * @tx_inflight: bytes at the head of @fifo in the request being sent
+ * @tx_inflight: bytes at the head of @fifo in the request being sent, or
+ *	whose answer is owed
+ * @tx_owed: bytes at the head of @fifo in a request that got no answer in
+ *	time: the device owes its answer, which says how many it took; a
+ *	close, a hangup or a flush forgets them (obmf_tty_discard())
  * @tx_flush: bytes at the head of @fifo discarded while a request was in
  *	flight; they leave @fifo when it is answered
  * @tx_flush_drop: what @fifo held when a close discarded it while a
@@ -80,9 +97,6 @@ struct obmf_tty_cfg {
  * @tx_stalled: the head of @fifo has not moved since @tx_since
  * @tx_warned: the stall was reported
  * @tx_since: jiffies of the first try that kept the head
- * @tx_wait: how long a request waits for its answer beyond twice its
- *	time on the wire: OBMF_DEFAULT_TIMEOUT_MS at each open, doubled
- *	after each request that got no answer, up to OBMF_MAX_TIMEOUT_MS
  * @icount: line counters for TIOCGICOUNT
  * @tx_dropped: bytes dropped after an error or at close
  * @tx_stalls: stalls reported
@@ -102,12 +116,12 @@ struct obmf_tty {
 	u8 *req;
 	size_t max_chars;
 	size_t tx_inflight;
+	size_t tx_owed;
 	size_t tx_flush;
 	size_t tx_flush_drop;
 	bool tx_stalled;
 	bool tx_warned;
 	unsigned long tx_since;
-	unsigned int tx_wait;
 	struct async_icount icount;
 	unsigned long tx_dropped;
 	unsigned long tx_stalls;
@@ -142,34 +156,26 @@ static int obmf_tty_errno(int err)
 }
 
 /*
- * Send Operation/Event @ev with the first @n bytes of @req; *@done gets
- * the count the device accepted and *@nack its NACK bit.
+ * The answer wait for @n characters: OBMF_DEFAULT_TIMEOUT_MS beyond twice
+ * their time on the wire
  */
-static int obmf_tty_send(struct obmf_tty *p, u8 ev, size_t n, size_t *done,
-			 bool *nack)
+static unsigned int obmf_tty_wait(struct obmf_tty *p, size_t n)
 {
-	u8 resp[OBMF_TTY_RESP_LEN];
-	unsigned int ms;
-	size_t len;
-	u16 acc;
-	int ret;
+	/* Ten bits a character */
+	return OBMF_DEFAULT_TIMEOUT_MS +
+	       2 * DIV_ROUND_UP(n * 10 * MSEC_PER_SEC, p->speed);
+}
 
-	scoped_guard(spinlock_irqsave, &p->lock)
-		ms = p->tx_wait;
-	/* Twice the time on the wire, ten bits a character */
-	ms += 2 * DIV_ROUND_UP(n * 10 * MSEC_PER_SEC, p->speed);
-	put_unaligned_le16(n, p->req);
-	ret = obmf_request(p->fdev, ev, p->req, 2 + n, resp, sizeof(resp), &len,
-			   ms);
-	/* No answer: a timeout status (-ETIME) is an answer in time */
-	if (ret == -ETIMEDOUT) {
-		guard(spinlock_irqsave)
-			(&p->lock);
-		p->tx_wait = min(2 * p->tx_wait, OBMF_MAX_TIMEOUT_MS);
-	}
-	if (ret)
-		return ret;
-	if (len != sizeof(resp) || get_unaligned_le16(resp + 1) > n) {
+/*
+ * The answer to @n characters: *@done gets the count the device accepted
+ * and *@nack its NACK bit
+ */
+static int obmf_tty_answer(struct obmf_tty *p, size_t n, const u8 *resp,
+			   size_t len, size_t *done, bool *nack)
+{
+	u16 acc;
+
+	if (len != OBMF_TTY_RESP_LEN || get_unaligned_le16(resp + 1) > n) {
 		obmf_fdev_protocol_error(p->fdev);
 		return -EPROTO;
 	}
@@ -177,6 +183,44 @@ static int obmf_tty_send(struct obmf_tty *p, u8 ev, size_t n, size_t *done,
 	*nack = resp[0] & OBMF_TTY_RESP_NACK;
 	*done = *nack ? acc : n;
 	return 0;
+}
+
+/* Send Operation/Event @ev with the first @n bytes of @req */
+static int obmf_tty_send(struct obmf_tty *p, u8 ev, size_t n, size_t *done,
+			 bool *nack)
+{
+	unsigned int ms = obmf_tty_wait(p, n);
+	u8 resp[OBMF_TTY_RESP_LEN];
+	size_t len;
+	int ret;
+
+	put_unaligned_le16(n, p->req);
+	ret = obmf_request(p->fdev, ev, p->req, 2 + n, resp, sizeof(resp), &len,
+			   ms);
+	if (ret)
+		return ret;
+	return obmf_tty_answer(p, n, resp, len, done, nack);
+}
+
+/*
+ * Waits for the answer the device owes to the @n characters at the head
+ * of @fifo, which got none in time; -EINPROGRESS while it is still owed,
+ * -ECONNRESET once the device dropped them. If none is owed, as when
+ * the transfer of the request itself timed out, they are sent again.
+ */
+static int obmf_tty_owed(struct obmf_tty *p, size_t n, size_t *done, bool *nack)
+{
+	u8 resp[OBMF_TTY_RESP_LEN];
+	size_t len;
+	int ret;
+
+	ret = obmf_request_owed(p->fdev, 0, resp, sizeof(resp), &len,
+				OBMF_TTY_OWED_MS);
+	if (ret == -ENOENT)
+		return obmf_tty_send(p, 0, n, done, nack);
+	if (ret)
+		return ret;
+	return obmf_tty_answer(p, n, resp, len, done, nack);
 }
 
 enum { OBMF_TTY_TX_IDLE, OBMF_TTY_TX_MORE, OBMF_TTY_TX_RETRY };
@@ -234,24 +278,24 @@ static void obmf_tty_warn_close(struct obmf_tty *p, size_t n)
 /*
  * One request from the head of @fifo. Bytes leave @fifo when the device
  * accepts them. A NACK of none, busy (OBMF-ICP 1.0.0, 5.2, Table 4: 0x03)
- * or a timeout keeps them for another try: no answer, Table 4 0x02, or
- * the line timeout (5.5, Table 21: 0x40). Any other error drops them.
- * No request carries a tag: the core holds the next try until an answer
- * that comes after the timeout arrives, or for one default timeout, so
- * the device may get the bytes twice. Each request that gets no answer
- * doubles the wait of the requests after it, up to OBMF_MAX_TIMEOUT_MS,
- * until the next open, so a device that is slower than the wait gets one
- * repeat, not one per request; 0x02 or 0x40 keeps the wait, as the
- * device answered in time. An answer later than the hold answers the
- * next try, whose own answer the request after it can take, so bytes
- * can also be lost. A head kept for OBMF_TTY_STALL_MS gets one warning,
- * then none until the device accepts it.
+ * or a timeout status keeps them for another try: Table 4 0x02, or the
+ * line timeout (5.5, Table 21: 0x40). Any other error drops them.
+ * No request carries a tag and the device may act on one it does not
+ * answer in time, so a request with no answer is not sent again: its
+ * bytes stay at the head, and the next tries wait for the answer the
+ * device owes, which says how many it took. An unplug before it comes
+ * drops them; a close, a hangup or a flush forgets them, as a USB serial
+ * driver kills a write in flight: counted in tx_dropped only. -EBUSY is
+ * the device's busy, or the core refusing a channel held for an answer
+ * no one waits for: a break's that got none, or one forgotten. A head
+ * kept for OBMF_TTY_STALL_MS gets one warning, then none until the
+ * device accepts it.
  */
 static int obmf_tty_tx_one(struct obmf_tty *p)
 {
-	bool drop = false, stall, wake, nack;
+	bool drop = false, stall, wake, nack, owed, gone, late, forgot;
 	int next = OBMF_TTY_TX_MORE;
-	size_t n, taken = 0, closed;
+	size_t n, taken = 0, closed, lost;
 	unsigned int waiting;
 	int ret;
 
@@ -260,17 +304,45 @@ static int obmf_tty_tx_one(struct obmf_tty *p)
 		return OBMF_TTY_TX_IDLE;
 	scoped_guard(spinlock_irqsave, &p->lock) {
 		n = kfifo_out_peek(&p->fifo, p->req + 2, p->max_chars);
+		owed = p->tx_owed;
+		if (owed)
+			n = p->tx_owed;
 		p->tx_inflight = n;
 	}
 	if (!n)
 		return OBMF_TTY_TX_IDLE;
 
-	ret = obmf_tty_send(p, 0, n, &taken, &nack);
-	if (ret == -EAGAIN) {
-		/* Quiesced core: obmf_tty_resume() sends the bytes */
+	if (owed)
+		ret = obmf_tty_owed(p, n, &taken, &nack);
+	else
+		ret = obmf_tty_send(p, 0, n, &taken, &nack);
+	/* Quiesced core: obmf_tty_resume() tries again; the answer stays owed */
+	late = ret == -ETIMEDOUT || ret == -EINPROGRESS ||
+	       (owed && ret == -EAGAIN);
+	scoped_guard(spinlock_irqsave, &p->lock) {
+		/* Forgotten meanwhile by obmf_tty_discard() */
+		gone = owed && !p->tx_owed;
+		/* A discard during the request forgets them now */
+		forgot = !gone && late && p->tx_flush;
+		if (!gone && late && !forgot) {
+			p->tx_owed = n;
+			stall = obmf_tty_stalled(p, true);
+			waiting = kfifo_len(&p->fifo);
+		}
+	}
+	if (gone)
+		return OBMF_TTY_TX_MORE;
+	if (late && !forgot) {
+		if (stall)
+			obmf_tty_warn_stall(p, ret, waiting);
+		return ret == -EAGAIN ? OBMF_TTY_TX_IDLE : OBMF_TTY_TX_RETRY;
+	}
+	lost = forgot ? n : 0;
+	if (forgot) {
+		taken = 0;
+	} else if (ret == -EAGAIN) {
 		next = OBMF_TTY_TX_IDLE;
-	} else if (ret == -ETIMEDOUT || ret == -ETIME || ret == -EBUSY ||
-		   (!ret && !taken)) {
+	} else if (ret == -ETIME || ret == -EBUSY || (!ret && !taken)) {
 		next = OBMF_TTY_TX_RETRY;
 	} else if (ret) {
 		drop = true;
@@ -279,10 +351,11 @@ static int obmf_tty_tx_one(struct obmf_tty *p)
 
 	scoped_guard(spinlock_irqsave, &p->lock) {
 		p->tx_inflight = 0;
+		p->tx_owed = 0;
 		wake = taken || p->tx_flush;
 		stall = obmf_tty_stalled(p, next == OBMF_TTY_TX_RETRY);
-		closed = p->tx_flush_drop ? p->tx_flush_drop - taken : 0;
-		p->tx_dropped += closed;
+		closed = p->tx_flush_drop ? p->tx_flush_drop - taken - lost : 0;
+		p->tx_dropped += closed + lost;
 		kfifo_skip_count(&p->fifo, p->tx_flush ?: taken);
 		p->tx_flush = 0;
 		p->tx_flush_drop = 0;
@@ -292,8 +365,16 @@ static int obmf_tty_tx_one(struct obmf_tty *p)
 			p->icount.tx += taken;
 		waiting = kfifo_len(&p->fifo);
 	}
-	/* -ENODEV: the device is gone and every write fails */
-	if (drop && ret != -ENODEV)
+	/*
+	 * -ENODEV, -ESHUTDOWN: the device is gone, before or during the
+	 * request, and every write fails. An owed answer
+	 * whose hold ended with the device still served is reported, which
+	 * no path of the core does; one an unplug, an unbind or a transport
+	 * failure ended is forgotten, counted only, as their hangup does
+	 */
+	if (drop && owed && obmf_fdev_errno(p->fdev))
+		drop = false;
+	if (drop && (owed || (ret != -ENODEV && ret != -ESHUTDOWN)))
 		obmf_fdev_report(p->fdev, OBMF_EV_TX_DROPPED, taken, ret);
 	if (stall)
 		obmf_tty_warn_stall(p, ret, waiting);
@@ -353,7 +434,7 @@ static unsigned int obmf_tty_chars_in_buffer(struct tty_struct *tty)
  * holds now once it is answered, so those written later stay. A close
  * (@drop) counts what it drops in tx_dropped and returns the count; if
  * it is the first discard while a request is in flight, the answer does
- * both instead.
+ * both instead. Bytes whose answer is owed go at once, counted.
  */
 static unsigned int obmf_tty_discard(struct obmf_tty *p, bool drop)
 {
@@ -362,7 +443,20 @@ static unsigned int obmf_tty_discard(struct obmf_tty *p, bool drop)
 	guard(spinlock_irqsave)(&p->lock);
 	len = kfifo_len(&p->fifo);
 	p->tx_stalled = false;
-	if (!p->tx_inflight) {
+	if (p->tx_owed) {
+		/*
+		 * Forgotten, as a USB serial driver kills a write in flight:
+		 * counted, never sent again; the core drops their answer as
+		 * late. A close counts the rest as dropped too.
+		 */
+		p->tx_dropped += p->tx_owed;
+		n = len - p->tx_owed;
+		kfifo_reset_out(&p->fifo);
+		p->tx_owed = 0;
+		p->tx_inflight = 0;
+		if (!drop)
+			return 0;
+	} else if (!p->tx_inflight) {
 		n = len;
 		kfifo_reset_out(&p->fifo);
 	} else if (p->tx_flush) {
@@ -385,9 +479,17 @@ static void obmf_tty_flush_buffer(struct tty_struct *tty)
 	tty_wakeup(tty);
 }
 
+static bool obmf_tty_owes(struct obmf_tty *p)
+{
+	guard(spinlock_irqsave)(&p->lock);
+	return p->tx_owed;
+}
+
 /*
  * One Generate Break per "on"; the device sets its length. A NACKed
- * break is sent again, as written bytes are.
+ * break is sent again, as written bytes are. While the answer to a write
+ * is owed the break is refused: it would take the channel before the
+ * write collects that answer.
  */
 static int obmf_tty_break_ctl(struct tty_struct *tty, int state)
 {
@@ -399,12 +501,17 @@ static int obmf_tty_break_ctl(struct tty_struct *tty, int state)
 
 	if (!state)
 		return 0;
+	/* Not behind the transmit work's wait for that answer */
+	if (obmf_tty_owes(p))
+		return -EBUSY;
 	for (tries = 0; tries < OBMF_TTY_NACK_RETRIES; tries++) {
 		if (tries)
 			msleep(OBMF_TTY_RETRY_DELAY_MS);
 		scoped_guard(mutex, &p->req_lock) {
 			if (!p->fdev)
 				return -ENODEV;
+			if (obmf_tty_owes(p))
+				return -EBUSY;
 			ret = obmf_tty_send(p, OBMF_TTY_EV_GENERATE_BREAK, 0,
 					    &taken, &nack);
 		}
@@ -551,15 +658,14 @@ static int obmf_tty_activate(struct tty_port *port, struct tty_struct *tty)
 	/* @fdev is set until @gone */
 	if (obmf_fdev_errno(p->fdev) == -EIO)
 		return -EIO;
-	scoped_guard(spinlock_irqsave, &p->lock)
-		p->tx_wait = OBMF_DEFAULT_TIMEOUT_MS;
 	return 0;
 }
 
 /*
  * Hangup, or close once closing_wait is over: the bytes not sent go and
  * count as dropped. A hangup has flushed them already. With a request in
- * flight, its answer reports them, as the device may still take some.
+ * flight, its answer reports them, as the device may still take some;
+ * bytes whose answer is owed are forgotten now, counted only.
  */
 static void obmf_tty_shutdown(struct tty_port *port)
 {
@@ -578,14 +684,14 @@ static const struct tty_port_operations obmf_tty_port_ops = {
 
 /*
  * A device write is taken whole or refused: NACKed with count 0 and not
- * acted on, so the device sends it again and it is acted on once. It is
- * refused while the port is closed if it has characters, so the device
- * keeps them, and when the flip buffer has no room for its characters and
- * the flag characters of its events. buf_overrun counts the refusals for
- * want of room, one per NACK, so again for a write sent again; no
- * character is lost. While the port is closed, the events of a write
- * without characters are counted only. Carrier down hangs the tty up
- * unless CLOCAL is set.
+ * acted on, so a device that keeps it may send it again, and it is acted
+ * on once. It is refused while the port is closed if it has characters,
+ * for a device that keeps them, and when the flip buffer has no room for
+ * its characters and the flag characters of its events. buf_overrun
+ * counts the refusals for want of room, one per NACK, so again for a
+ * write sent again; the driver loses no character it took. While the
+ * port is closed, the events of a write without characters are counted
+ * only. Carrier down hangs the tty up unless CLOCAL is set.
  */
 static int obmf_tty_device_request(struct obmf_fdev *fdev,
 				   struct obmf_dreq *dreq)
@@ -668,7 +774,7 @@ static void obmf_tty_teardown(void *data)
 }
 
 /*
- * A speed of 0 is refused, as obmf_tty_send() divides by it; data bits,
+ * A speed of 0 is refused, as obmf_tty_wait() divides by it; data bits,
  * stop bits or parity out of range are replaced by 8N1
  */
 static int obmf_tty_cfg(struct device *dev,
@@ -735,7 +841,7 @@ static int obmf_tty_probe(struct auxiliary_device *adev,
 				     "request limit %zu too small\n",
 				     info->max_req);
 	max_chars = min_t(size_t, info->max_req - OBMF_TTY_HEAD, U16_MAX);
-	/* So that obmf_tty_send()'s first wait fits the core's limit */
+	/* So that obmf_tty_wait() fits the core's limit */
 	wire = div_u64((u64)speed *
 			       (OBMF_MAX_TIMEOUT_MS - OBMF_DEFAULT_TIMEOUT_MS),
 		       2 * 10 * MSEC_PER_SEC);

@@ -30,8 +30,10 @@
  *	is final
  * @status_to_errno: the errno for a wire status with no OBMF-ICP code,
  *	or 0 to map the decoded status
- * @ch_reg: read (@mask 0, into @old) or update a channel header byte
- *	@reg; process context, under ch0_lock
+ * @ch_reg: read (@mask 0, into @old) or update the channel header
+ *	register of id @reg, an enum obmf_ch_reg, by its low byte; process
+ *	context, under ch0_lock. A read sends nothing to the device: it
+ *	gives the values the driver keeps
  * @ch0_whole_msgs: channel 0 takes whole wire messages, not OBMF-ICP
  *	chunks; a dialect reads them with obmf_ch_xfer_wire()
  * @keep_ch_limits: the channel limits are the device's, in OBMF-ICP
@@ -60,17 +62,20 @@
  * - @status_to_errno: obmf_reply(), through obmf_dialect_status_errno(),
  *   on the status before decode, or as received without @decode;
  *   without it the status maps through the OBMF-ICP status tables;
- * - @ch_reg: obmf_ch_status_read() and obmf_ch_control_update(), through
- *   their obmf_dialect_*() versions; without it the bytes are read and
- *   written through channel 0;
+ * - @ch_reg: obmf_ch_status_read(), obmf_ch_specific_read() and
+ *   obmf_ch_control_update(), through their obmf_dialect_*() versions,
+ *   and obmf_ch_switched(): the host switches no channel of such a
+ *   device, whose header is the dialect's and has no runtime enable;
+ *   without it the bytes are read and written through channel 0;
  * - @ch0_whole_msgs: obmf_core_create(); without it channel 0 takes
  *   chunks of at most 64 bytes, and responses of a chunk and its header;
  * - @keep_ch_limits: obmf_ch_alloc(); without it the transport's
  *   message sizes cut the limits.
  *
- * rx_cap is what the slot and the device request records hold: a
- * decoded payload, or a whole wire message, header included. dec_cap is
- * one header more, the decoded form's own.
+ * rx_cap is what the slot holds and dreq_cap what the device request
+ * records hold: a decoded payload, or a whole wire message, header
+ * included. dec_cap is one header more than the larger, the decoded
+ * form's own.
  *
  * The type is complete in every configuration, so that a test of a
  * member compiles where no dialect is built.
@@ -102,7 +107,7 @@ obmf_dialect(const struct obmf_core *core)
 /* obmf-dialect.c */
 int obmf_dialect_attach(struct obmf_transport *tp,
 			const struct obmf_usb_proto *proto);
-int obmf_dialect_ch_alloc(struct obmf_channel *ch, size_t rx_cap);
+int obmf_dialect_ch_alloc(struct obmf_channel *ch, size_t cap);
 void obmf_dialect_ch_free(struct obmf_channel *ch);
 int obmf_dialect_status_errno(struct obmf_channel *ch);
 int obmf_dialect_encode_request(struct obmf_channel *ch, size_t *len);
@@ -116,6 +121,8 @@ int obmf_dialect_discover(struct obmf_core *core, struct obmf_channel **found,
 int obmf_dialect_control_update(struct obmf_channel *ch, u8 specific_mask,
 				u8 specific_val);
 int obmf_dialect_status_read(struct obmf_channel *ch, u8 *status, u8 *specific);
+int obmf_dialect_specific_read(struct obmf_channel *ch, u8 *status,
+			       u8 *control);
 #else /* CONFIG_OBMF_DIALECTS */
 static inline const struct obmf_dialect *
 obmf_dialect(const struct obmf_core *core)
@@ -129,7 +136,7 @@ static inline int obmf_dialect_attach(struct obmf_transport *tp,
 	return 0;
 }
 
-static inline int obmf_dialect_ch_alloc(struct obmf_channel *ch, size_t rx_cap)
+static inline int obmf_dialect_ch_alloc(struct obmf_channel *ch, size_t cap)
 {
 	/* A constant, so the compiler drops every branch on a member */
 	BUILD_BUG_ON(obmf_dialect(ch->core));
@@ -177,6 +184,12 @@ static inline int obmf_dialect_control_update(struct obmf_channel *ch,
 
 static inline int obmf_dialect_status_read(struct obmf_channel *ch, u8 *status,
 					   u8 *specific)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int obmf_dialect_specific_read(struct obmf_channel *ch,
+					     u8 *status, u8 *control)
 {
 	return -EOPNOTSUPP;
 }

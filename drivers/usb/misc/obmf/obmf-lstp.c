@@ -157,11 +157,23 @@ struct obmf_lstp_uart_cfg {
 } __packed;
 
 /*
- * LSTP 1.0, 4.3.1.1 and 4.3.1.2: one GPIO of a channel config block; its
- * line fields are those of OBMF-ICP 1.0.0, 5.15.2, Table 77
+ * LSTP 1.0, 4.3.1.1 and 4.3.1.2: one GPIO of a channel config block, a
+ * 32-byte name and 16 bytes of options. The fields up to the debounce
+ * time are those of OBMF-ICP 1.0.0, 5.15.2, Table 77 after the index, at
+ * the places of that text; the OBMF-ICP entry of the build's layout may
+ * have them elsewhere, so each is copied by name.
  */
 struct obmf_lstp_gpio_cfg {
-	struct obmf_gpio_line_cfg line;
+	u8 name[32];
+	u8 direction;
+	u8 default_output;
+	u8 drive;
+	u8 persist;
+	u8 bias;
+	__le16 bias_strength;
+	__le16 drive_strength;
+	__le16 slew_rate;
+	__le16 debounce;
 	u8 led_support;
 	u8 reserved[2];
 } __packed;
@@ -205,6 +217,8 @@ static const u8 obmf_lstp_irq_types[] = {
  * @recovery: I2C: the sticky recovery result bits, under ch0_lock
  * @tx_count: UART: characters in the write in flight, set by encode
  *	before the slot is armed
+ * @rx_count: I2C, SPI: the bytes the request in flight reads, set by
+ *	encode before the slot is armed
  * @gpio_count: GPIO: lines of the Get in flight, set by encode before the
  *	slot is armed
  * @gpio_index: GPIO: their indices, in request order
@@ -215,6 +229,7 @@ struct obmf_lstp_ch {
 	u8 flags;
 	u8 recovery;
 	u16 tx_count;
+	u16 rx_count;
 	u16 gpio_count;
 	u16 gpio_index[OBMF_LSTP_GPIO_GET_MAX];
 	size_t cfg_len;
@@ -227,6 +242,18 @@ static void obmf_lstp_hdr(u8 *buf, u8 channel, u8 status, size_t size)
 	hdr->channel = channel;
 	hdr->status = status;
 	hdr->size = cpu_to_le16(size);
+}
+
+/*
+ * Bytes of a response past the ones the request asked for are dropped,
+ * for forward compatibility within a protocol version
+ */
+static void obmf_lstp_ignored(const struct obmf_channel *ch, const char *what,
+			      size_t n)
+{
+	dev_dbg_ratelimited(ch->core->dev,
+			    "channel %u: %s, %zu bytes ignored\n",
+			    ch->info.number, what, n);
 }
 
 /*
@@ -279,8 +306,10 @@ static const u8 obmf_lstp_i2c_cmds[] = {
  * data} for a write and {address, read count, data} for the others; the
  * command moves to the header (LSTP 1.0, 4.4.2)
  */
-static ssize_t obmf_lstp_i2c_encode(u8 *buf, size_t len)
+static ssize_t obmf_lstp_i2c_encode(struct obmf_channel *ch, u8 *buf,
+				    size_t len)
 {
+	struct obmf_lstp_ch *lc = ch->dialect_data;
 	size_t plen = len - OBMF_HDR_LEN;
 	u8 *p = buf + OBMF_HDR_LEN;
 	size_t dlen;
@@ -309,29 +338,37 @@ static ssize_t obmf_lstp_i2c_encode(u8 *buf, size_t len)
 		memmove(p, p + 1, --plen);
 	}
 	obmf_lstp_hdr(buf, buf[0], cmd, plen);
+	lc->rx_count = rlen;
 	return OBMF_HDR_LEN + plen;
 }
 
 /*
  * An LSTP I2C response carries the data only; OBMF-ICP Table 28 wants
  * {echo, read count, reserved, data}, or the echo alone on an error. The
- * echo is the command without its no-STOP bit.
+ * echo is the command without its no-STOP bit. A WRITE reads nothing and
+ * a READ or WRITE_READ the count it asked for: data past that is
+ * dropped. A BLOCK READ's count is the device's.
  */
 static ssize_t obmf_lstp_i2c_decode(struct obmf_channel *ch, const u8 *in,
 				    size_t len, u8 *out, size_t cap,
 				    u8 pending_cmd)
 {
+	struct obmf_lstp_ch *lc = ch->dialect_data;
+	u8 op = FIELD_GET(OBMF_I2C_CMD, pending_cmd);
 	size_t dlen = len - OBMF_HDR_LEN;
 	u8 st = in[1] & OBMF_HDR_STATUS;
 	u8 *p = out + OBMF_HDR_LEN;
 	size_t plen = 1;
 
-	if (!st) {
-		if (FIELD_GET(OBMF_I2C_CMD, pending_cmd) == OBMF_I2C_WRITE &&
-		    dlen)
-			return -EPROTO;
-		plen = OBMF_I2C_HEAD + dlen;
+	if (!st && op == OBMF_I2C_WRITE && dlen) {
+		obmf_lstp_ignored(ch, "write", dlen);
+		dlen = 0;
+	} else if (!st && op != OBMF_I2C_BLOCK_READ && dlen > lc->rx_count) {
+		obmf_lstp_ignored(ch, "read", dlen - lc->rx_count);
+		dlen = lc->rx_count;
 	}
+	if (!st)
+		plen = OBMF_I2C_HEAD + dlen;
 	if (OBMF_HDR_LEN + plen > cap)
 		return -EPROTO;
 	p[0] = FIELD_GET(OBMF_I2C_CMD, pending_cmd);
@@ -353,8 +390,10 @@ static ssize_t obmf_lstp_i2c_decode(struct obmf_channel *ch, const u8 *in,
  * WRITE_READ that reads as many bytes as it writes; a size that does not
  * match the data is refused too.
  */
-static ssize_t obmf_lstp_spi_encode(u8 *buf, size_t len)
+static ssize_t obmf_lstp_spi_encode(struct obmf_channel *ch, u8 *buf,
+				    size_t len)
 {
+	struct obmf_lstp_ch *lc = ch->dialect_data;
 	size_t plen = len - OBMF_HDR_LEN;
 	u8 *p = buf + OBMF_HDR_LEN;
 	u16 wlen, rlen;
@@ -393,21 +432,22 @@ static ssize_t obmf_lstp_spi_encode(u8 *buf, size_t len)
 		return -EINVAL;
 	}
 	obmf_lstp_hdr(buf, buf[0], cmd, plen);
+	lc->rx_count = rlen;
 	return OBMF_HDR_LEN + plen;
 }
 
 /*
  * An LSTP SPI response carries the read data only; OBMF-ICP Table 51
  * wants {echo, read size, data}, or the echo alone on an error. A WRITE
- * reads nothing: LSTP 1.0, 4.2.2 gives its response as the header alone,
- * but LSTP firmware has been seen to add a byte. The status decides and
- * the data is dropped: a response longer than the host asked for is
- * accepted, for forward compatibility within a protocol version.
+ * reads nothing: LSTP 1.0, 4.2.2 gives its response as the header alone;
+ * the status decides, and data past the count the request reads is
+ * dropped.
  */
 static ssize_t obmf_lstp_spi_decode(struct obmf_channel *ch, const u8 *in,
 				    size_t len, u8 *out, size_t cap,
 				    u8 pending_cmd)
 {
+	struct obmf_lstp_ch *lc = ch->dialect_data;
 	u8 op = FIELD_GET(OBMF_SPI_CMD, pending_cmd);
 	size_t dlen = len - OBMF_HDR_LEN;
 	u8 st = in[1] & OBMF_HDR_STATUS;
@@ -415,10 +455,11 @@ static ssize_t obmf_lstp_spi_decode(struct obmf_channel *ch, const u8 *in,
 	size_t plen = 1;
 
 	if (!st && op == OBMF_SPI_WRITE && dlen) {
-		dev_dbg_ratelimited(ch->core->dev,
-				    "channel %u: write, %zu bytes ignored\n",
-				    ch->info.number, dlen);
+		obmf_lstp_ignored(ch, "write", dlen);
 		dlen = 0;
+	} else if (!st && dlen > lc->rx_count) {
+		obmf_lstp_ignored(ch, "read", dlen - lc->rx_count);
+		dlen = lc->rx_count;
 	}
 	if (!st)
 		plen = OBMF_SPI_RESP_HEAD + dlen;
@@ -481,8 +522,9 @@ static ssize_t obmf_lstp_uart_answer(u8 *buf, size_t len)
 }
 
 /*
- * The device's ACK or NACK of a host write carries no data; OBMF-ICP
- * Table 23 wants {NACK, accepted}, all or nothing
+ * The device's ACK or NACK of a host write carries no data, and data it
+ * adds is dropped; OBMF-ICP Table 23 wants {NACK, accepted}, all or
+ * nothing
  */
 static ssize_t obmf_lstp_uart_decode(struct obmf_channel *ch, const u8 *in,
 				     size_t len, u8 *out, size_t cap)
@@ -492,8 +534,8 @@ static ssize_t obmf_lstp_uart_decode(struct obmf_channel *ch, const u8 *in,
 	u8 *p = out + OBMF_HDR_LEN;
 	size_t plen = 0;
 
-	if (len != OBMF_HDR_LEN)
-		return -EPROTO;
+	if (len > OBMF_HDR_LEN)
+		obmf_lstp_ignored(ch, "write answer", len - OBMF_HDR_LEN);
 	if (OBMF_HDR_LEN + OBMF_SERIAL_HEAD > cap)
 		return -EPROTO;
 	if (st == OBMF_LSTP_SUCCESS) {
@@ -613,8 +655,10 @@ static ssize_t obmf_lstp_gpio_encode(struct obmf_channel *ch, u8 *buf,
  * GET_VALUE answers one state byte for each line, in request order;
  * OBMF-ICP Table 19 wants {echo, entries}, each the line's index and its
  * value. SET_VALUE and SET_IRQ_CONFIG answer with no data, Table 19 with
- * the echo alone. A count other than the request's or a state above 1 is
- * malformed. An error status gives the echo alone.
+ * the echo alone. Fewer states than the request's lines or a state above
+ * 1 is malformed; states past those lines and the data of a SET_VALUE or
+ * SET_IRQ_CONFIG response are dropped. An error status gives the echo
+ * alone.
  */
 static ssize_t obmf_lstp_gpio_decode(struct obmf_channel *ch, const u8 *in,
 				     size_t len, u8 *out, size_t cap,
@@ -630,11 +674,15 @@ static ssize_t obmf_lstp_gpio_decode(struct obmf_channel *ch, const u8 *in,
 	    pending_cmd != OBMF_GPIO_SET_INTERRUPT_CONFIG)
 		return -EPROTO;
 	if (!st && pending_cmd == OBMF_GPIO_GET_VALUES) {
-		if (dlen != lc->gpio_count)
+		if (dlen < lc->gpio_count)
 			return -EPROTO;
+		if (dlen > lc->gpio_count) {
+			obmf_lstp_ignored(ch, "get", dlen - lc->gpio_count);
+			dlen = lc->gpio_count;
+		}
 		plen += 2 * dlen;
 	} else if (!st && dlen) {
-		return -EPROTO;
+		obmf_lstp_ignored(ch, "set", dlen);
 	}
 	if (OBMF_HDR_LEN + plen > cap)
 		return -EPROTO;
@@ -654,9 +702,9 @@ static ssize_t obmf_lstp_gpio_decode(struct obmf_channel *ch, const u8 *in,
 /*
  * IRQ_EVENT {offset, state} for each line (LSTP 1.0, 4.3.2), which has no
  * response, becomes an Interrupt Notify Datagram {5, entries}, each the
- * line's index with data 0, as Table 18 reserves the data. A length that
- * is not whole entries, an offset past Table 18's index or a state above
- * 1 is malformed. The device sends no other request.
+ * line's index with data 0, as Table 18 reserves the data; the state is
+ * not read. A length that is not whole entries or an offset past Table
+ * 18's index is malformed. The device sends no other request.
  */
 static ssize_t obmf_lstp_gpio_dreq(const u8 *in, size_t len, u8 *out,
 				   size_t cap)
@@ -673,7 +721,7 @@ static ssize_t obmf_lstp_gpio_dreq(const u8 *in, size_t len, u8 *out,
 	p[0] = OBMF_GPIO_INTERRUPT_NOTIFY_DATAGRAM;
 	for (k = 0; k < n; k++) {
 		off = get_unaligned_le16(d + 3 * k);
-		if (off > FIELD_MAX(OBMF_GPIO_INDEX) || d[3 * k + 2] > 1)
+		if (off > FIELD_MAX(OBMF_GPIO_INDEX))
 			return -EPROTO;
 		put_unaligned_le16(off, p + 1 + 2 * k);
 	}
@@ -700,7 +748,7 @@ static ssize_t obmf_lstp_encode(struct obmf_channel *ch, u8 *buf, size_t len,
 	case OBMF_TYPE_I2C_CONTROLLER:
 		if (answer)
 			return 0;
-		n = obmf_lstp_i2c_encode(buf, len);
+		n = obmf_lstp_i2c_encode(ch, buf, len);
 		break;
 	case OBMF_TYPE_SERIAL:
 		if (answer)
@@ -716,7 +764,7 @@ static ssize_t obmf_lstp_encode(struct obmf_channel *ch, u8 *buf, size_t len,
 	case OBMF_TYPE_SPI:
 		if (answer)
 			return 0;
-		n = obmf_lstp_spi_encode(buf, len);
+		n = obmf_lstp_spi_encode(ch, buf, len);
 		break;
 	default:
 		return answer ? 0 : -EOPNOTSUPP;
@@ -924,7 +972,7 @@ struct obmf_lstp_gpio_tally {
 /*
  * One LSTP GPIO as an OBMF-ICP Table 77 entry; false for a line left out.
  * A value out of range refuses the line. Z (LSTP 1.0, 4.3.1.2), which
- * OBMF-ICP does not have, becomes the released level: high on open drain,
+ * OBMF-ICP 1.0.0 does not have, becomes the released level: high on open drain,
  * low on open source. A push-pull line with Z stays an output and the entry
  * reports it low; the LSTP configuration kept as read still says Z. An
  * output with LED support is an LED, not a GPIO line; the field on any
@@ -934,29 +982,38 @@ static bool obmf_lstp_gpio_entry(const struct obmf_lstp_gpio_cfg *g, u16 pos,
 				 struct obmf_gpio_cfg_entry *e,
 				 struct obmf_lstp_gpio_tally *t)
 {
-	const struct obmf_gpio_line_cfg *l = &g->line;
+	struct obmf_gpio_line_cfg *l = &e->line;
 	bool led = g->led_support == OBMF_LSTP_GPIO_LED_HOLD ||
 		   g->led_support == OBMF_LSTP_GPIO_LED_INTERPOLATE;
 
-	if (l->direction > OBMF_LSTP_GPIO_IN ||
-	    l->default_output > OBMF_LSTP_GPIO_Z ||
-	    l->drive > OBMF_LSTP_GPIO_OPEN_SOURCE ||
-	    l->bias > OBMF_LSTP_GPIO_BIAS_MAX) {
+	if (g->direction > OBMF_LSTP_GPIO_IN ||
+	    g->default_output > OBMF_LSTP_GPIO_Z ||
+	    g->drive > OBMF_LSTP_GPIO_OPEN_SOURCE ||
+	    g->bias > OBMF_LSTP_GPIO_BIAS_MAX) {
 		t->bad++;
 		return false;
 	}
-	if (led && l->direction == OBMF_LSTP_GPIO_OUT) {
+	if (led && g->direction == OBMF_LSTP_GPIO_OUT) {
 		t->leds++;
 		return false;
 	}
 	if (g->led_support)
 		t->odd_leds++;
 	e->index = cpu_to_le16(pos);
-	e->line = *l;
-	if (l->default_output == OBMF_LSTP_GPIO_Z)
-		e->line.default_output = l->drive == OBMF_LSTP_GPIO_OPEN_DRAIN ?
-						 OBMF_LSTP_GPIO_HIGH :
-						 OBMF_LSTP_GPIO_LOW;
+	memcpy(l->name, g->name, sizeof(l->name));
+	l->direction = g->direction;
+	l->default_output = g->default_output;
+	l->drive = g->drive;
+	l->persist = g->persist;
+	l->bias = g->bias;
+	l->bias_strength = g->bias_strength;
+	l->drive_strength = g->drive_strength;
+	l->slew_rate = g->slew_rate;
+	l->debounce = g->debounce;
+	if (g->default_output == OBMF_LSTP_GPIO_Z)
+		l->default_output = g->drive == OBMF_LSTP_GPIO_OPEN_DRAIN ?
+					    OBMF_LSTP_GPIO_HIGH :
+					    OBMF_LSTP_GPIO_LOW;
 	return true;
 }
 
@@ -1011,9 +1068,9 @@ static int obmf_lstp_gpio_config(struct obmf_channel *ch, const u8 *raw,
 		obmf_bind_warn(core, "channel %u: GPIO table cut in line %u\n",
 			       nr, pos);
 	else if (off < len)
-		obmf_bind_warn(core,
-			       "channel %u: %zu bytes after %u GPIO blocks ignored\n",
-			       nr, len - off, blocks);
+		dev_dbg(dev,
+			"channel %u: %zu bytes after %u GPIO blocks ignored\n",
+			nr, len - off, blocks);
 	if (t.bad)
 		obmf_bind_warn(core,
 			       "channel %u: %u GPIO lines out of range, left out\n",
@@ -1081,8 +1138,8 @@ static const struct obmf_lstp_type *obmf_lstp_type(u8 lstp)
 
 /*
  * One READ_CONFIG (LSTP 1.0, 4.1.2) of up to @want bytes at @off; the
- * reply in @reply, the configuration bytes it carries in @got. A status
- * other than success is -EREMOTEIO.
+ * reply in @reply, the configuration bytes it carries in @got, the first
+ * @want of a longer reply. A status other than success is -EREMOTEIO.
  */
 static int obmf_lstp_read_config(struct obmf_core *core, u8 nr, u16 off,
 				 u16 want, u8 *reply, size_t *got)
@@ -1107,9 +1164,15 @@ static int obmf_lstp_read_config(struct obmf_core *core, u8 nr, u16 off,
 		return ret;
 	if (reply[1] & OBMF_HDR_STATUS)
 		return -EREMOTEIO;
-	if (len < base || len - base > want)
+	if (len < base)
 		return -EPROTO;
 	*got = len - base;
+	if (*got > want) {
+		dev_dbg(core->dev,
+			"channel %u: %zu configuration bytes, %u used\n", nr,
+			*got, want);
+		*got = want;
+	}
 	return 0;
 }
 
@@ -1152,7 +1215,7 @@ static int obmf_lstp_add_channel(struct obmf_core *core,
 	int ret;
 
 	struct obmf_channel *ch __free(obmf_ch) =
-		obmf_ch_alloc(core, nr, max_req, max_resp, rx_cap);
+		obmf_ch_alloc(core, nr, max_req, max_resp, rx_cap, rx_cap);
 	if (!ch)
 		return -ENOMEM;
 	lc = kzalloc_obj(*lc, GFP_KERNEL);
@@ -1389,6 +1452,8 @@ const struct obmf_usb_proto obmf_lstp_usb_proto = {
 #include <linux/workqueue.h>
 #include <trace/events/printk.h>
 
+#include "obmf-kunit.h"
+
 #define LT_MSG 600
 #define LT_CH 2
 
@@ -1539,12 +1604,14 @@ static void lt_i2c_encode_table(struct kunit *test)
 static void lt_i2c_decode_table(struct kunit *test)
 {
 	struct obmf_channel *ch = lt_chan(test, OBMF_TYPE_I2C_CONTROLLER);
+	struct obmf_lstp_ch *lc = ch->dialect_data;
 	const struct lt_row *r;
 	u8 out[32];
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(lt_i2c_responses); i++) {
 		r = &lt_i2c_responses[i];
+		lc->rx_count = get_unaligned_le16(r->icp + 5);
 		KUNIT_EXPECT_EQ_MSG(test,
 				    obmf_lstp_decode(ch, r->wire, r->wire_len,
 						     out, sizeof(out),
@@ -1553,6 +1620,49 @@ static void lt_i2c_decode_table(struct kunit *test)
 		KUNIT_EXPECT_MEMEQ_MSG(test, out, r->icp, r->icp_len, "%s",
 				       r->what);
 	}
+}
+
+/*
+ * A READ or WRITE_READ, with or without a STOP, answered with 1 or 5
+ * bytes past the 2 it asked for: Read Length 2 and the first 2 bytes. A
+ * BLOCK READ keeps every byte the device sends.
+ */
+static void lt_i2c_decode_longer(struct kunit *test)
+{
+	struct obmf_channel *ch = lt_chan(test, OBMF_TYPE_I2C_CONTROLLER);
+	struct obmf_lstp_ch *lc = ch->dialect_data;
+	static const u8 block[] = { 2, 0x80, 3, 0, 2, 0x11, 0x22 };
+	static const u8 block_icp[] = { 2, 0x80, 7, 0,	  0x02, 3,
+					0, 0,	 2, 0x11, 0x22 };
+	static const u8 cmds[] = { 0x00, 0x03, 0x80 };
+	static const size_t more[] = { 1, 5 };
+	u8 want[] = { 2, 0x80, 6, 0, 0, 2, 0, 0, 0x5a, 0xa5 };
+	u8 in[16] = { 2, 0x80, 0, 0, 0x5a, 0xa5 }, out[32];
+	ssize_t n;
+	int i, j;
+
+	memset(in + 6, 0xee, sizeof(in) - 6);
+	for (i = 0; i < ARRAY_SIZE(cmds); i++) {
+		for (j = 0; j < ARRAY_SIZE(more); j++) {
+			lc->rx_count = 2;
+			in[2] = 2 + more[j];
+			want[4] = FIELD_GET(OBMF_I2C_CMD, cmds[i]);
+			n = obmf_lstp_decode(ch, in, OBMF_HDR_LEN + 2 + more[j],
+					     out, sizeof(out), cmds[i], NULL);
+			KUNIT_EXPECT_EQ_MSG(test, n, (ssize_t)sizeof(want),
+					    "command %#x, %zu more", cmds[i],
+					    more[j]);
+			KUNIT_EXPECT_MEMEQ_MSG(test, out, want, sizeof(want),
+					       "command %#x, %zu more", cmds[i],
+					       more[j]);
+		}
+	}
+	lc->rx_count = 1;
+	KUNIT_EXPECT_EQ(test,
+			obmf_lstp_decode(ch, block, sizeof(block), out,
+					 sizeof(out), 0x02, NULL),
+			(ssize_t)sizeof(block_icp));
+	KUNIT_EXPECT_MEMEQ(test, out, block_icp, sizeof(block_icp));
 }
 
 /* Requests the I2C encoder refuses, and the cap */
@@ -1620,18 +1730,25 @@ static void lt_i2c_decode_status(struct kunit *test)
 	}
 }
 
-/* A write reply with data, and replies longer than the buffer */
+/*
+ * A write reply with data decodes as the write's success; replies longer
+ * than the buffer are refused
+ */
 static void lt_i2c_decode_bad(struct kunit *test)
 {
 	struct obmf_channel *ch = lt_chan(test, OBMF_TYPE_I2C_CONTROLLER);
+	struct obmf_lstp_ch *lc = ch->dialect_data;
 	static const u8 write_data[] = { 2, 0x80, 1, 0, 0x5a };
+	static const u8 write_icp[] = { 2, 0x80, 4, 0, 0x01, 0, 0, 0 };
 	const struct lt_row *r = &lt_i2c_responses[0];
 	u8 out[32];
 
 	KUNIT_EXPECT_EQ(test,
 			obmf_lstp_decode(ch, write_data, sizeof(write_data),
 					 out, sizeof(out), 0x01, NULL),
-			-EPROTO);
+			(ssize_t)sizeof(write_icp));
+	KUNIT_EXPECT_MEMEQ(test, out, write_icp, sizeof(write_icp));
+	lc->rx_count = 2;
 	KUNIT_EXPECT_EQ(test,
 			obmf_lstp_decode(ch, r->wire, r->wire_len, out,
 					 r->icp_len - 1, r->pending, NULL),
@@ -1797,12 +1914,14 @@ static void lt_spi_encode_bad(struct kunit *test)
 static void lt_spi_decode_table(struct kunit *test)
 {
 	struct obmf_channel *ch = lt_chan(test, OBMF_TYPE_SPI);
+	struct obmf_lstp_ch *lc = ch->dialect_data;
 	const struct lt_row *r;
 	u8 out[32];
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(lt_spi_responses); i++) {
 		r = &lt_spi_responses[i];
+		lc->rx_count = get_unaligned_le16(r->icp + 5);
 		memset(out, 0xee, sizeof(out));
 		KUNIT_EXPECT_EQ_MSG(test,
 				    obmf_lstp_decode(ch, r->wire, r->wire_len,
@@ -1814,6 +1933,7 @@ static void lt_spi_decode_table(struct kunit *test)
 	}
 	/* a response past the cap */
 	r = &lt_spi_responses[0];
+	lc->rx_count = get_unaligned_le16(r->icp + 5);
 	KUNIT_EXPECT_EQ(test,
 			obmf_lstp_decode(ch, r->wire, r->wire_len, out,
 					 r->icp_len - 1, r->pending, NULL),
@@ -1822,6 +1942,39 @@ static void lt_spi_decode_table(struct kunit *test)
 			obmf_lstp_decode(ch, r->wire, r->wire_len, out,
 					 r->icp_len, r->pending, NULL),
 			(ssize_t)r->icp_len);
+}
+
+/*
+ * A READ or WRITE_READ answered with 1 or 5 bytes past the 2 it asked
+ * for: Read Data Size 2 and the first 2 bytes
+ */
+static void lt_spi_decode_longer(struct kunit *test)
+{
+	struct obmf_channel *ch = lt_chan(test, OBMF_TYPE_SPI);
+	struct obmf_lstp_ch *lc = ch->dialect_data;
+	static const u8 cmds[] = { 0x31, 0x73 };
+	static const size_t more[] = { 1, 5 };
+	u8 want[] = { 2, 0x80, 5, 0, 0, 2, 0, 0x5a, 0xa5 };
+	u8 in[16] = { 2, 0x80, 0, 0, 0x5a, 0xa5 }, out[32];
+	ssize_t n;
+	int i, j;
+
+	memset(in + 6, 0xee, sizeof(in) - 6);
+	for (i = 0; i < ARRAY_SIZE(cmds); i++) {
+		for (j = 0; j < ARRAY_SIZE(more); j++) {
+			lc->rx_count = 2;
+			in[2] = 2 + more[j];
+			want[4] = FIELD_GET(OBMF_SPI_CMD, cmds[i]);
+			n = obmf_lstp_decode(ch, in, OBMF_HDR_LEN + 2 + more[j],
+					     out, sizeof(out), cmds[i], NULL);
+			KUNIT_EXPECT_EQ_MSG(test, n, (ssize_t)sizeof(want),
+					    "command %#x, %zu more", cmds[i],
+					    more[j]);
+			KUNIT_EXPECT_MEMEQ_MSG(test, out, want, sizeof(want),
+					       "command %#x, %zu more", cmds[i],
+					       more[j]);
+		}
+	}
 }
 
 /*
@@ -2040,12 +2193,15 @@ static void lt_uart_decode_status(struct kunit *test)
 		KUNIT_EXPECT_MEMEQ(test, out, want, sizeof(want));
 	}
 
+	/* an ACK with a byte of data: the data is dropped */
 	in[1] = 0x80;
 	in[2] = 1;
+	memset(out, 0, sizeof(out));
 	KUNIT_EXPECT_EQ(test,
 			obmf_lstp_decode(ch, in, sizeof(in), out, sizeof(out),
 					 0, NULL),
-			-EPROTO);
+			(ssize_t)sizeof(ack_icp));
+	KUNIT_EXPECT_MEMEQ(test, out, ack_icp, sizeof(ack_icp));
 	KUNIT_EXPECT_EQ(test, obmf_lstp_decode(ch, in, 4, out, 6, 0, NULL),
 			-EPROTO);
 }
@@ -2258,8 +2414,8 @@ static void lt_gpio_irq_table(struct kunit *test)
 
 /*
  * A device's IRQ_EVENT becomes an Interrupt Notify Datagram of the lines'
- * indices, the states left out; one that is empty, not whole entries,
- * names an offset past 4095 or a state above 1, or does not fit is
+ * indices, the states left out, a state above 1 too; one that is empty,
+ * not whole entries, names an offset past 4095 or does not fit is
  * malformed. Another device request is not translated.
  */
 static void lt_gpio_irq_event(struct kunit *test)
@@ -2267,6 +2423,9 @@ static void lt_gpio_irq_event(struct kunit *test)
 	static const u8 ev[] = { 2,    0x04, 6,	   0,	 0x01,
 				 0x00, 0x01, 0xff, 0x0f, 0x00 };
 	static const u8 want[] = { 2, 0x00, 5, 0, 0x05, 0x01, 0x00, 0xff, 0x0f };
+	static const u8 states[] = { 0x02, 0xff };
+	static const u8 one[] = { 2, 0x00, 3, 0, 0x05, 0x01, 0x00 };
+	u8 ev1[] = { 2, 0x04, 3, 0, 0x01, 0x00, 0x00 };
 	static const struct {
 		const char *what;
 		u8 m[8];
@@ -2275,8 +2434,6 @@ static void lt_gpio_irq_event(struct kunit *test)
 		{ "empty", { 2, 0x04, 0, 0 }, 4 },
 		{ "two bytes", { 2, 0x04, 2, 0, 0x01, 0x00 }, 6 },
 		{ "four bytes", { 2, 0x04, 4, 0, 0x01, 0x00, 0x01, 0x00 }, 8 },
-		{ "state 2", { 2, 0x04, 3, 0, 0x01, 0x00, 0x02 }, 7 },
-		{ "state 0xff", { 2, 0x04, 3, 0, 0x01, 0x00, 0xff }, 7 },
 		{ "offset 4096", { 2, 0x04, 3, 0, 0x00, 0x10, 0x00 }, 7 },
 		{ "offset 0xffff", { 2, 0x04, 3, 0, 0xff, 0xff, 0x01 }, 7 },
 	};
@@ -2294,6 +2451,16 @@ static void lt_gpio_irq_event(struct kunit *test)
 			obmf_lstp_decode(ch, ev, sizeof(ev), out,
 					 sizeof(want) - 1, 0, NULL),
 			-EPROTO);
+	for (i = 0; i < ARRAY_SIZE(states); i++) {
+		ev1[6] = states[i];
+		memset(out, 0, sizeof(out));
+		KUNIT_EXPECT_EQ_MSG(test,
+				    obmf_lstp_decode(ch, ev1, sizeof(ev1), out,
+						     sizeof(out), 0, NULL),
+				    (ssize_t)sizeof(one), "state %#x",
+				    states[i]);
+		KUNIT_EXPECT_MEMEQ(test, out, one, sizeof(one));
+	}
 	for (i = 0; i < ARRAY_SIZE(bad); i++)
 		KUNIT_EXPECT_EQ_MSG(test,
 				    obmf_lstp_decode(ch, bad[i].m, bad[i].len,
@@ -2402,20 +2569,68 @@ static void lt_gpio_decode_table(struct kunit *test)
 }
 
 /*
- * Malformed after a Get of two lines: another count, a state above 1, a
- * Set or Set Interrupt Config reply with data, a command that has no
- * response, a buffer too short
+ * After a Get of two lines: states past the two, and the data of a Set or
+ * Set Interrupt Config reply, are dropped
+ */
+static void lt_gpio_decode_longer(struct kunit *test)
+{
+	struct obmf_channel *ch = lt_chan(test, OBMF_TYPE_GPIO);
+	static const struct lt_row longer[] = {
+		{ "three states",
+		  0x00,
+		  { 2, 0x80, 5, 0, 0x00, 0x01, 0x10, 0xff, 0x0f },
+		  9,
+		  { 2, 0x80, 3, 0, 1, 0, 1 },
+		  7 },
+		{ "five states",
+		  0x00,
+		  { 2, 0x80, 5, 0, 0x00, 0x01, 0x10, 0xff, 0x0f },
+		  9,
+		  { 2, 0x80, 5, 0, 1, 0, 2, 0xff, 1 },
+		  9 },
+		{ "set with data",
+		  0x01,
+		  { 2, 0x80, 1, 0, 0x01 },
+		  5,
+		  { 2, 0x80, 1, 0, 0 },
+		  5 },
+		{ "irq with data",
+		  0x03,
+		  { 2, 0x80, 1, 0, 0x03 },
+		  5,
+		  { 2, 0x80, 1, 0, 1 },
+		  5 },
+	};
+	const struct lt_row *r = &lt_gpio_requests[0];
+	u8 out[32];
+	int i;
+
+	memcpy(out, r->icp, r->icp_len);
+	KUNIT_ASSERT_EQ(test, obmf_lstp_encode(ch, out, r->icp_len, 32),
+			(ssize_t)r->wire_len);
+	for (i = 0; i < ARRAY_SIZE(longer); i++) {
+		r = &longer[i];
+		KUNIT_EXPECT_EQ_MSG(test,
+				    obmf_lstp_decode(ch, r->wire, r->wire_len,
+						     out, sizeof(out),
+						     r->pending, NULL),
+				    (ssize_t)r->icp_len, "%s", r->what);
+		KUNIT_EXPECT_MEMEQ_MSG(test, out, r->icp, r->icp_len, "%s",
+				       r->what);
+	}
+}
+
+/*
+ * Malformed after a Get of two lines: fewer states, a state above 1, a
+ * command that has no response, a buffer too short
  */
 static void lt_gpio_decode_bad(struct kunit *test)
 {
 	struct obmf_channel *ch = lt_chan(test, OBMF_TYPE_GPIO);
 	static const struct lt_row bad[] = {
 		{ "one state", 0x00, {}, 0, { 2, 0x80, 1, 0, 1 }, 5 },
-		{ "three states", 0x00, {}, 0, { 2, 0x80, 3, 0, 1, 0, 1 }, 7 },
 		{ "state 2", 0x00, {}, 0, { 2, 0x80, 2, 0, 1, 2 }, 6 },
 		{ "state 0xff", 0x00, {}, 0, { 2, 0x80, 2, 0, 0xff, 0 }, 6 },
-		{ "set with data", 0x01, {}, 0, { 2, 0x80, 1, 0, 0 }, 5 },
-		{ "irq with data", 0x03, {}, 0, { 2, 0x80, 1, 0, 1 }, 5 },
 		{ "command 2", 0x02, {}, 0, { 2, 0x80, 0, 0 }, 4 },
 		{ "command 4", 0x04, {}, 0, { 2, 0x80, 0, 0 }, 4 },
 		{ "command 5", 0x05, {}, 0, { 2, 0x80, 0, 0 }, 4 },
@@ -2511,7 +2726,7 @@ static void lt_ch_reg(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, v, 0);
 	KUNIT_EXPECT_EQ(test, lt_reg_read(i2c, LT_SPEC_CONTROL, &v), 0);
 	KUNIT_EXPECT_EQ(test, v, 0);
-	KUNIT_EXPECT_EQ(test, lt_reg_read(i2c, 0x17, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, lt_reg_read(i2c, OBMF_CH_REG_NR, &v), -EINVAL);
 
 	/* CHANNEL_CONTROL is never written */
 	KUNIT_EXPECT_EQ(test, lt_reg_write(i2c, OBMF_CH_REG_CONTROL, en, en),
@@ -2582,6 +2797,7 @@ static void lt_usb_ids(struct kunit *test)
  */
 struct lt_fake {
 	struct kunit *test;
+	struct obmf_test_sl sl;
 	struct obmf_transport tp;
 	struct obmf_core *core;
 	u8 *blob[LT_BLOBS];
@@ -2615,6 +2831,12 @@ struct lt_fake {
 	size_t gpio_sent_len;
 	int gpio_sends;
 	u8 gpio_out[LT_MSG];
+	/* requests on this channel get no reply; counted, the last kept */
+	u8 silent_ch;
+	int silent_sends;
+	ktime_t silent_t[4];
+	/* lt_bind() leaves the channels without their drivers' buffers */
+	bool lazy;
 };
 
 static atomic_t lt_ids = ATOMIC_INIT(0);
@@ -2719,10 +2941,21 @@ static int lt_send(struct obmf_transport *tp, const void *buf, size_t len,
 	struct lt_fake *f = container_of(tp, struct lt_fake, tp);
 	const u8 *m = buf;
 
+	obmf_test_sl_add(&f->sl, OBMF_TEST_SL_SEND, buf, len);
 	if (len > LT_MSG)
 		return -EMSGSIZE;
 	if (!m[0] && m[1] == OBMF_LSTP_READ_CONFIG && len == 9) {
 		lt_read_config(f, m);
+		return 0;
+	}
+	if (m[0] && m[0] == READ_ONCE(f->silent_ch) &&
+	    !(m[1] & OBMF_HDR_RQRESP)) {
+		memcpy(f->sent, buf, len);
+		f->sent_len = len;
+		f->sent_timeout_ms = timeout_ms;
+		if (f->silent_sends < ARRAY_SIZE(f->silent_t))
+			f->silent_t[f->silent_sends] = ktime_get();
+		WRITE_ONCE(f->silent_sends, f->silent_sends + 1);
 		return 0;
 	}
 	if (!f->reply_len && len >= OBMF_HDR_LEN && lt_gpio_device(f, m, len))
@@ -2743,11 +2976,28 @@ static int lt_send(struct obmf_transport *tp, const void *buf, size_t len,
 
 static int lt_start(struct obmf_transport *tp)
 {
+	obmf_test_sl_add(&container_of(tp, struct lt_fake, tp)->sl,
+			 OBMF_TEST_SL_START, NULL, 0);
 	return 0;
 }
 
 static void lt_stop(struct obmf_transport *tp)
 {
+	obmf_test_sl_add(&container_of(tp, struct lt_fake, tp)->sl,
+			 OBMF_TEST_SL_STOP, NULL, 0);
+}
+
+static void lt_quiesce(struct obmf_transport *tp)
+{
+	obmf_test_sl_add(&container_of(tp, struct lt_fake, tp)->sl,
+			 OBMF_TEST_SL_QUIESCE, NULL, 0);
+}
+
+static int lt_resume(struct obmf_transport *tp)
+{
+	obmf_test_sl_add(&container_of(tp, struct lt_fake, tp)->sl,
+			 OBMF_TEST_SL_RESUME, NULL, 0);
+	return 0;
 }
 
 /* The case unbinds a failed core itself */
@@ -2758,8 +3008,8 @@ static void lt_release(struct obmf_transport *tp)
 static const struct obmf_transport_ops lt_ops = {
 	.start = lt_start,
 	.stop = lt_stop,
-	.quiesce = lt_stop,
-	.resume = lt_start,
+	.quiesce = lt_quiesce,
+	.resume = lt_resume,
 	.send = lt_send,
 	.release = lt_release,
 };
@@ -2789,11 +3039,11 @@ static struct obmf_lstp_gpio_cfg *lt_gpio(u8 *p, const char *name, u8 dir,
 	struct obmf_lstp_gpio_cfg *g = (struct obmf_lstp_gpio_cfg *)p;
 
 	memset(g, 0, sizeof(*g));
-	memcpy(g->line.name, name, strlen(name));
-	g->line.direction = dir;
-	g->line.default_output = dflt;
-	g->line.drive = drive;
-	g->line.bias = bias;
+	memcpy(g->name, name, strlen(name));
+	g->direction = dir;
+	g->default_output = dflt;
+	g->drive = drive;
+	g->bias = bias;
 	g->led_support = led;
 	return g;
 }
@@ -2830,11 +3080,12 @@ static struct lt_fake *lt_create(struct kunit *test, size_t max_msg, int n)
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	f->test = test;
+	obmf_test_sl_init(test, &f->sl);
 	/* a name byte */
 	f->flip_off = 2;
 	g = lt_gpio(gpio + 1, "reset", OBMF_LSTP_GPIO_OUT, OBMF_LSTP_GPIO_Z,
 		    OBMF_LSTP_GPIO_OPEN_DRAIN, 0, 0);
-	g->line.bias_strength = cpu_to_le16(0x0102);
+	g->bias_strength = cpu_to_le16(0x0102);
 	lt_blob(f, 0, OBMF_LSTP_TYPE_MGMT, "lstp-kunit", mgmt, sizeof(mgmt));
 	if (n > 0)
 		lt_blob(f, 1, OBMF_LSTP_TYPE_I2C, "i2c", lt_i2c_cfg,
@@ -2865,7 +3116,7 @@ static void lt_unbind_action(void *data)
 
 static int lt_bind(struct lt_fake *f)
 {
-	int ret;
+	int i, ret;
 
 	KUNIT_ASSERT_EQ(f->test,
 			obmf_dialect_attach(&f->tp, &obmf_lstp_usb_proto), 0);
@@ -2878,7 +3129,32 @@ static int lt_bind(struct lt_fake *f)
 	if (ret)
 		return ret;
 	flush_work(&f->core->bind_work);
-	return f->core->bind_err;
+	if (f->core->bind_err)
+		return f->core->bind_err;
+	/* The buffers each channel's driver would allocate at its enable */
+	for (i = 1; !f->lazy && i < OBMF_NR_CHANNELS; i++)
+		if (f->core->chans[i])
+			KUNIT_ASSERT_EQ(f->test,
+					obmf_ch_bufs_alloc(f->core->chans[i]),
+					0);
+	return 0;
+}
+
+/* The bound on one request in an unbind: a hold, its own wait, and slack */
+#define LT_UB_REQ_MS (2 * OBMF_DEFAULT_TIMEOUT_MS + 300)
+
+/* Waits up to @ms for @n requests on the silent channel */
+static bool __maybe_unused lt_wait_silent(struct lt_fake *f, int n,
+					  unsigned int ms)
+{
+	unsigned int t;
+
+	for (t = 0; t < ms / 20; t++) {
+		if (READ_ONCE(f->silent_sends) >= n)
+			return true;
+		msleep(20);
+	}
+	return READ_ONCE(f->silent_sends) >= n;
 }
 
 /*
@@ -3190,8 +3466,8 @@ static void lt_discover_fail(struct kunit *test)
 }
 
 /*
- * Still full at 0x7fff: cut there; a reply longer than asked: refused.
- * Expected: the zeroed GPIO table's warning, bytes after 255 empty blocks.
+ * Still full at 0x7fff: cut there; replies longer than asked: the bytes
+ * asked for, the same reads.
  */
 static void lt_discover_cut(struct kunit *test)
 {
@@ -3215,13 +3491,18 @@ static void lt_discover_cut(struct kunit *test)
 	f->blob[0][sizeof(struct obmf_lstp_cfg_base) + 1] = 1;
 	lt_blob(f, 1, OBMF_LSTP_TYPE_GPIO, "big", cfg, len);
 	f->long_read = true;
-	KUNIT_EXPECT_EQ(test, lt_bind(f), -EPROTO);
+	KUNIT_ASSERT_EQ(test, lt_bind(f), 0);
+	KUNIT_ASSERT_NOT_NULL(test, f->core->chans[1]);
+	lc = f->core->chans[1]->dialect_data;
+	KUNIT_EXPECT_EQ(test, lc->cfg_len, (size_t)OBMF_LSTP_CFG_END);
+	KUNIT_EXPECT_EQ(test, f->reads,
+			2 + DIV_ROUND_UP(OBMF_LSTP_CFG_END, 490));
 }
 
 /*
  * One channel of @type on packets of @max_msg, its slices cut to @slice.
- * A zeroed GPIO table is 255 empty blocks; the bytes after them get a
- * warning.
+ * A zeroed GPIO table is 255 empty blocks; the bytes after them are
+ * ignored.
  */
 static struct lt_fake *lt_table(struct kunit *test, size_t max_msg, u8 type,
 				const u8 *cfg, size_t len, size_t slice)
@@ -3395,11 +3676,11 @@ static void lt_gpio_table(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, lt_bind(f), 0);
 	*p++ = 6;
 	g = lt_gpio(p, "in0", OBMF_LSTP_GPIO_IN, 0, 0, 2, 0);
-	g->line.persist = 1;
-	g->line.bias_strength = cpu_to_le16(0x1234);
-	g->line.drive_strength = cpu_to_le16(0x5678);
-	g->line.slew_rate = cpu_to_le16(0x9abc);
-	g->line.debounce = cpu_to_le16(0xdef0);
+	g->persist = 1;
+	g->bias_strength = cpu_to_le16(0x1234);
+	g->drive_strength = cpu_to_le16(0x5678);
+	g->slew_rate = cpu_to_le16(0x9abc);
+	g->debounce = cpu_to_le16(0xdef0);
 	g->reserved[0] = 0xff;
 	lt_gpio(p += esz, "od", OBMF_LSTP_GPIO_OUT, OBMF_LSTP_GPIO_Z,
 		OBMF_LSTP_GPIO_OPEN_DRAIN, 0, 0);
@@ -3434,7 +3715,8 @@ static void lt_gpio_table(struct kunit *test)
 		e = lt_gpio_entry(ch, i);
 		KUNIT_EXPECT_EQ_MSG(test, le16_to_cpu(e->index), want[i],
 				    "entry %d", i);
-		KUNIT_EXPECT_FALSE(test, memchr_inv(e->reserved, 0, 3));
+		KUNIT_EXPECT_FALSE(test, memchr_inv(e->reserved, 0,
+						    sizeof(e->reserved)));
 	}
 	e = lt_gpio_entry(ch, 0);
 	KUNIT_EXPECT_STREQ(test, (const char *)e->line.name, "in0");
@@ -3467,7 +3749,79 @@ static void lt_gpio_table(struct kunit *test)
 }
 
 /*
- * 255 blocks at most: the bytes after them are ignored, with one warning.
+ * LSTP GPIOs typed at the offsets of LSTP 1.0, 4.3.1.1 and 4.3.1.2 (a
+ * 48-byte entry: the name, then the options from 0x20, BIAS_PULL_STRENGTH
+ * at option 0x5, LED_SUPPORT at 0xD), never through the dialect's struct,
+ * read back from the OBMF-ICP table at the offsets of Tables 76 and 77:
+ * the 2-byte fields from 0x27, or in Errata 1 (3 Dec 2026), Issue 2, from 0x28
+ * after a reserved byte, the entries 0x32 bytes apart either way. An
+ * output with LED_SUPPORT is left out.
+ */
+static void lt_gpio_wire(struct kunit *test)
+{
+	const bool v100 = IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+	const unsigned int o16 = v100 ? 0x27 : 0x28, rsv = v100 ? 0x2f : 0x30;
+	struct lt_fake *f = lt_create(test, 64, 0);
+	u8 raw[1 + 2 * 48] = { 2 }, *g;
+	struct obmf_channel *ch;
+	const u8 *e;
+	int i;
+
+	KUNIT_ASSERT_EQ(test, lt_bind(f), 0);
+	for (i = 0; i < 2; i++) {
+		g = raw + 1 + i * 48;
+		g[0] = 'a' + i;
+		g[0x20] = OBMF_LSTP_GPIO_IN;
+		g[0x22] = OBMF_LSTP_GPIO_OPEN_DRAIN;
+		g[0x23] = 1;
+		g[0x24] = 2;
+		put_unaligned_le16(0x1234 + i, g + 0x25);
+		put_unaligned_le16(0x5678 + i, g + 0x27);
+		put_unaligned_le16(0x9abc + i, g + 0x29);
+		put_unaligned_le16(0xdef0 + i, g + 0x2b);
+		/* RESERVED at option 0xE: not carried */
+		g[0x2e] = 0xff;
+		g[0x2f] = 0xff;
+	}
+	ch = lt_gpio_translate(test, f, raw, sizeof(raw), 0);
+	KUNIT_ASSERT_EQ(test, ch->info.config_len, 2 + 2 * 0x32);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(ch->info.config), 2);
+	for (i = 0; i < 2; i++) {
+		e = ch->info.config + 2 + i * 0x32;
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le16(e), i, "line %d",
+				    i);
+		KUNIT_EXPECT_EQ_MSG(test, e[0x02], 'a' + i, "line %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, e[0x22], OBMF_LSTP_GPIO_IN, "line %d",
+				    i);
+		KUNIT_EXPECT_EQ_MSG(test, e[0x24], OBMF_LSTP_GPIO_OPEN_DRAIN,
+				    "line %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, e[0x25], 1, "line %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, e[0x26], 2, "line %d", i);
+		KUNIT_EXPECT_FALSE_MSG(test,
+				       memchr_inv(e + 0x27, 0, o16 - 0x27),
+				       "line %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le16(e + o16),
+				    0x1234 + i, "line %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le16(e + o16 + 2),
+				    0x5678 + i, "line %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le16(e + o16 + 4),
+				    0x9abc + i, "line %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le16(e + o16 + 6),
+				    0xdef0 + i, "line %d", i);
+		KUNIT_EXPECT_FALSE_MSG(test, memchr_inv(e + rsv, 0, 0x32 - rsv),
+				       "line %d", i);
+	}
+
+	g = raw + 1 + 48;
+	g[0x20] = OBMF_LSTP_GPIO_OUT;
+	g[0x2d] = OBMF_LSTP_GPIO_LED_HOLD;
+	ch = lt_gpio_translate(test, f, raw, sizeof(raw), 0);
+	KUNIT_ASSERT_EQ(test, ch->info.config_len, 2 + 0x32);
+	KUNIT_EXPECT_EQ(test, ch->info.config[2 + 0x02], 'a');
+}
+
+/*
+ * 255 blocks at most: the bytes after them are ignored.
  * Lines past index 4095 are left out, with one warning, and none of the
  * others wraps.
  */
@@ -3611,14 +3965,18 @@ static void lt_discover_short(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->reads, 3);
 }
 
-/* A device that never answers: each pass times out, then the bind */
+/*
+ * A device that never answers: the first read times out and holds
+ * channel 0, no late answer ends the hold within one more wait, so the
+ * bind fails there, with nothing more read
+ */
 static void lt_discover_silent(struct kunit *test)
 {
 	struct lt_fake *f = lt_create(test, 64, 1);
 
 	f->silent = true;
 	KUNIT_EXPECT_EQ(test, lt_bind(f), -ETIMEDOUT);
-	KUNIT_EXPECT_EQ(test, f->reads, 3);
+	KUNIT_EXPECT_EQ(test, f->reads, 1);
 }
 
 static void lt_set_reply(struct lt_fake *f, const u8 *m, size_t len)
@@ -3661,11 +4019,14 @@ static void lt_i2c_round_trip(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, f->sent, wire, sizeof(wire));
 	KUNIT_ASSERT_EQ(test, len, sizeof(resp_want));
 	KUNIT_EXPECT_MEMEQ(test, resp, resp_want, sizeof(resp_want));
-	/* The decoded response does not fit the caller's buffer */
+	/* A decoded response longer than the caller's buffer: cut to it */
+	memset(resp, 0, sizeof(resp));
 	KUNIT_EXPECT_EQ(test,
 			obmf_ch_request(ch, 0x03, req, sizeof(req), resp, 4,
 					&len, 0),
-			-EPROTO);
+			0);
+	KUNIT_EXPECT_EQ(test, len, 4);
+	KUNIT_EXPECT_MEMEQ(test, resp, resp_want, 4);
 
 	for (i = 0; i < ARRAY_SIZE(st); i++) {
 		obmf_lstp_hdr(m, 1, 0x80 | st[i].status, 0);
@@ -3682,14 +4043,16 @@ static void lt_i2c_round_trip(struct kunit *test)
 	errs = atomic_long_read(&f->core->events[OBMF_EV_DEVICE_ERROR]);
 	KUNIT_EXPECT_EQ(test, errs, 2);
 
-	/* A write's reply with data */
+	/* A write's reply with data: the write's success, nothing read */
 	lt_set_reply(f, reply, sizeof(reply));
 	KUNIT_EXPECT_EQ(test,
 			obmf_ch_request(ch, 0x01, wr, sizeof(wr), resp,
 					sizeof(resp), &len, 0),
-			-EPROTO);
+			0);
+	KUNIT_EXPECT_EQ(test, len, 3);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(resp), 0);
 	KUNIT_EXPECT_EQ(test,
-			atomic_long_read(&ch->cnt[OBMF_CH_PROTOCOL_ERRORS]), 2);
+			atomic_long_read(&ch->cnt[OBMF_CH_PROTOCOL_ERRORS]), 0);
 	/* Refused before it is sent */
 	i = f->sends;
 	KUNIT_EXPECT_EQ(test,
@@ -3778,7 +4141,8 @@ static void lt_spi_round_trip(struct kunit *test)
 /*
  * At 64-byte packets P is 60: a write and a write-read of P bytes fill
  * the link, one byte more does not; a read reply of P bytes fits the
- * channel's response limit
+ * channel's response limit, which is its answer limit too; device
+ * requests are taken as large as responses
  */
 static void lt_spi_limit(struct kunit *test)
 {
@@ -3793,6 +4157,9 @@ static void lt_spi_limit(struct kunit *test)
 	p = cap - OBMF_HDR_LEN;
 	KUNIT_EXPECT_EQ(test, ch->info.max_req, p + 5);
 	KUNIT_EXPECT_EQ(test, ch->info.max_resp, p + 3);
+	/* The device's limits are kept: the answer limit is the response's */
+	KUNIT_EXPECT_EQ(test, ch->info.max_answer, p + 3);
+	KUNIT_EXPECT_EQ(test, ch->dreq_cap, ch->rx_cap);
 	for (i = 0; i < ARRAY_SIZE(cmds); i++) {
 		len = OBMF_HDR_LEN + 5 + p;
 		memset(buf, 0xa5, sizeof(buf));
@@ -3821,6 +4188,7 @@ static void lt_spi_limit(struct kunit *test)
 /* A UART write through the core, ACK then NACK */
 static void lt_uart_round_trip(struct kunit *test)
 {
+	static const u8 ack_data[] = { 2, 0x80, 1, 0, 0x5a };
 	static const u8 wire[] = { 2, 0x08, 2, 0, 'h', 'i' };
 	static const u8 req[] = { 2, 0, 'h', 'i' };
 	static const u8 ack[] = { 0, 2, 0 };
@@ -3840,6 +4208,16 @@ static void lt_uart_round_trip(struct kunit *test)
 					sizeof(resp), &len, 0),
 			0);
 	KUNIT_EXPECT_MEMEQ(test, f->sent, wire, sizeof(wire));
+	KUNIT_ASSERT_EQ(test, len, sizeof(ack));
+	KUNIT_EXPECT_MEMEQ(test, resp, ack, sizeof(ack));
+
+	/* An ACK with a byte of data: the same ACK */
+	lt_set_reply(f, ack_data, sizeof(ack_data));
+	memset(resp, 0, sizeof(resp));
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 0x01, req, sizeof(req), resp,
+					sizeof(resp), &len, 0),
+			0);
 	KUNIT_ASSERT_EQ(test, len, sizeof(ack));
 	KUNIT_EXPECT_MEMEQ(test, resp, ack, sizeof(ack));
 
@@ -4001,8 +4379,8 @@ static void lt_gpio_round_trip(struct kunit *test)
 
 /*
  * With no driver the UART device's write is refused with a NACK; an
- * unknown command is malformed and answered NOT_SUPP, so the device does
- * not send it again. A malformed IPMI request is owed an answer, which
+ * unknown command is malformed and answered NOT_SUPP, which does not ask
+ * for it again. A malformed IPMI request is owed an answer, which
  * LSTP has no form for, so none is sent; a malformed I2C device request
  * is owed none.
  */
@@ -4068,6 +4446,43 @@ static void lt_default_answer(struct kunit *test)
 }
 
 /*
+ * On LSTP, a channel no driver enabled has no send buffer, reply buffer
+ * or reserve, only the dialect's decode buffers; a UART write on
+ * it is decoded and refused with a NACK, and leaves no record
+ */
+static void lt_lazy_unbound(struct kunit *test)
+{
+	static const u8 write[] = { 2, 0x00, 2, 0, 'h', 'i' };
+	static const u8 nack[] = { 2, 0x84, 0, 0 };
+	struct lt_fake *f = lt_create(test, 64, 2);
+	struct obmf_channel *ch;
+	int i;
+
+	f->lazy = true;
+	KUNIT_ASSERT_EQ(test, lt_bind(f), 0);
+	ch = f->core->chans[2];
+	KUNIT_ASSERT_NOT_NULL(test, ch);
+	KUNIT_ASSERT_NULL(test, ch->fdev->adev.dev.driver);
+	for (i = 1; i <= 2; i++) {
+		KUNIT_EXPECT_NULL(test, f->core->chans[i]->tx_buf);
+		KUNIT_EXPECT_NULL(test, f->core->chans[i]->slot.buf);
+		KUNIT_EXPECT_NULL(test, f->core->chans[i]->reserve[0]);
+		KUNIT_EXPECT_NOT_NULL(test, f->core->chans[i]->dreq_dec);
+	}
+
+	obmf_core_rx(f->core, write, sizeof(write));
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, f->sends, 1);
+	KUNIT_EXPECT_EQ(test, f->sent_len, sizeof(nack));
+	KUNIT_EXPECT_MEMEQ(test, f->sent, nack, sizeof(nack));
+	KUNIT_EXPECT_EQ(test,
+			atomic_long_read(&ch->cnt[OBMF_CH_DEFAULT_ANSWERS]), 1);
+	KUNIT_EXPECT_EQ(test, ch->used, 0);
+	KUNIT_EXPECT_EQ(test, ch->queued, 0);
+	KUNIT_EXPECT_NULL(test, ch->tx_buf);
+}
+
+/*
  * Channel 0 takes device requests before publish; an empty one
  * is counted, not reported, while discovering
  */
@@ -4093,6 +4508,92 @@ static void lt_rx_before_publish(struct kunit *test)
 			atomic_long_read(&core->cnt[OBMF_IF_RX_MALFORMED]), 1);
 	KUNIT_EXPECT_EQ(test, atomic_long_read(&core->events[OBMF_EV_BAD_DREQ]),
 			0);
+}
+
+/*
+ * A UART write and an IRQ_EVENT before the channel table are kept; once
+ * it is published, the write gets the NACK status, which the device may
+ * send again, and the IRQ_EVENT, which has no response, gets none
+ */
+static void lt_early_answer(struct kunit *test)
+{
+	static const u8 write[] = { 2, 0x00, 2, 0, 'h', 'i' };
+	static const u8 irq[] = { 3, OBMF_LSTP_GPIO_IRQ_EVENT, 3, 0, 1, 0, 1 };
+	static const u8 nack[] = { 2, 0x84, 0, 0 };
+	struct lt_fake *f = lt_create(test, 64, 3);
+	struct obmf_channel *ch;
+	int ret;
+
+	KUNIT_ASSERT_EQ(test, obmf_dialect_attach(&f->tp, &obmf_lstp_usb_proto),
+			0);
+	f->core = obmf_core_create(&f->tp);
+	KUNIT_ASSERT_NOT_NULL(test, f->core);
+	ret = kunit_add_action_or_reset(test, lt_unbind_action, f);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	obmf_core_rx(f->core, write, sizeof(write));
+	obmf_core_rx(f->core, irq, sizeof(irq));
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&f->core->cnt[OBMF_IF_RX_EARLY]),
+			2);
+
+	KUNIT_ASSERT_EQ(test, obmf_core_bind(f->core), 0);
+	flush_work(&f->core->bind_work);
+	KUNIT_ASSERT_EQ(test, f->core->bind_err, 0);
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, f->sends, 1);
+	KUNIT_EXPECT_EQ(test, f->sent_len, sizeof(nack));
+	KUNIT_EXPECT_MEMEQ(test, f->sent, nack, sizeof(nack));
+	ch = f->core->chans[2];
+	KUNIT_ASSERT_NOT_NULL(test, ch);
+	KUNIT_EXPECT_EQ(test,
+			atomic_long_read(&ch->cnt[OBMF_CH_DEFAULT_ANSWERS]), 1);
+	ch = f->core->chans[3];
+	KUNIT_ASSERT_NOT_NULL(test, ch);
+	KUNIT_EXPECT_EQ(test,
+			atomic_long_read(&ch->cnt[OBMF_CH_DEFAULT_ANSWERS]), 0);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&ch->cnt[OBMF_CH_RX_DROPPED]),
+			1);
+}
+
+/*
+ * An IPMI message and a UART command other than WRITE that come before
+ * the channel table: once it is published the IPMI channel's default
+ * answer is due but LSTP has none, so nothing is sent; the UART command,
+ * not decoded when kept, gets the NACK status, not the NOT_SUPP the
+ * normal path gives a command it cannot decode
+ */
+static void lt_early_ipmi(struct kunit *test)
+{
+	static const u8 ipmi[] = { 3, 0x00, 1, 0, 0x20 };
+	static const u8 unknown[] = { 2, 0x01, 0, 0 };
+	static const u8 nack[] = { 2, 0x84, 0, 0 };
+	struct lt_fake *f = lt_create(test, 64, 3);
+	struct obmf_channel *ch;
+	int ret;
+
+	lt_blob(f, 3, OBMF_LSTP_TYPE_IPMI, "ipmi", lt_i2c_cfg, 0);
+	KUNIT_ASSERT_EQ(test, obmf_dialect_attach(&f->tp, &obmf_lstp_usb_proto),
+			0);
+	f->core = obmf_core_create(&f->tp);
+	KUNIT_ASSERT_NOT_NULL(test, f->core);
+	ret = kunit_add_action_or_reset(test, lt_unbind_action, f);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	obmf_core_rx(f->core, ipmi, sizeof(ipmi));
+	obmf_core_rx(f->core, unknown, sizeof(unknown));
+
+	KUNIT_ASSERT_EQ(test, obmf_core_bind(f->core), 0);
+	flush_work(&f->core->bind_work);
+	KUNIT_ASSERT_EQ(test, f->core->bind_err, 0);
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, f->sends, 1);
+	KUNIT_EXPECT_EQ(test, f->sent_len, sizeof(nack));
+	KUNIT_EXPECT_MEMEQ(test, f->sent, nack, sizeof(nack));
+	ch = f->core->chans[3];
+	KUNIT_ASSERT_NOT_NULL(test, ch);
+	KUNIT_EXPECT_EQ(test, ch->info.type, OBMF_TYPE_IPMI);
+	KUNIT_EXPECT_EQ(test,
+			atomic_long_read(&ch->cnt[OBMF_CH_DEFAULT_ANSWERS]), 1);
+	ret = atomic_long_read(&f->core->cnt[OBMF_IF_RX_MALFORMED]);
+	KUNIT_EXPECT_EQ(test, ret, 0);
 }
 
 /* The serial driver on an LSTP device; only when built in */
@@ -4298,6 +4799,64 @@ static void lt_uart_refused(struct kunit *test)
 	KUNIT_EXPECT_LT(test, wait, 2 * OBMF_DEFAULT_TIMEOUT_MS);
 }
 
+/*
+ * The serial driver unbound while the device has stopped answering and a
+ * UART write, encoded for LSTP, waits for its answer on the open port:
+ * the try got no answer, and the characters are not sent again. The
+ * unbind hangs the tty up and returns without waiting out the owed
+ * answer; the hangup forgets the characters, with no report, the core
+ * stays live and nothing is sent after.
+ */
+static void lt_uart_unbind_silent(struct kunit *test)
+{
+	static const u8 hi[] = { 'h', 'i' };
+	struct lt_fake *f = lt_create(test, 64, 2);
+	struct tty_struct *tty;
+	struct obmf_channel *ch;
+	unsigned int first_ms;
+	struct device *dev;
+	ktime_t start;
+	long ev;
+	int n;
+
+	KUNIT_ASSERT_EQ(test, lt_bind(f), 0);
+	ch = f->core->chans[2];
+	KUNIT_ASSERT_NOT_NULL(test, ch);
+	tty = lt_tty_open(test, ch);
+	dev = &ch->fdev->adev.dev;
+	ev = atomic_long_read(&f->core->events[OBMF_EV_TX_DROPPED]);
+	WRITE_ONCE(f->silent_ch, 2);
+	KUNIT_ASSERT_EQ(test, tty->ops->write(tty, hi, sizeof(hi)), sizeof(hi));
+	KUNIT_ASSERT_TRUE(test, lt_wait_silent(f, 1, 1000));
+	first_ms = f->sent_timeout_ms;
+	KUNIT_EXPECT_LT(test, first_ms, 2 * OBMF_DEFAULT_TIMEOUT_MS);
+	KUNIT_EXPECT_EQ(test, f->sent_len, OBMF_HDR_LEN + sizeof(hi));
+	KUNIT_EXPECT_MEMEQ(test, f->sent + OBMF_HDR_LEN, hi, sizeof(hi));
+	msleep(first_ms + 300);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->silent_sends), 1);
+	KUNIT_EXPECT_EQ(test, tty->ops->chars_in_buffer(tty), sizeof(hi));
+
+	start = ktime_get();
+	device_release_driver(dev);
+	KUNIT_EXPECT_NULL(test, dev->driver);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), start),
+			OBMF_DEFAULT_TIMEOUT_MS / 2);
+	KUNIT_EXPECT_TRUE(test, test_bit(TTY_HUPPED, &tty->flags));
+	KUNIT_EXPECT_EQ(test, tty->ops->chars_in_buffer(tty), 0);
+	KUNIT_EXPECT_EQ(test,
+			atomic_long_read(&f->core->events[OBMF_EV_TX_DROPPED]),
+			ev);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->silent_sends), 1);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+	n = READ_ONCE(f->silent_sends) + READ_ONCE(f->sends);
+	msleep(100);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->silent_sends) + READ_ONCE(f->sends),
+			n);
+	/* Hung up: closed without the close operation */
+	kunit_remove_action(test, lt_tty_close, tty);
+	tty_kclose(tty);
+}
+
 #endif /* IS_BUILTIN(CONFIG_OBMF_TTY) */
 
 /* After a wire transfer on its slot, a request's reply is decoded again */
@@ -4331,6 +4890,156 @@ static void lt_wire_then_request(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, resp, resp_want, sizeof(resp_want));
 }
 
+/* The stop, as a request waiting for a held channel sees it */
+static int lt_stop_stub(struct obmf_core *core, struct obmf_slot *slot,
+			unsigned int wait_ms)
+{
+	WRITE_ONCE(core->state, OBMF_STOPPED);
+	return -ENODEV;
+}
+
+/*
+ * A wire request the stop ends gets -ESHUTDOWN, as obmf_ch_request();
+ * one that begins after the stop, the core still stopping, gets -ENODEV.
+ * Nothing is sent.
+ */
+static void lt_wire_stopped(struct kunit *test)
+{
+	struct lt_fake *f = lt_create(test, 64, 1);
+	u8 msg[OBMF_HDR_LEN], reply[OBMF_HDR_LEN];
+	struct obmf_channel *ch;
+	size_t len;
+	int sends;
+
+	KUNIT_ASSERT_EQ(test, lt_bind(f), 0);
+	ch = f->core->chans[1];
+	KUNIT_ASSERT_NOT_NULL(test, ch);
+	obmf_lstp_hdr(msg, 1, OBMF_LSTP_I2C_BUS_RECOVERY, 0);
+	sends = READ_ONCE(f->sends);
+	scoped_guard(spinlock_irqsave, &ch->slot.rx_lock)
+		ch->slot.held = true;
+	kunit_activate_static_stub(test, obmf_slot_wait_late, lt_stop_stub);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_xfer_wire(ch, msg, sizeof(msg), reply,
+					  sizeof(reply), &len, 0),
+			-ESHUTDOWN);
+	WRITE_ONCE(f->core->state, OBMF_STOPPING);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_xfer_wire(ch, msg, sizeof(msg), reply,
+					  sizeof(reply), &len, 0),
+			-ENODEV);
+	kunit_deactivate_static_stub(test, obmf_slot_wait_late);
+	scoped_guard(spinlock_irqsave, &ch->slot.rx_lock)
+		ch->slot.held = false;
+	WRITE_ONCE(f->core->state, OBMF_LIVE);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends);
+}
+
+/* A wire request run from a work item, so the case can act while it waits */
+struct lt_wire_call {
+	struct work_struct work;
+	struct obmf_channel *ch;
+	u8 msg[OBMF_HDR_LEN];
+	u8 reply[OBMF_HDR_LEN];
+	int ret;
+	struct completion done;
+};
+
+static void lt_wire_work(struct work_struct *w)
+{
+	struct lt_wire_call *c = container_of(w, struct lt_wire_call, work);
+	size_t len;
+
+	c->ret = obmf_ch_xfer_wire(c->ch, c->msg, sizeof(c->msg), c->reply,
+				   sizeof(c->reply), &len, 0);
+	complete(&c->done);
+}
+
+/*
+ * A wire request waiting for its turn on the slot, as behind a request in
+ * flight, when the core stops: it began before the stop and gets
+ * -ESHUTDOWN when it takes the slot. Nothing is sent.
+ */
+static void lt_wire_queued_stop(struct kunit *test)
+{
+	struct lt_fake *f = lt_create(test, 64, 1);
+	struct lt_wire_call *c;
+	struct obmf_channel *ch;
+	int sends;
+
+	KUNIT_ASSERT_EQ(test, lt_bind(f), 0);
+	ch = f->core->chans[1];
+	KUNIT_ASSERT_NOT_NULL(test, ch);
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	c->ch = ch;
+	obmf_lstp_hdr(c->msg, 1, OBMF_LSTP_I2C_BUS_RECOVERY, 0);
+	init_completion(&c->done);
+	INIT_WORK(&c->work, lt_wire_work);
+	sends = READ_ONCE(f->sends);
+	mutex_lock(&ch->slot.lock);
+	queue_work(system_dfl_wq, &c->work);
+	/*
+	 * Long enough for it to wait on the slot; if it were not yet in the
+	 * call it would begin after the stop and the row would fail, never
+	 * pass wrongly
+	 */
+	msleep(200);
+	KUNIT_EXPECT_FALSE(test, completion_done(&c->done));
+	WRITE_ONCE(f->core->state, OBMF_STOPPED);
+	mutex_unlock(&ch->slot.lock);
+	KUNIT_EXPECT_TRUE(test, wait_for_completion_timeout(&c->done, 5 * HZ));
+	flush_work(&c->work);
+	WRITE_ONCE(f->core->state, OBMF_LIVE);
+	KUNIT_EXPECT_EQ(test, c->ret, -ESHUTDOWN);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends);
+}
+
+/*
+ * An I2C read the device answers after its timeout: the channel is held
+ * until the late response, which the dialect decodes for the request
+ * that timed out and obmf_ch_owed() then returns; another request
+ * meanwhile fails -EBUSY, nothing sent
+ */
+static void lt_owed_reply(struct kunit *test)
+{
+	static const u8 reply[] = { 1, 0x80, 2, 0, 0x5a, 0xa5 };
+	static const u8 resp_want[] = { 2, 0, 0, 0x5a, 0xa5 };
+	static const u8 req[] = { 0x50, 2, 0, 0x10 };
+	struct lt_fake *f = lt_create(test, 64, 2);
+	struct obmf_channel *ch;
+	int sends, ret;
+	u8 resp[16];
+	size_t len;
+
+	KUNIT_ASSERT_EQ(test, lt_bind(f), 0);
+	ch = f->core->chans[1];
+	KUNIT_ASSERT_NOT_NULL(test, ch);
+	WRITE_ONCE(f->silent_ch, 1);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 0x03, req, sizeof(req), resp,
+					sizeof(resp), &len, 50),
+			-ETIMEDOUT);
+	sends = READ_ONCE(f->silent_sends) + READ_ONCE(f->sends);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 0x03, req, sizeof(req), resp,
+					sizeof(resp), &len, 50),
+			-EBUSY);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->silent_sends) + READ_ONCE(f->sends),
+			sends);
+	obmf_core_rx(f->core, reply, sizeof(reply));
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&ch->cnt[OBMF_CH_RX_LATE]), 1);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->slot.held));
+	memset(resp, 0, sizeof(resp));
+	ret = obmf_ch_owed(ch, 0x03, resp, sizeof(resp), &len, 50);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, len, sizeof(resp_want));
+	KUNIT_EXPECT_MEMEQ(test, resp, resp_want, sizeof(resp_want));
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_owed(ch, 0x03, resp, sizeof(resp), &len, 50),
+			-ENOENT);
+}
+
 /* A response with no request waiting is counted late, not delivered */
 static void lt_late_reply(struct kunit *test)
 {
@@ -4355,8 +5064,8 @@ static void lt_i2c_recovery(struct kunit *test)
 	static const u8 body[] = { 1, 0x80, 1, 0, 0xaa };
 	struct lt_fake *f = lt_create(test, 64, 1);
 	struct obmf_channel *ch;
-	u8 status, specific, m[4];
-	int sends;
+	u8 status, specific, control, m[4];
+	int sends, ret;
 
 	KUNIT_ASSERT_EQ(test, lt_bind(f), 0);
 	ch = f->core->chans[1];
@@ -4398,13 +5107,68 @@ static void lt_i2c_recovery(struct kunit *test)
 			0);
 	KUNIT_EXPECT_EQ(test, specific, OBMF_I2C_RECOVERY_FAILED);
 
-	/* BUS_RECOVERY's reply has no body */
+	/* BUS_RECOVERY's reply has no body: one is not read */
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_control_update(ch->fdev, OBMF_I2C_CLEAR_STATUS,
+					       OBMF_I2C_CLEAR_STATUS),
+			0);
 	lt_set_reply(f, body, sizeof(body));
 	KUNIT_EXPECT_EQ(test,
 			obmf_ch_control_update(ch->fdev,
 					       OBMF_I2C_TRIGGER_RECOVERY,
 					       OBMF_I2C_TRIGGER_RECOVERY),
-			-EMSGSIZE);
+			0);
+	KUNIT_EXPECT_EQ(test, obmf_ch_status_read(ch->fdev, &status, &specific),
+			0);
+	KUNIT_EXPECT_EQ(test, specific, OBMF_I2C_RECOVERY_SUCCESS);
+
+	/* The type-specific bytes, with no request */
+	sends = f->sends;
+	ret = obmf_ch_specific_read(ch->fdev, &specific, &control);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, specific, OBMF_I2C_RECOVERY_SUCCESS);
+	KUNIT_EXPECT_EQ(test, control, 0);
+	KUNIT_EXPECT_EQ(test, f->sends, sends);
+}
+
+/*
+ * obmf_request_status() gives the OBMF-ICP status of the answer, and 0
+ * for an LSTP status with no OBMF-ICP code, whatever its value
+ */
+static void lt_request_status(struct kunit *test)
+{
+	static const u8 req[] = { 0x50, 2, 0, 0x10 };
+	static const struct {
+		u8 lstp;
+		u8 icp;
+		int err;
+	} st[] = {
+		{ 0x03, OBMF_STATUS_BUSY, -EBUSY },
+		{ 0x04, OBMF_STATUS_I2C_NACK, -ENXIO },
+		{ 0x42, 0, -EIO },
+	};
+	struct lt_fake *f = lt_create(test, 64, 1);
+	struct obmf_channel *ch;
+	u8 resp[16], m[4], status;
+	size_t len;
+	int i;
+
+	KUNIT_ASSERT_EQ(test, lt_bind(f), 0);
+	ch = f->core->chans[1];
+	KUNIT_ASSERT_NOT_NULL(test, ch->fdev);
+	for (i = 0; i < ARRAY_SIZE(st); i++) {
+		obmf_lstp_hdr(m, 1, 0x80 | st[i].lstp, 0);
+		lt_set_reply(f, m, sizeof(m));
+		status = 0xff;
+		KUNIT_EXPECT_EQ_MSG(test,
+				    obmf_request_status(ch->fdev, 0x03, req,
+							sizeof(req), resp,
+							sizeof(resp), &len, 0,
+							&status),
+				    st[i].err, "status %#x", st[i].lstp);
+		KUNIT_EXPECT_EQ_MSG(test, status, st[i].icp, "status %#x",
+				    st[i].lstp);
+	}
 }
 
 /* An OBMF-ICP I2C request of @len bytes, header included, to 0x50 */
@@ -4554,10 +5318,10 @@ static int lt_recover(struct i2c_adapter *adap)
 }
 
 /*
- * The adapter has no bus recovery, though LSTP offers BUS_RECOVERY, and
- * i2c_recover_bus() gives -EBUSY without a request. LSTP_BUSY,
- * LSTP_TIMEOUT or no response fails the transfer, and nothing else is
- * sent.
+ * The adapter has the bus recovery LSTP offers, but a failed transfer
+ * starts none: LSTP_BUSY, LSTP_TIMEOUT, a status of the values the I2C
+ * table gives timeout and busy bus, or no response fails the transfer,
+ * and nothing else is sent.
  */
 static void lt_i2c_no_recovery(struct kunit *test)
 {
@@ -4567,6 +5331,9 @@ static void lt_i2c_no_recovery(struct kunit *test)
 	} st[] = {
 		{ 0x03, -EBUSY },
 		{ 0x02, -ETIMEDOUT },
+		/* no LSTP status: not the I2C table's codes */
+		{ 0x40, -EIO },
+		{ 0x42, -EIO },
 	};
 	struct lt_fake *f = lt_create(test, 64, 1);
 	union i2c_smbus_data data;
@@ -4576,9 +5343,7 @@ static void lt_i2c_no_recovery(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test, lt_bind(f), 0);
 	adap = lt_adapter(f);
-	KUNIT_EXPECT_NULL(test, adap->bus_recovery_info);
-	KUNIT_EXPECT_EQ(test, lt_recover(adap), -EBUSY);
-	KUNIT_EXPECT_EQ(test, f->sends, 0);
+	KUNIT_EXPECT_NOT_NULL(test, adap->bus_recovery_info);
 	for (i = 0; i < ARRAY_SIZE(st); i++) {
 		obmf_lstp_hdr(m, 1, 0x80 | st[i].status, 0);
 		lt_set_reply(f, m, sizeof(m));
@@ -4591,6 +5356,35 @@ static void lt_i2c_no_recovery(struct kunit *test)
 	f->reply_len = 0;
 	KUNIT_EXPECT_EQ(test, lt_read_byte(adap, &data), -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, f->sends, ARRAY_SIZE(st) + 1);
+}
+
+/*
+ * i2c_recover_bus() sends BUS_RECOVERY, one request each time: a success
+ * response gives 0, an error response -EBUSY, and the result of the
+ * first is not taken for the second
+ */
+static void lt_i2c_recover(struct kunit *test)
+{
+	static const u8 wire[] = { 1, OBMF_LSTP_I2C_BUS_RECOVERY, 0, 0 };
+	struct lt_fake *f = lt_create(test, 64, 1);
+	struct i2c_adapter *adap;
+	u8 m[4];
+
+	KUNIT_ASSERT_EQ(test, lt_bind(f), 0);
+	adap = lt_adapter(f);
+	KUNIT_ASSERT_NOT_NULL(test, adap->bus_recovery_info);
+
+	obmf_lstp_hdr(m, 1, 0x80, 0);
+	lt_set_reply(f, m, sizeof(m));
+	KUNIT_EXPECT_EQ(test, lt_recover(adap), 0);
+	KUNIT_EXPECT_EQ(test, f->sends, 1);
+	KUNIT_EXPECT_MEMEQ(test, f->sent, wire, sizeof(wire));
+
+	obmf_lstp_hdr(m, 1, 0x80 | 0x01, 0);
+	lt_set_reply(f, m, sizeof(m));
+	KUNIT_EXPECT_EQ(test, lt_recover(adap), -EBUSY);
+	KUNIT_EXPECT_EQ(test, f->sends, 2);
+	KUNIT_EXPECT_MEMEQ(test, f->sent, wire, sizeof(wire));
 }
 
 /* A device reply delivered from a work item, after a delay */
@@ -5111,6 +5905,178 @@ static void lt_gpio_irq(struct kunit *test)
 }
 
 /*
+ * A SET_IRQ_CONFIG the device refuses, here LSTP_BUSY, is an event; the
+ * request still succeeds. After a refused first trigger the line is not
+ * armed and its edge is counted unused; after a refused change it stays
+ * armed on the old trigger. The next sync sends the trigger again. A
+ * disable refused as the interrupt is freed is taken as sent: not sent
+ * again, the line's edges counted unused, and the next request sends its
+ * trigger.
+ */
+static void lt_gpio_irq_failed(struct kunit *test)
+{
+	static const u8 on[] = { 3, 0x03, 3, 0, 0x00, 0x00, 0x01 };
+	static const u8 fall[] = { 3, 0x03, 3, 0, 0x00, 0x00, 0x02 };
+	static const u8 off[] = { 3, 0x03, 3, 0, 0x00, 0x00, 0x00 };
+	static const u8 ev[] = { 3, 0x04, 3, 0, 0x00, 0x00, 0x01 };
+	struct lt_fake *f = lt_create(test, 64, 3);
+	u8 gpio[1 + sizeof(struct obmf_lstp_gpio_cfg)] = { 1 };
+	atomic_t *calls = kunit_kzalloc(test, sizeof(*calls), GFP_KERNEL);
+	atomic_long_t *irq_ev, *unused;
+	u8 busy[OBMF_HDR_LEN];
+	struct gpio_chip *gc;
+	int irq;
+
+	KUNIT_ASSERT_NOT_NULL(test, calls);
+	lt_gpio(gpio + 1, "irq", OBMF_LSTP_GPIO_IN, 0, 0, 0, 0);
+	lt_blob(f, 3, OBMF_LSTP_TYPE_GPIO, "gpio", gpio, sizeof(gpio));
+	KUNIT_ASSERT_EQ(test, lt_bind(f), 0);
+	gc = lt_gpio_chip(f, 3);
+	KUNIT_ASSERT_NOT_NULL(test, gc);
+	irq_ev = &f->core->events[OBMF_EV_GPIO_IRQ];
+	unused = &f->core->events[OBMF_EV_GPIO_IRQ_UNUSED];
+	irq = gpiod_to_irq(lt_gpio_desc(test, gc, 0));
+	KUNIT_ASSERT_GT(test, irq, 0);
+	obmf_lstp_hdr(busy, 3, OBMF_HDR_RQRESP | OBMF_LSTP_BUSY, 0);
+
+	lt_set_reply(f, busy, sizeof(busy));
+	KUNIT_ASSERT_EQ(test,
+			request_threaded_irq(irq, NULL, lt_irq_thread,
+					     IRQF_ONESHOT | IRQF_TRIGGER_RISING,
+					     "kunit", calls),
+			0);
+	KUNIT_EXPECT_EQ(test, f->sends, 1);
+	KUNIT_EXPECT_EQ(test, f->sent_len, sizeof(on));
+	KUNIT_EXPECT_MEMEQ(test, f->sent, on, sizeof(on));
+	KUNIT_EXPECT_EQ(test, atomic_long_read(irq_ev), 1);
+	f->reply_len = 0;
+	obmf_core_rx(f->core, ev, sizeof(ev));
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(calls), 0);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(unused), 1);
+
+	KUNIT_EXPECT_EQ(test, irq_set_irq_type(irq, IRQ_TYPE_EDGE_RISING), 0);
+	KUNIT_EXPECT_EQ(test, f->gpio_sends, 1);
+	KUNIT_EXPECT_EQ(test, f->gpio_sent_len, sizeof(on));
+	KUNIT_EXPECT_MEMEQ(test, f->gpio_sent, on, sizeof(on));
+	obmf_core_rx(f->core, ev, sizeof(ev));
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(calls), 1);
+
+	/* A refused change: armed on the old trigger, then sent again */
+	lt_set_reply(f, busy, sizeof(busy));
+	KUNIT_EXPECT_EQ(test, irq_set_irq_type(irq, IRQ_TYPE_EDGE_FALLING), 0);
+	KUNIT_EXPECT_EQ(test, f->sends, 2);
+	KUNIT_EXPECT_MEMEQ(test, f->sent, fall, sizeof(fall));
+	KUNIT_EXPECT_EQ(test, atomic_long_read(irq_ev), 2);
+	f->reply_len = 0;
+	obmf_core_rx(f->core, ev, sizeof(ev));
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(calls), 2);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(unused), 1);
+	KUNIT_EXPECT_EQ(test, irq_set_irq_type(irq, IRQ_TYPE_EDGE_FALLING), 0);
+	KUNIT_EXPECT_EQ(test, f->gpio_sends, 2);
+	KUNIT_EXPECT_MEMEQ(test, f->gpio_sent, fall, sizeof(fall));
+
+	/* A refused disable is not sent again at free_irq()'s second sync */
+	lt_set_reply(f, busy, sizeof(busy));
+	free_irq(irq, calls);
+	KUNIT_EXPECT_EQ(test, f->sends, 3);
+	KUNIT_EXPECT_MEMEQ(test, f->sent, off, sizeof(off));
+	KUNIT_EXPECT_EQ(test, atomic_long_read(irq_ev), 3);
+	f->reply_len = 0;
+	obmf_core_rx(f->core, ev, sizeof(ev));
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(unused), 2);
+
+	/* The next request sends its trigger, whatever the device took */
+	KUNIT_ASSERT_EQ(test,
+			request_threaded_irq(irq, NULL, lt_irq_thread,
+					     IRQF_ONESHOT | IRQF_TRIGGER_RISING,
+					     "kunit", calls),
+			0);
+	KUNIT_EXPECT_EQ(test, f->gpio_sends, 3);
+	KUNIT_EXPECT_MEMEQ(test, f->gpio_sent, on, sizeof(on));
+	obmf_core_rx(f->core, ev, sizeof(ev));
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(calls), 3);
+	free_irq(irq, calls);
+	KUNIT_EXPECT_EQ(test, f->gpio_sends, 4);
+	KUNIT_EXPECT_MEMEQ(test, f->gpio_sent, off, sizeof(off));
+	KUNIT_EXPECT_EQ(test, f->sends, 3);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(irq_ev), 3);
+}
+
+/*
+ * A SET_IRQ_CONFIG of falling whose reply comes after the wait may have
+ * been taken: the line stays armed, the change back to rising is sent,
+ * and after another such falling the same falling is sent again.
+ */
+static void lt_gpio_irq_lost(struct kunit *test)
+{
+	static const u8 on[] = { 3, 0x03, 3, 0, 0x00, 0x00, 0x01 };
+	static const u8 fall[] = { 3, 0x03, 3, 0, 0x00, 0x00, 0x02 };
+	static const u8 ev[] = { 3, 0x04, 3, 0, 0x00, 0x00, 0x01 };
+	static const u8 reply[] = { 3, 0x80, 0, 0 };
+	struct lt_fake *f = lt_create(test, 64, 3);
+	u8 gpio[1 + sizeof(struct obmf_lstp_gpio_cfg)] = { 1 };
+	atomic_t *calls = kunit_kzalloc(test, sizeof(*calls), GFP_KERNEL);
+	struct obmf_channel *ch;
+	struct gpio_chip *gc;
+	atomic_long_t *irq_ev;
+	int irq;
+
+	KUNIT_ASSERT_NOT_NULL(test, calls);
+	lt_gpio(gpio + 1, "irq", OBMF_LSTP_GPIO_IN, 0, 0, 0, 0);
+	lt_blob(f, 3, OBMF_LSTP_TYPE_GPIO, "gpio", gpio, sizeof(gpio));
+	KUNIT_ASSERT_EQ(test, lt_bind(f), 0);
+	gc = lt_gpio_chip(f, 3);
+	KUNIT_ASSERT_NOT_NULL(test, gc);
+	ch = f->core->chans[3];
+	irq_ev = &f->core->events[OBMF_EV_GPIO_IRQ];
+	irq = gpiod_to_irq(lt_gpio_desc(test, gc, 0));
+	KUNIT_ASSERT_GT(test, irq, 0);
+	KUNIT_ASSERT_EQ(test,
+			request_threaded_irq(irq, NULL, lt_irq_thread,
+					     IRQF_ONESHOT | IRQF_TRIGGER_RISING,
+					     "kunit", calls),
+			0);
+	KUNIT_EXPECT_EQ(test, f->gpio_sends, 1);
+
+	WRITE_ONCE(f->silent_ch, 3);
+	KUNIT_EXPECT_EQ(test, irq_set_irq_type(irq, IRQ_TYPE_EDGE_FALLING), 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->silent_sends), 1);
+	KUNIT_EXPECT_EQ(test, f->sent_len, sizeof(fall));
+	KUNIT_EXPECT_MEMEQ(test, f->sent, fall, sizeof(fall));
+	KUNIT_EXPECT_EQ(test, atomic_long_read(irq_ev), 1);
+	obmf_core_rx(f->core, reply, sizeof(reply));
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&ch->cnt[OBMF_CH_RX_LATE]), 1);
+	WRITE_ONCE(f->silent_ch, 0);
+	obmf_core_rx(f->core, ev, sizeof(ev));
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(calls), 1);
+
+	KUNIT_EXPECT_EQ(test, irq_set_irq_type(irq, IRQ_TYPE_EDGE_RISING), 0);
+	KUNIT_EXPECT_EQ(test, f->gpio_sends, 2);
+	KUNIT_EXPECT_EQ(test, f->gpio_sent_len, sizeof(on));
+	KUNIT_EXPECT_MEMEQ(test, f->gpio_sent, on, sizeof(on));
+
+	WRITE_ONCE(f->silent_ch, 3);
+	KUNIT_EXPECT_EQ(test, irq_set_irq_type(irq, IRQ_TYPE_EDGE_FALLING), 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->silent_sends), 2);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(irq_ev), 2);
+	obmf_core_rx(f->core, reply, sizeof(reply));
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&ch->cnt[OBMF_CH_RX_LATE]), 2);
+	WRITE_ONCE(f->silent_ch, 0);
+	KUNIT_EXPECT_EQ(test, irq_set_irq_type(irq, IRQ_TYPE_EDGE_FALLING), 0);
+	KUNIT_EXPECT_EQ(test, f->gpio_sends, 3);
+	KUNIT_EXPECT_EQ(test, f->gpio_sent_len, sizeof(fall));
+	KUNIT_EXPECT_MEMEQ(test, f->gpio_sent, fall, sizeof(fall));
+	free_irq(irq, calls);
+	KUNIT_EXPECT_EQ(test, f->gpio_sends, 4);
+}
+
+/*
  * Several lines in one SET_VALUE; a Get of inputs and outputs
  * sends a GET_VALUE of the inputs only, on a device that refuses one of an
  * output, the reply matched by position. A SET_VALUE that fails, though
@@ -5221,6 +6187,113 @@ static void lt_gpio_split(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, test_bit(61, bits));
 }
 
+/* A consumer's Get on another thread, with its time and when it ended */
+struct lt_ub {
+	struct work_struct work;
+	struct gpio_desc *desc;
+	int ret;
+	s64 ms;
+	ktime_t end;
+	struct completion done;
+};
+
+static void lt_ub_work(struct work_struct *w)
+{
+	struct lt_ub *g = container_of(w, struct lt_ub, work);
+	ktime_t t = ktime_get();
+
+	g->ret = gpiod_get_value_cansleep(g->desc);
+	g->end = ktime_get();
+	g->ms = ktime_ms_delta(g->end, t);
+	complete(&g->done);
+}
+
+static void lt_ub_flush(void *data)
+{
+	struct lt_ub *g = data;
+
+	flush_work(&g->work);
+}
+
+/*
+ * The GPIO driver unbound while the device has stopped answering, a
+ * consumer's Get of an input in flight and an interrupt requested: the
+ * GET_VALUE times out on its own wait, and the SET_IRQ_CONFIG that
+ * disables the line as the chip goes, the channel held for the late
+ * reply, fails -EBUSY within its own wait, not sent, once. The unbind
+ * returns after those bounded waits, the core stays live and nothing is
+ * sent after.
+ */
+static void lt_gpio_unbind_silent(struct kunit *test)
+{
+	const size_t esz = sizeof(struct obmf_lstp_gpio_cfg);
+	struct lt_fake *f = lt_create(test, 64, 3);
+	u8 gpio[1 + 2 * sizeof(struct obmf_lstp_gpio_cfg)] = { 2 };
+	atomic_t *calls = kunit_kzalloc(test, sizeof(*calls), GFP_KERNEL);
+	struct obmf_channel *ch;
+	struct gpio_chip *gc;
+	struct device *dev;
+	struct lt_ub *g;
+	ktime_t t, end;
+	int irq, n, m;
+
+	g = kunit_kzalloc(test, sizeof(*g), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, g);
+	KUNIT_ASSERT_NOT_NULL(test, calls);
+	lt_gpio(gpio + 1, "irq", OBMF_LSTP_GPIO_IN, 0, 0, 0, 0);
+	lt_gpio(gpio + 1 + esz, "in", OBMF_LSTP_GPIO_IN, 0, 0, 0, 0);
+	lt_blob(f, 3, OBMF_LSTP_TYPE_GPIO, "gpio", gpio, sizeof(gpio));
+	KUNIT_ASSERT_EQ(test, lt_bind(f), 0);
+	gc = lt_gpio_chip(f, 3);
+	KUNIT_ASSERT_NOT_NULL(test, gc);
+	dev = &f->core->chans[3]->fdev->adev.dev;
+	irq = gpiod_to_irq(lt_gpio_desc(test, gc, 0));
+	KUNIT_ASSERT_GT(test, irq, 0);
+	KUNIT_ASSERT_EQ(test,
+			request_threaded_irq(irq, NULL, lt_irq_thread,
+					     IRQF_ONESHOT | IRQF_TRIGGER_RISING,
+					     "kunit", calls),
+			0);
+	KUNIT_EXPECT_EQ(test, f->gpio_sends, 1);
+
+	g->desc = lt_gpio_desc(test, gc, 1);
+	init_completion(&g->done);
+	INIT_WORK(&g->work, lt_ub_work);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, lt_ub_flush, g),
+			0);
+	WRITE_ONCE(f->silent_ch, 3);
+	queue_work(system_dfl_wq, &g->work);
+	KUNIT_ASSERT_TRUE(test, lt_wait_silent(f, 1, 1000));
+	t = ktime_get();
+	device_release_driver(dev);
+	end = ktime_get();
+	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&g->done, 5 * HZ));
+	KUNIT_EXPECT_NULL(test, dev->driver);
+	KUNIT_EXPECT_EQ(test, g->ret, -ETIMEDOUT);
+	KUNIT_EXPECT_LT(test, g->ms, LT_UB_REQ_MS);
+	/*
+	 * The Get only: the disable, once, not again at the second bus sync
+	 * of free_irq(), is refused within its wait, the unbind within the
+	 * Get's wait and that one
+	 */
+	m = READ_ONCE(f->silent_sends);
+	KUNIT_ASSERT_EQ(test, m, 1);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(end, f->silent_t[0]),
+			LT_UB_REQ_MS);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(end, g->end),
+			OBMF_DEFAULT_TIMEOUT_MS + 300);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(end, t), LT_UB_REQ_MS);
+	ch = f->core->chans[3];
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&ch->cnt[OBMF_CH_HELD_REFUSED]),
+			1);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+	n = READ_ONCE(f->silent_sends) + f->sends;
+	msleep(100);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->silent_sends) + f->sends, n);
+	KUNIT_EXPECT_EQ(test, f->gpio_sends, 1);
+	free_irq(irq, calls);
+}
+
 #endif /* IS_BUILTIN(CONFIG_GPIO_OBMF) */
 
 static struct kunit_case obmf_lstp_cases[] = {
@@ -5229,10 +6302,12 @@ static struct kunit_case obmf_lstp_cases[] = {
 	KUNIT_CASE(lt_i2c_encode_bad),
 	KUNIT_CASE(lt_i2c_decode_status),
 	KUNIT_CASE(lt_i2c_decode_bad),
+	KUNIT_CASE(lt_i2c_decode_longer),
 	KUNIT_CASE(lt_spi_encode_table),
 	KUNIT_CASE(lt_spi_encode_bad),
 	KUNIT_CASE(lt_spi_decode_table),
 	KUNIT_CASE(lt_spi_decode_write_data),
+	KUNIT_CASE(lt_spi_decode_longer),
 	KUNIT_CASE(lt_uart_encode_table),
 	KUNIT_CASE(lt_uart_dreq_table),
 	KUNIT_CASE(lt_uart_bad),
@@ -5242,6 +6317,7 @@ static struct kunit_case obmf_lstp_cases[] = {
 	KUNIT_CASE(lt_gpio_encode_bad),
 	KUNIT_CASE(lt_gpio_decode_table),
 	KUNIT_CASE(lt_gpio_decode_bad),
+	KUNIT_CASE(lt_gpio_decode_longer),
 	KUNIT_CASE(lt_gpio_irq_table),
 	KUNIT_CASE(lt_gpio_irq_event),
 	KUNIT_CASE(lt_other_types),
@@ -5260,6 +6336,7 @@ static struct kunit_case obmf_lstp_cases[] = {
 	KUNIT_CASE_SLOW(lt_discover_cut),
 	KUNIT_CASE(lt_discover_table),
 	KUNIT_CASE(lt_gpio_table),
+	KUNIT_CASE(lt_gpio_wire),
 	KUNIT_CASE(lt_gpio_table_bounds),
 	KUNIT_CASE(lt_gpio_quirks),
 	KUNIT_CASE_SLOW(lt_discover_again),
@@ -5272,10 +6349,17 @@ static struct kunit_case obmf_lstp_cases[] = {
 	KUNIT_CASE(lt_uart_round_trip),
 	KUNIT_CASE(lt_gpio_round_trip),
 	KUNIT_CASE(lt_default_answer),
+	KUNIT_CASE(lt_lazy_unbound),
 	KUNIT_CASE(lt_rx_before_publish),
+	KUNIT_CASE(lt_early_answer),
+	KUNIT_CASE(lt_early_ipmi),
 	KUNIT_CASE(lt_wire_then_request),
+	KUNIT_CASE(lt_wire_stopped),
+	KUNIT_CASE(lt_wire_queued_stop),
+	KUNIT_CASE(lt_owed_reply),
 	KUNIT_CASE(lt_late_reply),
 	KUNIT_CASE(lt_i2c_recovery),
+	KUNIT_CASE(lt_request_status),
 	KUNIT_CASE(lt_i2c_write_limit),
 	{}
 };
@@ -5293,10 +6377,12 @@ static struct kunit_case obmf_lstp_fn_cases[] = {
 	KUNIT_CASE(lt_uart_closed),
 	KUNIT_CASE(lt_uart_refused),
 	KUNIT_CASE(lt_uart_queue_full),
+	KUNIT_CASE_SLOW(lt_uart_unbind_silent),
 #endif
 #if IS_BUILTIN(CONFIG_I2C_OBMF)
 	KUNIT_CASE(lt_i2c_pec),
 	KUNIT_CASE_SLOW(lt_i2c_no_recovery),
+	KUNIT_CASE(lt_i2c_recover),
 	KUNIT_CASE_SLOW(lt_i2c_late_reply),
 #endif
 #if IS_BUILTIN(CONFIG_SPI_OBMF)
@@ -5313,6 +6399,9 @@ static struct kunit_case obmf_lstp_fn_cases[] = {
 	KUNIT_CASE(lt_gpio_split),
 	KUNIT_CASE(lt_gpio_label),
 	KUNIT_CASE(lt_gpio_irq),
+	KUNIT_CASE(lt_gpio_irq_failed),
+	KUNIT_CASE_SLOW(lt_gpio_irq_lost),
+	KUNIT_CASE_SLOW(lt_gpio_unbind_silent),
 #endif
 	{}
 };

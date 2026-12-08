@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# The MTD driver of the obmf gadget function's memory device. A kernel
+# tree that takes it moves these entries beside MTD_INTEL_DG in
+# drivers/mtd/devices/Kconfig.
+
+config MTD_OBMF
+	tristate "Memory device of the OBMF-ICP gadget function"
+	depends on AUXILIARY_BUS && MTD
+	depends on USB_F_OBMF
+	help
+	  A memory device that the USB gadget function obmf reads from
+	  the USB host, shown as a read-only MTD device named after its
+	  channel, under the function's auxiliary device
+	  usb_f_obmf.memdev.I. It exists while the host has the channel
+	  enabled.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtd_obmf.
+
+config MTD_OBMF_KUNIT_TEST
+	tristate "KUnit tests for the OBMF-ICP gadget memory device" if !KUNIT_ALL_TESTS
+	depends on KUNIT && MTD_OBMF
+	depends on MTD_OBMF=m || KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests of the MTD driver of the obmf gadget function's
+	  memory device, on a fake auxiliary device. They are built into
+	  the mtd_obmf module.
+
+	  For more information on KUnit and unit tests in general,
+	  please refer to the KUnit documentation in
+	  Documentation/dev-tools/kunit/.
+
+	  If unsure, say N.

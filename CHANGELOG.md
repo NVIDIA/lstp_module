@@ -16,11 +16,980 @@ the earlier ones are here.
 
 | drop | date | commit |
 |---|---|---|
-| 5 | 2026-11-19 | this commit |
+| 6 | 2026-12-08 | this commit |
+| 5 | 2026-11-19 | `14f5cfe` |
 | 4 | 2026-11-13 | `38b3dca` |
 | 3 | 2026-11-12 | `5393048` |
 | 2 | 2026-11-12 | `4fd340c` |
 | 1 | 2026-11-06 | `7e2fc98` |
+
+## Drop 6 (2026-12-08)
+
+The host side of this drop. The gadget function, its MTD driver and
+the memory device they read from the host are described in the
+device-side part of this section.
+
+Added:
+
+- The memory device host driver, `obmf_memdev_host.ko`: for each memory
+  device channel the device consumes (DEVICE_ROLE 1, OBMF-ICP 1.0.0,
+  5.12, Table 59), a RAM-backed MTD device, `/dev/mtdN`, named after the
+  channel, from which the device's Memory Reads are answered. User space
+  writes the image to the MTD device; the device is served only whole
+  images: the image is committed when a writer closes the MTD device
+  after writing every byte of it since the last commit (an erase does
+  not count as written), and a partial write, an erase alone or a writer
+  that keeps the device open commits nothing. A channel the host
+  switches stays off until the first commit, so the device never sees it
+  without an image, unless it is still on from before the bind and the
+  switch-off at bind is put off or fails (reads answered busy until an
+  image is in place). On such a channel a new image switches the
+  channel off, answers every read of the old image, puts the new image
+  in place and switches the channel on again (on a channel the device
+  switches, in the Errata 1 build, the new image is put in place while
+  the device may be reading it: KI-53, below); the same bytes again
+  change nothing. The image is lost when the driver unbinds. A
+  switch-on the device refuses or does not answer is tried 5 times,
+  200 ms apart, then logged (`channel <n>: not switched on: <errno>`),
+  and the next commit tries again (in the Errata 1 build not always:
+  KI-56 and KI-59, below); a
+  channel with no image 300 s after its bind is logged (`no image
+  committed 300 s after bind`); a channel the host switches that an
+  earlier binding left on is switched off at bind (tried once; put off
+  or failed, reads are answered busy until an image is in place). The
+  kernel needs `CONFIG_MTD`. Built with `OBMF_MEMDEV_HOST` (in a kernel
+  tree `CONFIG_USB_OBMF_MEMDEV_HOST`), or with the build profile
+  `memdev-host` (below). For a bench BMC only: a plain `make` builds
+  it where the kernel has MTD; leave it out with `OBMF_MEMDEV_HOST=n`,
+  as the build commands of `README.md` do ("Memory device: bench BMC
+  only"; its profile example `make OBMF_PROFILE=memdev-host`, marked
+  bench only, builds it).
+- The host switches on and off the channels the device consumes and a
+  host driver serves (OBMF-ICP 1.0.0, 4.3 step 2a): today only the
+  memory device. Discovery keeps such a channel when it finds it off;
+  its driver sets CHANNEL_ENABLE when it is ready to serve (the memory
+  device host: at the first commit of an image), and the channel is
+  switched off when the driver unbinds, each with one channel 0 write
+  (in the layout of OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026) an apply, made
+  only on a channel whose RUNTIME_CONFIG_SUPPORTED reads 1, and not at
+  unbind while another party's change is pending, below). A failed
+  switch-off is logged (`channel <n>: not switched off: <errno>`),
+  except after the device has gone. Every other channel is left as the
+  device has it, as before; on LSTP devices nothing is switched.
+- After an answer the host could not send on a memory device channel
+  it switches, once the interface is live (not while it binds: KI-60,
+  below), the host resets that channel alone with CHANNEL_RESET
+  (OBMF-ICP 1.0.0, 5.15, Table 65). In the 1.0.0 layout the reset is
+  written with CHANNEL_ENABLE while the host keeps the channel on (on,
+  with its image, and no new image waiting to replace it), so such a
+  channel stays on; otherwise the reset switches it off. In the Errata
+  1 layout it is CHANNEL_RESET alone and the host takes the channel as
+  off. The host then switches a channel taken off on again with the
+  image last committed (below), except a channel the device switches
+  after the reset, and except after a 1.0.0 reset that failed
+  or a reset that a suspend, a transport failure or the device's loss
+  cut short (after a suspend
+  the resume writes the reset again; after a transport failure or the
+  device's loss nothing more is written to the channel). It
+  drops the device's requests on that channel from the lost answer
+  until the reset write is answered (the device sent them before it
+  took the reset), waits up to 1 s for CHANNEL_RESET_DONE, reading it
+  every 10 to 40 ms, and logs `channel <n>: reset: <m> device
+  requests discarded`. A reset that fails is logged (`channel <n>:
+  reset failed: <errno>`) and the channel is served as it is. On every
+  other channel a lost answer is reported as before and nothing is
+  reset. The reset assumes a device that drops the channel's pending
+  requests before it answers the reset write; with one that answers
+  first, a read can get the data of another after the reset, from the
+  reset itself on (KI-58, below), so with firmware whose order is not
+  known, or known to answer first, no memory device read the channel
+  served from its first lost answer on (`channel <n>: answer not
+  sent`, or a rise of the interface's `events/answer_not_sent`,
+  `events/channel_reset` or `events/channel_reset_failed`, which count
+  for the whole interface: where the log does not name the channel,
+  every memory device channel of the interface) is
+  trusted, whether the reset then succeeds or fails, until the USB
+  device was reset or replugged, the image committed again and the
+  bytes checked: neither the reset line nor `obmf/state` reading
+  `live` shows them right.
+- The out-of-tree build chooses its modules: one `make` variable per
+  module (`OBMF_CORE`, `OBMF_I2C`, `OBMF_TTY`, `OBMF_GPIO`, `OBMF_SPI`,
+  `OBMF_MEMDEV_HOST`, and the device-side modules), `y` to build it and
+  stop if the kernel lacks what it needs, `n` to leave it out, unset to
+  build it when the kernel can take it (but for the core, I2C and serial
+  modules, KI-61, and the gadget function against a kernel header
+  package, KI-62, below); `OBMF_PROFILE=memdev-host` builds only
+  `obmf.ko` and `obmf_memdev_host.ko`, for a bench BMC only (above).
+  `make modules_install` installs what
+  was built, to `<root>/lib/modules/<release>/updates/`; the Makefile
+  takes the kernel tree from `KERNEL_SRC` when `KDIR` is not given, so a
+  Yocto module recipe needs no install step of its own. A kernel without
+  `CONFIG_AUXILIARY_BUS` stops the build before anything is compiled,
+  with "the kernel has no CONFIG_AUXILIARY_BUS: enable a driver that
+  selects it".
+- A read-only attribute `obmf/state` on the USB
+  interface: `live`, or `needs_reset` while the device needs a reset of
+  the USB device to work again (a transport failure stopped it; a
+  channel 0 request got no response and a later one was refused for
+  it; or a channel reset after an unsent answer failed, before it was
+  sent or before the device confirmed it). Not every such need shows:
+  an answer sent after a failed reset can end its cause early (KI-64,
+  below), and an answer lost while the host binds sets none (KI-60,
+  below). The driver samples the value when its work runs and, only if
+  it differs from the last one sent, wakes `poll()` on the file and
+  sends a uevent with `ACTION=change` and `OBMF_STATE=<value>` on the
+  interface, so a udev rule can act on it, best effort: a state that
+  comes and goes before then, or a cause that begins or ends while the
+  value stays `needs_reset`, wakes and sends nothing, and a uevent that
+  cannot be sent is not sent again; a consumer reads the file when it
+  starts, after each wake or uevent, and at intervals if it takes
+  uevents only. The kernel log has a line at each event that sets a
+  cause (the refused request's and the failed reset's lines rate
+  limited), which can come again while the cause holds (a channel
+  reset that fails again logs again), but not whether it still holds.
+  A device whose configuration cannot be read is given up as before:
+  the interface's unbind uevent is that signal, and the file goes with
+  it.
+- ABI documentation for the interface's `obmf/name`
+  and `obmf/state`, in
+  `Documentation/ABI/testing/sysfs-bus-usb-devices-obmf`.
+- Both register layouts of OBMF-ICP 1.0.0: the layout of 1.0.0 as
+  published, and the layout of OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026),
+  which moves the channel 0 registers from CONFIG_STATUS on, every
+  channel's registers from CHANNEL_STATUS on, and the 2-byte fields of
+  a GPIO channel's configuration entry (Table 77). The layout is chosen
+  when the driver is built: `CONFIG_USB_OBMF_LAYOUT_1_0_0`, `y` by
+  default (the 1.0.0 layout); set it to `n` for a device built to
+  Errata 1 (out of tree: `OBMF_LAYOUT_1_0_0=n` on the `make` line;
+  `make` prints `obmf: layout 1.0.0` or `obmf: layout errata1`). A
+  device reports the
+  same version in both layouts, so the driver cannot tell them apart:
+  build it for the layout of your device's firmware, and check a built
+  module with `modinfo -F layout obmf.ko` (`1.0.0` or `errata1`). The
+  bind line names the layout ("OBMF-ICP 1.0 device '<name>' (layout
+  1.0.0): ..." or "(layout errata1)"), as does a failed discovery
+  ("discovery failed (layout errata1): <errno>"). With Errata 1 a
+  channel's payload limits count the payload only; with 1.0.0 the
+  driver keeps its reading that they count the 4-byte header. The
+  1.0.0 option is for the transition: a later drop makes Errata 1 the
+  default, and the option then goes away. LSTP devices are not
+  affected.
+- In the Errata 1 build, the host follows Errata 1 where it switches and
+  resets a memory device channel. A switch is an apply: the host writes
+  CHANNEL_ENABLE with APPLY_CONFIGURATION, waits up to 1 s for the apply
+  to complete, and takes the switch once CHANNEL_ENABLED reads as
+  written, whatever CONFIGURATION_VALID reads (KI-59, below); an apply
+  that never completes leaves the switch pending, tried again in the
+  background with no line (KI-56, below). While another party's
+  configuration change is pending on the device (an apply option, a
+  lock selection, an apply, reset or commit in progress) it writes
+  nothing: the switch is deferred (`channel <n>:
+  switch deferred, other party's change`, then at most once a minute
+  `channel <n>: still deferred after <s> s, <c> checks`) and checked
+  again 200 ms later, then twice as late each time up to 10 s, and at
+  once after a resume. A channel whose RUNTIME_CONFIG_SUPPORTED reads 0
+  is switched by the device, not the host (`channel <n>: runtime
+  configuration not available`), so a new image is put in place while
+  the device may be reading it. A channel reset is CHANNEL_RESET alone;
+  after it the host, with an image committed, switches the channel on
+  again with that image, unless the device switches it then, or a
+  suspend, a transport failure or the device's loss cut the reset short.
+  At unbind, another party's change pending leaves the channel on
+  (`channel <n>: left on, other party's change pending`). New
+  per-channel counters: `switch_deferred`, `device_switched`,
+  `own_apply_pending` and `own_reset_pending`.
+- I2C bus recovery: a channel whose configuration
+  offers it (Table 79, BUS_RECOVERY_SUPPORTED) gives its adapter the
+  I2C core's bus recovery, which clears the sticky status, sets
+  TRIGGER_BUS_RECOVERY and reads BUS_RECOVERY_SUCCESS or
+  BUS_RECOVERY_FAILED (Table 69) for up to 100 ms.
+  The driver runs it itself, once, when a
+  transfer fails with the I2C timeout or Bus Busy status and
+  I2C_CONTROLLER_STATUS shows SDA held low (SDA_LOW_TIMEOUT) with the
+  device's automatic recovery off (AUTO_BUS_RECOVERY_ENABLE clear); the
+  transfer still returns its own error. SCL held low alone, and SDA
+  held low with the device's automatic recovery on, are only logged.
+  The driver never changes AUTO_BUS_RECOVERY_ENABLE. Lines: `bus
+  recovered`, `bus recovery failed: <errno>`, `bus recovery failed on
+  the device`, `bus recovery: no result in <ms> ms`, `SCL held low, no
+  bus recovery`, `SDA held low, the device recovers the bus`, each
+  counted in the interface's `events/` (`i2c_recovered`,
+  `i2c_recovery_failed`, `i2c_recovery_no_result`, `i2c_scl_held`,
+  `i2c_device_recovers`). The SDA-held status the driver reads can
+  be stale, and on a bus shared with another I2C controller a
+  recovery can cut that controller's transfer (KI-49, below). The
+  host starts no
+  recovery on LSTP adapters; another kernel caller of
+  `i2c_recover_bus()` can, on any channel that offers it (KI-49; on
+  LSTP the status reads and control updates of the device's other
+  channels wait for it, KI-28, below).
+- The interface's debugfs directory exists from the bind on, during
+  discovery and after a failed one, so its counters show a discovery
+  in progress; the transfer fault injection files `fail_bulk_in` and
+  `fail_bulk_out` are there from probe (before, they were added only
+  when the bind work happened to win a race).
+- For function drivers (`include/linux/usb/obmf.h`):
+  `obmf_request_owed()` collects the late answer to a request that
+  timed out; `obmf_fdev_switch()` and `obmf_fdev_switched_on()` switch
+  a channel the host switches; the optional `channel_reset` operation
+  of `struct obmf_fdev_ops` lets the driver of such a channel write its
+  CHANNEL_RESET itself, with `obmf_fdev_reset()` (the memory device
+  host uses it to keep CHANNEL_ENABLE as it holds it); the kernel-doc
+  of `obmf_request()` lists every errno it returns. `struct
+  obmf_channel_info` gains `max_answer`, the longest answer the host
+  sends on the channel. `obmf_request_status()`
+  also returns the status byte of the answer.
+- Unit tests: the memory device host (commits, new images, switching,
+  the channel reset, two memory device channels on one device, the
+  image served as committed); the hold after a timeout and its ends;
+  discovery's drain, late wait and retry; the unbind's answers to
+  queued device requests; the device requests kept before discovery
+  and answered after it; the message limits; the serial port's owed
+  answers; in the Errata 1 build, the switch as an apply, its deferral
+  and the channel reset. The counts are under Tested, below.
+
+Changed:
+
+- After a request gets no response in time, its channel is held until
+  the late response comes, with no timer (before: for at most one
+  default timeout, 1000 ms, after which a still later response could
+  answer the next request). A request whose bulk OUT transfer fails or
+  times out after the USB core accepted it sets no hold (KI-48, below).
+  OBMF-ICP keeps one outstanding request per channel and gives
+  responses no tag (OBMF-ICP 1.0.0, Table 1 #15 and Table 3), so only
+  the late response, a transport failure, an unbind or an unplug ends
+  the hold; an unbind or a transport failure ends it on the host only,
+  and the device may still send the response, to the
+  next binding (KI-47 below). A request on a held channel waits up to
+  its own timeout for the hold to end, then fails with `EBUSY`, nothing
+  sent; the channel's `held_refused` counts it, and one line per held
+  period says so (`channel <n>: reply owed, request refused`,
+  `events/channel_held`). The late response answers only the request
+  that timed out. During a software unbind of the interface, such a
+  refusal stops the device, as a timeout already did.
+- Serial: after a write gets no answer in time, the driver no longer
+  sends the same characters again (a device that took them would get
+  them twice; a write whose transfer timed out still is, KI-48 below):
+  it waits for the answer the device owes, whose count
+  says how many it took. The owed characters count in
+  `chars_in_buffer`, so a close's `closing_wait` waits for them; at the
+  end of a close, at a hangup, a flush, an unbind, an unplug or a
+  transport failure they are forgotten, counted in `tx_dropped` with
+  no line. A break is refused with `EBUSY` while an answer is owed. A
+  refusal, a busy or a timeout status is still sent again, as before.
+- Serial: every request waits the same, the default response timeout
+  plus twice the characters' time on the wire. Before, each request
+  that got no answer doubled the wait of the next ones, up to 10 s,
+  until the port was opened again; the hold above now keeps a late
+  answer from meeting a later request, except after a transfer that
+  fails or times out once the USB core accepted it (KI-1 and KI-48,
+  below).
+- Before discovery's first pass the host now reads what the device still
+  sends for an earlier binding, until 1 s passes with nothing (while the
+  device keeps sending, it stops waiting about 30 s after discovery
+  starts, the last 1 s wait ending up to 1 s later), as it already did
+  between passes, so each bind takes about 1 s more: responses are
+  dropped (counted in `ch0/rx_late`), and a device request is kept, one
+  per channel, and answered after discovery (Fixed, below, with its
+  exceptions; counted in `rx_early`). An answer the device sends after
+  that wait has ended, which can be within seconds of the bind, is not
+  drained (KI-47, below). It sends the device nothing to reset it. A
+  discovery read that gets no response holds channel 0; the bind waits
+  one more response wait (1 s) for the late response and runs discovery
+  once more (`discovery: late response, retrying`); with no response by
+  then the bind fails with `discovery failed: -ETIMEDOUT` (on an
+  OBMF-ICP device the line names the layout, below) and the interface is
+  released. A discovery that runs out of its time budget between passes
+  fails the bind at once. On OBMF-ICP and LSTP devices alike.
+- Every device request the host has read is answered once, except some
+  read before the channels are: they are not answered if the bind fails
+  or the driver is unbound first, a second one on a channel is dropped
+  (Fixed, below: KI-47 in part), and a kept one can give way to a later
+  one (KI-66, below); and except those it discards on a memory device
+  channel it resets (the channel reset, above), and an answer whose
+  send fails (logged, "answer not sent", and not sent again). A request
+  that finds the queue full gets the default answer after the requests
+  queued before it: for a GPIO Interrupt Notify that is success though
+  the Notify is dropped, and with more than one owed on a channel the
+  answers share one command byte (KI-76). An unbind now stops
+  reading the device first and then answers the requests still queued
+  with the default answer, before the transport stops; a request a
+  driver kept and then dropped gets the default answer too (before, both
+  were left unanswered and the device's channel stayed waiting). A
+  request that waits for no answer is still only counted.
+- A memory device request is answered invalid, with no payload, on a
+  channel the device produces, as the Producer sends no request
+  (OBMF-ICP 1.0.0, 5.12, Table 59), and on a channel the device
+  consumes when it is shorter than its Command, Address and Data Size
+  (Table 61). Before, both got the default answer, busy.
+- Each channel's messages are limited to 4 KiB of payload plus the
+  header, the largest MAX_READ_SIZE example of OBMF-ICP 1.0.0 Table 87,
+  and the host's own transfers to that; a device that declares larger
+  transfer sizes gets one notice line (`wr/rd transfer sizes <w>/<r>,
+  message limit 4100`). The bulk IN buffer holds the declared read
+  size plus one header. A device request above its channel's limit
+  is refused, status 0x06 (Table 4) or 0x41 on a memory device
+  (Table 60), and logged
+  (`channel <n>: device request of <len> bytes, limit <max>`,
+  `events/device_request_too_large`).
+- A bulk IN transfer longer than the read transfer size the device
+  declared is logged at warning level, rate limited (`bulk in
+  overflow: more than <n> bytes`), and counted in `events/in_overflow`
+  (before: a debug line among the other transfer errors). It still
+  counts toward the errors in a row that stop the device.
+- A channel's send buffer, response buffer and device request records
+  are allocated when its function driver enables it, and freed when the
+  driver unbinds (before: at discovery for every channel, up to 80 MiB
+  for a device with many large channels). A device request on a
+  channel without them gets the default answer; a request on such a
+  channel fails with `ENODEV`.
+- A response longer than the caller's buffer is cut to it, with a
+  rate-limited debug line, instead of failing with `EPROTO`: OBMF-ICP
+  gives most responses no total length, and a device may append a
+  field within its protocol version. A response shorter than its
+  fields, a wrong echo and a payload above the channel's limit are
+  still refused; MMIO responses keep their exact lengths. On LSTP the
+  same: I2C and SPI read data is cut to the count of the request, the
+  data of responses that carry none is dropped, and so are GPIO states
+  past the lines asked for; fewer bytes than asked are still refused.
+- Reserved fields are no longer checked: the Read Length of a
+  write-only I2C response (Table 28), the data of an Interrupt Notify
+  entry (Table 18) and bits [15:12] of GPIO_INDEX (Table 77). Before, a
+  nonzero value failed the write, dropped the interrupt, or refused the
+  whole GPIO channel. A reserved value in a GPIO line's data still
+  fails the read (KI-72, below).
+- GPIO and IPMI responses are matched to their request on the whole
+  command byte (Tables 19 and 47; before: bits [3:0] only, the SPI
+  command field); a mismatch fails the request with `EPROTO` and counts
+  as a protocol error. I2C keeps bits [6:0], SPI bits [3:0].
+- A failed switch-off at a function driver's unbind is no longer
+  reported after the device has gone (every replug logged "not
+  switched off: -ENODEV" before).
+- A GPIO interrupt disable that fails is not sent again: freeing an
+  interrupt on a device that does not answer now waits one timeout,
+  not two.
+- A request in progress when the interface unbinds
+  or the device is unplugged now fails with `ESHUTDOWN` (before:
+  `ENODEV`); a request made after that still fails with `ENODEV`, as
+  does one the USB core refuses before the disconnect runs. I2C users
+  still see `ENODEV`; GPIO, SPI and serial callers may now see
+  `ESHUTDOWN`. The memory device's MTD reads and writes are unchanged
+  (`ENODEV`).
+- A send the USB core refuses because the host controller has stopped
+  (it is being removed, as when a dock is unplugged, or has died), or
+  because the device is already marked gone, now fails with `ENODEV`
+  and is not counted as a transfer error (before: `EIO`, counted in
+  `tx_urb_errors`).
+- Each message is bounded by the limit of its
+  kind (OBMF-ICP 1.0.0, 5.15, Table 65): answers to device requests by
+  MAX_RESPONSE_PAYLOAD_SIZE, cut to what the host can send, and device
+  requests by MAX_REQUEST_PAYLOAD_SIZE (before: both by one limit). The
+  memory device host serves reads up to the answer limit. On a channel
+  whose two limits are equal nothing changes.
+- Channel 0 reads ask at most 62 data
+  bytes, and at most the read transfer size less the header and the
+  2-byte MMIO head, so the response payload stays within the 64 bytes
+  every device must take on channel 0 (OBMF-ICP 1.0.0, 5.15) whichever
+  response form it uses (before: 64 data bytes).
+- When an unbind stops reading the device,
+  no bulk IN transfer is submitted after it, even from the transport's
+  retry work: no device request is read after the unbind has answered
+  those read before.
+- An MMIO response without the 2-byte head of
+  OBMF-ICP 1.0.0 Table 5 is still taken, and now logged once per
+  binding (`channel <n>: MMIO read response of <len> bytes without the
+  2-byte head of OBMF-ICP 1.0.0 Table 5, accepted as data only`, or
+  `channel <n>: MMIO write response without the 2-byte head of
+  OBMF-ICP 1.0.0 Table 5, accepted`) and counted in
+  `events/mmio_no_head`. The head is the specification's form; a
+  device without it should add it.
+
+Fixed:
+
+- KI-29: every channel discovery kept had message buffers of the
+  device's full transfer sizes, whether a driver bound it or not
+  (Changed, the message limits and the buffers).
+- KI-32: after a system suspend that failed because the SPI core could
+  not stop the controller's queue in time, every later SPI transfer
+  failed with `ESHUTDOWN` until a rebind; the driver now clears the
+  suspended mark the SPI core left (the SPI core's part is KI-39).
+- KI-37, found after drop 5 and present in drops 4 and 5: when the
+  answer to a GPIO interrupt trigger change was lost after the device
+  took the new trigger, changing the trigger back sent nothing, and the
+  device kept reporting the other edges. A trigger with no answer in
+  time, or with a malformed answer, now leaves the device's trigger
+  unknown, so the next change is sent whatever it is.
+- KI-46, found and fixed during this drop's development (no earlier
+  drop had the memory device host): an image change whose switch-off
+  did not go through at once could serve the device an image nobody
+  committed, part of two images or erased blocks. The host now keeps
+  the committed image apart until it is in place; this takes one more
+  buffer of the image's size per memory device channel.
+- The transfer fault injection files could be missing (Added, debugfs).
+- KI-47 in part, found after drop 5: a device request that reaches the
+  host before it has read the channels (serial input right after the
+  device is plugged in, reset or bound again) was dropped without an
+  answer, so that device channel waited for good. It is now kept, one
+  per channel, and answered once the channels are read, with the answer
+  of a channel no driver serves (for serial input the NACK of no
+  characters taken, so a device that keeps the characters may send them
+  again; a GPIO Interrupt Notify gets success; a GPIO Interrupt Notify
+  Datagram, and on an LSTP device any GPIO interrupt, needs no answer
+  and is dropped). New interface counter `rx_early`. If the bind fails
+  before the channels are read, the kept requests are not answered and
+  the host says so in one line
+  (`<n> device requests not answered: reset the device`,
+  `events/early_unanswered`): reset the USB device or replug it. An
+  unbind before the channels are read also leaves them unanswered, with
+  no line. A second request on a channel before then is dropped, and a
+  kept one can give way to a later one (KI-66, below). A late answer the
+  device owes the old binding is still KI-47 (below).
+
+Known issues:
+
+- Closed: KI-29 and KI-32 (Fixed, above).
+- New: KI-36 (GPIO and IPMI responses were matched on bits [3:0] of
+  the command byte only), found after drop 5 and present in every
+  earlier drop. This drop compares the whole byte (Changed, above); the
+  item stays open until a device's Set Interrupt Config replies are
+  captured with the whole byte echoed.
+- New and already fixed (listed for the record, not open): KI-37,
+  found after drop 5 and present in drops 4 and 5, and KI-46, found
+  and fixed during this drop's development (both under Fixed,
+  above); KI-41, KI-43 and KI-44, of the gadget function, found and
+  fixed during this drop's development (under Fixed in the device
+  side's part, below).
+- New: KI-38 (a GPIO trigger change whose bulk OUT transfer fails with
+  a transfer error is taken as refused, though the device may have
+  taken it), KI-39 (the SPI core marks a controller suspended even when
+  its queue did not stop; the driver works around it, KI-32) and KI-40
+  (on the LSTP firmware of our development board, an SPI request gets
+  no answer while the serial and I2C channels are both busy), found
+  after drop 5 (KI-40 is present in drop 5 too).
+- New: KI-42 (the MTD core drops the module reference before it calls
+  the driver's release, so unloading the memory device host while one
+  of its removed MTD devices is still being closed can run freed code;
+  a fix of the MTD core has been posted upstream by another
+  contributor), which comes with the memory device host.
+- New: KI-45 (after one lost answer to the host's own channel 0
+  request, the host refuses every later one until that answer comes
+  late or the interface is bound again, so a memory device channel
+  cannot be switched on or off meanwhile; accepted:
+  the driver reports it and `obmf/state` reads
+  `needs_reset`), which comes with the hold and the switching.
+- New: KI-47 (an unbind and bind of the host driver is not seen by the
+  device, so a response it still owed to the old binding can answer a
+  request of the new one of the same command and size, a wrong result;
+  accepted for late answers: reset the USB device or replug it instead
+  of rebinding when a request was held or in progress), found after
+  drop 5 and present in every earlier drop. Device requests that come
+  before the channels are read are answered since this drop (Fixed,
+  above).
+- New: KI-48 (a request whose bulk OUT transfer fails after the USB
+  core accepted it, with a transfer error or a stall or by not
+  finishing within the request's wait, leaves its channel free; if the
+  device took the request and answers it after the next request on
+  that channel was sent, that answer is taken as the next request's,
+  and a serial write whose transfer timed out is sent again, so its
+  characters can reach the line twice;
+  accepted for this drop, the fix follows it), found after drop 5.
+- New: KI-49 (an I2C channel's bus status bit for SDA held low is
+  sticky, so one latched earlier can start a bus recovery that was not
+  needed, and on a bus shared with another I2C controller a recovery
+  can cut that controller's transfer; accepted: the host's recovery
+  assumes the channel's controller is alone on its bus, so keep it the
+  only controller there from before `i2c-obmf.ko` loads with the device
+  present, as the adapter can reach its bus as it registers; a recovery
+  that another kernel caller asks the I2C core for, on any channel that
+  offers it, LSTP channels included, and the device's own automatic
+  recovery reach the bus as well), which comes with the I2C bus
+  recovery.
+- New, in the Errata 1 build, with the switching as an apply (Added):
+  KI-50 (the host's reset of a memory device channel after a lost answer
+  clears another party's pending apply options and lock selection, and
+  replaces a configuration it applied but did not commit), KI-51 (the
+  host's switch applies configuration data another party wrote and has
+  not applied, and waits while another party's change is pending), KI-52
+  (a memory device channel is left on at unbind while another party's
+  change is pending), KI-53 (a memory device channel without runtime
+  configuration is switched by the device, so a new image is put in
+  place while the device may read it, and a channel the device has off
+  at bind is not served while the driver stays bound) and KI-54 (on a
+  device that supports configuration locking and is not yet locked, the
+  host's switch changes the applied configuration of an unlocked
+  channel, so a later global commit locks what the host applied);
+  accepted for this drop.
+- New: KI-55 (in the 1.0.0 build each CHANNEL_CONTROL write of the host
+  carries MANUF_CONFIG_LOCK_REQUEST as 0, which may drop a lock
+  selection a manufacturing tool made while the driver was bound; the
+  specification does not say what a 0 there does).
+- New: KI-56 (in the Errata 1 build, a device that never clears
+  APPLY_CONFIGURATION after the host's switch of a memory device
+  channel leaves the switch pending without a report, an image not
+  served or not swapped; its `own_apply_pending` counter grows; the fix
+  follows this drop).
+- New: KI-57 (the driver receives on bulk IN and transmits on bulk OUT
+  and does not read a device's optional Interrupt IN endpoint: a device
+  that implements it and sends its GPIO Interrupt Notify there, as
+  OBMF-ICP 1.0.0 section 5.4.1 asks, delivers no GPIO interrupts to the
+  host, and the driver logs nothing. Devices without the endpoint,
+  which send GPIO interrupts on bulk IN, are not affected. No device
+  known to us has the endpoint; reading it is planned for the next
+  drop). It was in every earlier drop.
+- New: KI-58 (after an answer lost once the interface is live, not
+  while it binds (KI-60), the host resets the memory device channel;
+  a device that answers the channel reset write before it drops the
+  channel's pending requests can have a read from before the
+  reset answered after it, and each later read of the same size then
+  gets the data of the read before it. A device that resets before it
+  answers the write (our gadget function does) is not affected.
+  With firmware whose order is not known, or known to answer first, do
+  not trust a memory device read served from the channel's first lost
+  answer on (`channel <n>: answer not sent`, or a rise of the
+  interface's `events/answer_not_sent`, `events/channel_reset` or
+  `events/channel_reset_failed`, which count for the whole interface:
+  where the log does not name the channel, every memory device channel
+  of the interface), whether the reset then succeeds or fails: the
+  wrong bytes can come at the reset itself, before its line, and the
+  lines are rate-limited; neither a reset line, its absence nor
+  `obmf/state` reading `live` shows the bytes right; reset or replug the
+  USB device, commit the image again and check the bytes the device
+  reads. Firmware known to answer first makes this issue High: tell
+  us; the fix follows this drop).
+- New: KI-59 (in the Errata 1 build, a memory device switch on that the
+  device reports with CHANNEL_ENABLED 1 and CONFIGURATION_VALID 0 is
+  taken as done and not retried; once the configuration is corrected,
+  commit a different image, or unbind and bind the host driver and then
+  commit the image; the fix follows this drop).
+- New: KI-60 (if the answer to a memory read the device sent while the
+  host was binding fails to go out, `channel <n>: answer not sent` at
+  bind, the host does not reset that channel, and the device's reads on
+  it wait until the USB device is reset or replugged; reset or replug
+  it when that line appears at bind; the fix follows this drop).
+- New: KI-61 (the out-of-tree build takes `obmf.ko`, `i2c-obmf.ko` and
+  `obmf_tty.ko` against a kernel without `CONFIG_USB`, `CONFIG_I2C` or
+  `CONFIG_TTY`, where the build then fails (not run: read from the
+  build's module selection), and `OBMF_I2C=y` or `OBMF_TTY=y` does not
+  stop without the subsystem; on such a kernel build the device side
+  only, `make OBMF_PROFILE=gadget OBMF_GADGET_MTD=n`, or add
+  `OBMF_I2C=n` or `OBMF_TTY=n` to a build command of `README.md` that
+  leaves out the memory device modules; the fix follows this drop),
+  found after the drop's build tests.
+- New: KI-62 (the out-of-tree build takes the gadget function on any
+  kernel with `CONFIG_USB_CONFIGFS` and `CONFIG_AUXILIARY_BUS`, and the
+  function includes `drivers/usb/gadget/configfs.h`, which a kernel
+  header package can lack (the one the kernel's own packaging builds
+  carries nothing under `drivers/`), so against such headers a plain
+  `make` stops in its compile (not run: read from the build's module
+  selection); against headers build `make OBMF_GADGET=n
+  OBMF_GADGET_MTD=n OBMF_MEMDEV_HOST=n`, and the device side against
+  the device kernel's configured source and build tree; the fix follows
+  this drop), found after the drop's build tests.
+- New: KI-63 (a bulk IN halt the device signals just before a software
+  unbind is still cleared during the unbind; a failing clear is logged,
+  counted in `rx_urb_errors` and retried until the unbind stops the
+  transport, and ten bulk IN errors in a row stop the core during the
+  unbind; nothing is read or lost; the fix follows this drop).
+- New: KI-64 (an answer begun before a memory device channel reset that
+  fails can, sent after the failure, put `obmf/state` back to `live`;
+  take a failed reset from the `channel <n>: reset failed` line; the fix
+  follows this drop).
+- New: KI-65 (a bulk IN resubmission the USB core refuses while the host
+  controller goes away is counted in `rx_urb_errors` and retried until
+  the USB core marks the device gone, or until ten bulk IN errors in a
+  row, these included, stop the device with "transport failed: -EIO,
+  device stopped"; the fix follows this drop).
+- New: KI-66 (before the channel table is read, a kept device request
+  whose first byte is 5 gives way to a later one on its channel whatever
+  the channel's type, as a GPIO Interrupt Notify Datagram would; it
+  matters only for a device that sends a second request on a serial,
+  I/O or I3C channel before the first is answered; the fix follows
+  this drop).
+- New: KI-67 (in the Errata 1 build the gadget function logs a refused
+  Channel 0 apply but counts it nowhere; count the log line; the fix
+  follows this drop).
+- KI-63 to KI-67 were found in review of this drop's code and are in it.
+  KI-61 and KI-65 were in drops 1 to 5 too.
+- New: KI-68 (an output line not set since the bind reads back the
+  default output its channel configuration gives, not an error, so after
+  a rebind or a device reset a read can give a level the pin does not
+  have; set a line before relying on a read of it; that such a read
+  fails follows this drop). It was in drops 4 and 5 too.
+- New: KI-69 (the channel counter `rx_replaced` never counts: it was
+  meant for a kind of channel this driver does not have, so nothing goes
+  uncounted; the fix follows this drop). It was in the earlier drops
+  too.
+- New: KI-70 (after a GPIO Set Values message that fails or times out,
+  a read of the lines it carried returns the value set before it, not an
+  error, though the device may have taken part or all of it; set the
+  line again before relying on a read of it; that such a read fails
+  follows this drop).
+- New: KI-71 (the host writes no channel configuration: an SPI device
+  whose mode differs from the channel's, or whose clock is below the
+  channel's, is refused, and a GPIO line's direction cannot be changed;
+  KI-6, KI-17 and KI-21 are parts of the same gap; give the device the
+  channel configuration the board needs; the writes follow this drop;
+  drop 5 listed its GPIO part, "No GPIO drive or bias can be set",
+  among the known limits without a number).
+- New: KI-72 (a GPIO read answer with a reserved data value fails the
+  whole read with -EPROTO, where only that line should be left out, with
+  a warning, and a channel with a reserved role is left unused with no
+  warning; none of our devices sends such values; the fix follows this
+  drop).
+- New: KI-73 (a channel's firmware node is matched by its number (and,
+  outside ACPI, its class name) only; a node that selects its channel by
+  a `channel-name` property matches nothing; select channels by number,
+  as these documents describe; matching by name is planned).
+- New: KI-74 (a serial device write the host refuses logs no line, and
+  one refused while the port is closed is not counted; on firmware that
+  does not send a refused write again its characters are lost without a
+  trace; the report follows this drop).
+- New: KI-75 (the gadget function answers a Channel 0 read past its
+  registers with status 0x01, not 0x40, when its answer fits one
+  message; a longer read gets 0x06 first; the read is refused either
+  way; the fix follows this drop).
+- New: KI-76 (a GPIO Interrupt Notify that finds its channel's queue of
+  device requests full is not delivered and is owed the default answer,
+  success, so a device that receives that answer does not send it again,
+  and the log says "request refused"; and when more than one request on
+  a channel waits for an answer the full queue owes, each such answer
+  carries the command byte of the last one owed when it is sent; found
+  in review before this drop; the fix follows this drop). The lost
+  interrupt was in drops 4 and 5 too, the first with GPIO interrupts; in
+  drops 1 to 3 no driver took a Notify, so each was answered success and
+  not delivered, and from drop 3 a full queue logged "request refused".
+  The shared command byte was in every earlier drop.
+- KI-70 to KI-75 were found by checking the decided behaviour against
+  this drop's code; KI-73 was in every earlier drop, KI-74 in drops 2
+  to 5 (in drop 1 a write refused for a full buffer logged no line
+  either), KI-70, KI-72 and the GPIO part of KI-71 in drops 4 and 5,
+  and the SPI part of KI-71 in drop 5.
+- Changed: KI-1 (a late reply after a timeout can answer the next
+  request): the hold with no timer (Changed) leaves it only where a
+  send times out or a transfer the USB core accepted fails (KI-48).
+- Changed: KI-4 (a device that omits the zero-length packet can merge
+  two messages) is no longer blocked on a specification question: the
+  transfer-size reading is settled by OBMF-ICP over USB 1.0; the fix,
+  an IN buffer of exactly the declared read transfer size, is planned.
+- Changed: KI-6 (serial line settings cannot be changed) is no longer
+  blocked on a specification question: Errata 1 (3 Dec 2026), Issue 6,
+  defines runtime configuration writes; the fix, the serial function
+  writing the line settings through one shared configuration write for
+  every function (KI-71), is planned.
+- Changed: KI-8 (no SMBus block read or block process call):
+  OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026), Issue 3, names the command;
+  whether the response starts with the byte count is still open.
+- Changed: KI-9 now reads "only the I2C, serial, GPIO, SPI and consumed
+  memory device function drivers exist".
+- Changed: KI-17 (open drain or open source) and KI-21 (an I2C
+  `clock-frequency` that differs from the channel's speed): the host
+  writes no channel configuration in this drop (KI-71); each closes
+  with that write. The first also says which Sets report the error: a
+  request that starts the line at the refused level fails; a later
+  Set to it logs the error and returns it only to a kernel caller's
+  single-line Set, from Linux 6.15.
+- Changed: KI-28 (on LSTP, an I2C bus recovery
+  through the channel interface holds the channel 0 lock for a whole
+  round trip): every LSTP I2C adapter now offers the I2C core's bus
+  recovery, but the driver starts none on LSTP; only a kernel driver
+  that calls `i2c_recover_bus()` on the adapter does.
+- Changed: KI-26 (the function devices' sysfs attributes have no ABI
+  documentation): the interface's `obmf/name` and `obmf/state` now have
+  theirs; the function devices' `name` and `channel` do not yet.
+- Changed: KI-30 (now: a KUnit build of `obmf.ko` runs its unit tests
+  at each load), corrected: a load runs the core's suites only. The
+  I2C, serial, GPIO, SPI and memory device host suites (the last new
+  in this drop) are built only into a kernel with those drivers built
+  in, and run at boot, before user space starts.
+- Changed: KI-33 (a bulk OUT stall drops the pending characters of
+  every serial port whose send it catches): the message that met the
+  stall may have reached the device (KI-48); only those behind it never
+  left the host.
+- The counts: 60 issues listed in `KNOWN-ISSUES.md`, 94 assumptions in
+  `ASSUMPTIONS.md`.
+
+Tested on: the KUnit suites on x86_64 at Linux v7.3-rc6 (418 cases, 518
+with LSTP; with Errata 1 all passed, with the 1.0.0 layout all but the
+15 cases of the Errata 1 layout's rules, which that build skips); builds
+against Linux v7.3-rc6, v6.18.34 and the Raspberry Pi 6.12 kernel,
+without and with LSTP, and of the `memdev-host` profile;
+the memory device host against the gadget function in a QEMU guest at
+v7.3-rc6 with KASAN and lockdep, on both register layouts (the
+scenarios under the device side, below), and in the same guest the
+host against a model of a device: in each layout 13 scenarios (bind,
+I2C, serial, unplugs, rebind, unload, channels the device has off,
+the layout, and twice the model in the other layout: no channel
+bound), all passed; in the Errata 1 layout also 2 on the I2C and
+serial channels' enable, passed, and 28 memory device scenarios: 27
+passed, and 1 failed by KI-58: its model answers the channel reset
+write before it resets, and one read was answered across the reset
+(our gadget function resets first). No kernel report in any QEMU run.
+Hardware: the 1.0.0 build on Linux 6.12 (arm64, a
+Raspberry Pi 5) with a development microcontroller board running LSTP
+firmware and then OBMF-ICP firmware: I2C, serial, GPIO reads and
+writes with one output looped to one input, unbinds, a USB reset and
+three cable pulls on each (idle, during I2C reads, with every function
+in use), and on LSTP SPI through spidev; KI-34 and KI-40 showed as
+described. No hardware run set up or received a GPIO interrupt: GPIO
+interrupts were tested only with emulation, in the KUnit suites, whose
+fake transport plays the device (KI-36).
+No Errata 1
+hardware was available: the Errata 1 build is tested with KUnit,
+against our own gadget function and against the model only.
+
+### The device side: the gadget function and its MTD driver
+
+Drop 5 had no device side: the gadget function `usb_f_obmf.ko`, which
+runs on the USB device and reads a memory device from the host, and
+its MTD driver `mtd_obmf.ko` are new in this drop, so everything below
+is new against drop 5. This section describes them as they are in
+this drop.
+
+Added:
+
+- The gadget function, `usb_f_obmf.ko`, for a Linux USB device built
+  with configfs gadgets: it presents an OBMF-ICP over USB 1.0
+  interface, one bulk IN and one bulk OUT endpoint, whose function
+  channels are memory devices that the host produces and the device
+  consumes (DEVICE_ROLE 1, OBMF-ICP 1.0.0, 5.12, Table 59). Each
+  channel is a directory `memdev.<N>` made in the function's configfs
+  directory, `<N>` its CHANNEL_NUMBER, 1 to 16. The function answers
+  the host's channel 0 reads and writes from a register image built
+  when it binds: the device header, one channel header per channel and
+  its configuration data (Table 87), CAPABILITIES 0 (neither WRITEABLE
+  nor NO_ERASE) and MEM_DEV_STATUS write protected: the memory is the
+  host's and the device only reads it. Every channel 0 answer starts
+  with the 2-byte MMIO head of OBMF-ICP 1.0.0 Table 5, a Short Write's
+  answer and a refusal included. Built with
+  `CONFIG_USB_CONFIGFS_F_OBMF` (out of tree `OBMF_GADGET`), or with the
+  build profile `gadget` (below).
+- Its configfs attributes. On the function: `obmf_device_name`
+  (OBMF_DEVICE_NAME, up to 31 bytes), `vendor_id` and `device_id`
+  (VENDOR_ID and DEVICE_ID of Table 64, not the USB idVendor and
+  idProduct). On each channel: `channel_name` (CHANNEL_NAME, up to 15
+  bytes of UTF-8 without control characters; by default the
+  directory's name), `device_size` (1024 to 1048576 bytes, a multiple
+  of `erase_size`; default 65536), `erase_size` (a power of two, 1024
+  to 1048576; default 4096) and `max_read_size` (64 to 4096; default
+  512). They are read when the function binds; a write while the
+  function is in a configuration fails with `EBUSY`. A gadget takes
+  one `obmf` function, which may be linked into several
+  configurations. A bind is refused, with the reason in the log,
+  without a channel (`obmf: no channel`), with two channels of one
+  name (`obmf: channel name '<name>' used twice`), or with a second
+  `obmf` function (`obmf: one obmf function per configuration`,
+  `obmf: one obmf instance per gadget`).
+- While the host has a channel enabled (CHANNEL_ENABLE, Table 65;
+  in the Errata 1 layout, from an apply that sets
+  CHANNEL_ENABLE to an apply without it or a reset, below), the
+  function adds an auxiliary device `usb_f_obmf.memdev.<I>` under the
+  gadget's device, with the read-only attributes `name` (the channel's
+  `channel_name`) and `channel` (its number), and logs `obmf: channel
+  <n> "<name>": memory device online, <size> bytes`; when the host
+  disables the channel or the link goes, the device is deleted and
+  `obmf: channel <n> "<name>": memory device offline` logged. Each
+  enable gets a new device, also when the host disables and enables
+  the channel again at once.
+- The MTD driver, `mtd_obmf.ko`: it binds `usb_f_obmf.memdev` and
+  shows the memory as a read-only MTD device (type `rom`, no erase),
+  `/dev/mtd<M>`, under the auxiliary device and named after the
+  channel (after the auxiliary device when the channel has no name);
+  with `CONFIG_NVMEM` the MTD core also shows it as
+  `/sys/bus/nvmem/devices/mtd<M>/nvmem`. A memory declared writeable is
+  refused at probe (`writeable memory not supported`, `EOPNOTSUPP`).
+  Built with `CONFIG_MTD_OBMF` (out of tree `OBMF_GADGET_MTD`). For a
+  bench only: a plain `make` builds it where the kernel has MTD and the
+  gadget function builds; leave it out with `OBMF_GADGET_MTD=n`, as the
+  build commands of `README.md` do ("Memory device: bench BMC only";
+  its profile example `make OBMF_PROFILE=gadget`, marked bench only,
+  builds it).
+- Reads of the MTD device go to the host as Memory Reads (Table 61)
+  of at most `max_read_size`, one at a time on the channel. A read
+  fails with `EBUSY` while the host has no image, `ETIMEDOUT` when the
+  host does not answer in 1 s, `ENODEV` once the channel has gone
+  offline (for good: a read of the device of an earlier enable fails
+  so), `EINTR` when the reader is killed, and `EIO` on any other
+  answer. A read the host refuses for its size (status 0x41, Table 60)
+  is sent again at half the size, down to 64 bytes, until the host
+  next enables the channel (`obmf: <n>-byte read refused, reading <m>
+  bytes`).
+- One request is outstanding per channel (OBMF-ICP 1.0.0, Table 1 #15):
+  after a read the host did not answer in time, the channel waits for
+  that answer, and a read meanwhile waits up to 1 s, then fails with
+  `EBUSY` with nothing sent (`obmf: read at <addr>: held, an answer is
+  owed`). The answer, however late, a channel reset, the read's IN
+  transfer failing or being cancelled (taken as not having reached the
+  host, though it may have: KI-48, below), an interface reset or
+  disable, or the link going end the wait; the host disabling the
+  channel does not.
+- Channel reset (CHANNEL_RESET, Table 65): the function drops the
+  channel's request and any answer not taken yet, ends the wait above,
+  drops a configuration the host wrote and did not apply, and sets
+  CHANNEL_RESET_DONE within the write that asks for the reset. A
+  Memory Read the reset dropped is sent again at once, up to 5 times;
+  the reader gets the data, and `EIO` (`obmf: read at <addr>: reset,
+  failed`) only when every try of one Memory Read was dropped. The
+  auxiliary device, and with it the MTD device, stays across a reset
+  that leaves CHANNEL_ENABLE set: a reset is not a new image.
+  That is the 1.0.0 layout. In the Errata 1 layout the
+  gadget function keeps a channel disabled after a channel reset from
+  the host: its MTD device goes away, a read whose Memory Read is
+  outstanding then, or that sends one after, fails with `ENODEV` (one
+  that has taken its last answer still completes), and a new
+  `/dev/mtd<M>` appears once the host enables the
+  channel again, which the host of this drop does after each reset
+  while it serves an image, retried as any switch, except after a
+  reset that a suspend, a transport failure or the device's loss cut
+  short (after a suspend the resume writes the reset again; after a
+  transport failure or the device's loss nothing more is written to
+  the channel).
+- Runtime configuration (OBMF-ICP 1.0.0, 5.15): a host may write a
+  channel's configuration and apply it; the function takes an apply
+  that changes nothing and refuses any other. A refused apply keeps
+  the gadget's configuration, reports CONFIGURATION_VALID 0,
+  HEALTH_STATUS 3 and CHANNEL_ERROR_INDICATOR on that channel, clears
+  RUNTIME_CONFIG_APPLIED (Table 64), and logs `obmf: channel <n>:
+  configuration change refused`. A request the host sends on a memory
+  device channel, which carries only the device's requests, is refused
+  (`obmf: channel <n>: host request refused`).
+- A receive transfer the USB device controller refuses to queue is
+  kept and queued again at the next completion or send, and when
+  nothing else comes by a retry from 10 ms, doubling up to once a
+  minute; when the controller still refuses after 1 s, one warning per
+  binding (`obmf: OUT requests refused by the UDC, retrying`).
+- The functional descriptor's two transfer sizes are the largest
+  message of any channel, header included, and at least 70 bytes, the
+  answer to a 64-byte channel 0 read with its header and head (516 at
+  the default `max_read_size`).
+- Counters in debugfs, `usb/<gadget device>/` (`rx_malformed`,
+  `ch0_requests`, `tx_errors`, `tx_cancels`, `rx_no_channel`,
+  `rx_requeue`, `rx_requeue_fail`, `rx_stale`, `set_alt_errors`,
+  `rx_parked`) and `ch<N>/` per channel (`tx_requests`, `rx_answers`,
+  `timeouts`, `rx_late`, `status_errors`, `size_cuts`, `held_reads`,
+  `rx_refused`, `add_errors`, `applies`, `apply_rejected`, `resets`,
+  `reset_reads`, `unsent_reads`).
+- ABI documentation:
+  `Documentation/ABI/testing/configfs-usb-gadget-obmf` (the configfs
+  attributes and what a read returns) and
+  `Documentation/ABI/testing/sysfs-bus-auxiliary-devices-usb_f_obmf`
+  (`name` and `channel`); `Documentation/usb/gadget-testing-obmf.rst`, a
+  section for `Documentation/usb/gadget-testing.rst`.
+- For the MTD driver, `include/linux/usb/obmf.h` declares the gadget's
+  memory device (`struct f_obmf_memdev`) and its read,
+  `f_obmf_memdev_read()`, besides the wire structures the host and the
+  gadget share.
+- Both register layouts of OBMF-ICP 1.0.0 on the
+  device side, as on the host: the layout of 1.0.0 as published, and
+  the layout of OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026).
+  `CONFIG_USB_F_OBMF_LAYOUT_1_0_0`, `y` by default (the 1.0.0 layout);
+  `n` for a host built for Errata 1 (out of tree:
+  `OBMF_LAYOUT_1_0_0=n`, the same switch as the host's). The function
+  names its layout when it binds (`obmf: OBMF-ICP register layout
+  1.0.0` or `... errata1`), and `modinfo -F layout usb_f_obmf.ko`
+  prints the layout a built module has. With Errata 1 a channel's
+  payload limits give the payload only (`max_read_size`), and a
+  refused apply leaves RUNTIME_CONFIG_APPLIED as it was. A channel
+  reset reloads the configfs values in both layouts. The MTD driver
+  reads no register and is the same in both.
+  With Errata 1 the memory device channels report
+  RUNTIME_CONFIG_SUPPORTED 1, in channel 0's CONFIG_STATUS and in each
+  CHANNEL_STATUS, and the refusal above is kept: an apply of the
+  configuration in force is taken, and it enables or disables the
+  channel as CHANNEL_ENABLE is written with it; CHANNEL_ENABLE written
+  alone enables nothing and reads back until the next apply or reset.
+  The enable state is reported in CHANNEL_STATUS CHANNEL_ENABLED.
+  HEALTH_STATUS stays 1 on a disabled channel whose configuration is
+  valid, not 2 "Channel Disabled", and is 3 after a refused apply,
+  enabled or not.
+- Unit tests: the KUnit suites `usb_f_obmf` (channel 0 registers, the
+  options, message handling, memory reads, the hold, the channel
+  reset, the receive retry) and `mtd_obmf` (the MTD driver on a fake
+  auxiliary device), run without a USB device controller. The counts
+  are under Tested, below.
+- The build profile `gadget` builds `usb_f_obmf.ko` and `mtd_obmf.ko`
+  only, no module of the host; add `OBMF_GADGET_MTD=n` except on a bench
+  (above). `OBMF_GADGET` needs a kernel with
+  `CONFIG_USB_CONFIGFS` and `CONFIG_AUXILIARY_BUS`, and the kernel's
+  `drivers/usb/gadget/configfs.h`, which a header package can lack
+  (KI-62, above); `OBMF_GADGET_MTD`
+  needs the gadget function and `CONFIG_MTD`. As for the host modules,
+  `y` stops the build before compiling when the kernel lacks what the
+  module needs (`OBMF_GADGET=y needs a kernel with CONFIG_USB_CONFIGFS
+  and CONFIG_AUXILIARY_BUS`, `OBMF_GADGET_MTD=y needs OBMF_GADGET and a
+  kernel with CONFIG_MTD`), and `n` leaves it out.
+
+Fixed (found and fixed during this drop's development; no earlier drop
+had the gadget function):
+
+- KI-41: when the host reset the channel while a read it had refused
+  for its size was being sent again smaller, the function halved the
+  size once more instead of ending the read. A reset now drops only
+  the try in flight, which is sent again at the same size, up to 5
+  times, in the 1.0.0 layout; in the Errata 1 layout a reset ends the
+  read with `ENODEV` (Added, the reset).
+- KI-43: a read queued just after the USB device controller
+  disconnected failed with `EIO` and a warning; it now ends with
+  `ENODEV`, as every other read of a device that goes.
+- KI-44: each receive transfer the USB device controller refused to
+  queue was lost, and two such refusals stopped the function receiving
+  until the host set the interface again. They are now queued again
+  (Added, the receive retry).
+
+Known issues:
+
+- KI-42 (the MTD core drops the module reference before it calls the
+  driver's release) affects `mtd_obmf.ko` as it does the memory device
+  host: an unload of `mtd_obmf` retried while one of its removed MTD
+  devices is still being closed can run freed code. Built-in modules,
+  or modules not unloaded while a reader runs, are not affected.
+- KI-45 (after one lost answer to the host's own channel 0 request, a
+  memory device channel cannot be switched on or off): on the device,
+  the MTD device stays as it was, with the old image, or stays away,
+  until the hold on the host ends; a new image does not reach the
+  device meanwhile. When the lost request was a
+  switch-off the device took, nothing brings the MTD device back while
+  the hold lasts. When the late answer ends the hold while the host
+  still tries the switch, its tries go on; once the tries have
+  stopped, committing again the image served before does not bring
+  the MTD device back; committing any other image (the one the
+  switch-off was for included) makes the host try the switch again, as
+  may a reset of the channel, and after a new binding of the memory
+  device host driver a whole image written again does. Any of these
+  tries can still fail like any switch. When a transport failure ends
+  the hold, only binding the host's USB interface again, with the image
+  written again after it, helps.
+- KI-48 (the host side's, above) has a device side:
+  when the IN transfer of a Memory Read ends in an error or is
+  cancelled, the function takes the read as not sent, fails it with
+  `EIO` and
+  ends the channel's wait for its answer; if the host received it
+  after all and answers late, that answer can be taken as the next
+  read's. The fix follows this drop, with the host's.
+- KI-62 (the build, above), KI-67 and KI-75 (above, under New) are
+  the gadget function's; no other known issue is specific to the
+  device side.
+
+Tested on: the KUnit suites on x86_64 at Linux v7.3-rc6, with the 1.0.0
+layout and with Errata 1: the gadget function 75 cases, 1 of them
+skipped without the MTD driver built in, and in each layout the cases of
+the other layout's rules skipped (3 in the 1.0.0 build, 9 in the Errata
+1 build), and the gadget function with the MTD driver 86 cases, with
+spinlock debugging, with `CONFIG_MTD_PARTITIONED_MASTER` off and on, no
+kernel report; the gadget function built with `W=1 C=1` against Linux
+v7.3-rc6 and v6.18.34 (x86_64) and the Raspberry Pi 6.12 kernel (arm64),
+its MTD driver against the Raspberry Pi 6.12 kernel, 0 warnings, and the
+`gadget` profile against Linux v7.3-rc6; the gadget
+function, its MTD driver and the memory device host in one QEMU guest at
+v7.3-rc6 with KASAN and lockdep, over `dummy_hcd`, on both register
+layouts, no kernel report: the 47 memory device scenarios, with the
+1.0.0 layout 40 passed, 4 skipped (superseded by the host's present
+switching) and 3 showed KI-45, with Errata 1 41 passed, the same 4 and
+1 more skipped (its premise is not reached in that layout) and 1
+showed KI-45; the 9 two-channel scenarios and the layout check passed
+in each layout; with Errata 1 also 6 scenarios of the channel switch
+and reset, 5 passed and 1 not built (a suspend between the reset and
+the switch on). Not run on a hardware USB device controller: the
+device side has run only on `dummy_hcd`.
 
 ## Drop 5 (2026-11-19)
 

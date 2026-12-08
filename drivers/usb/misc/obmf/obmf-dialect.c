@@ -47,14 +47,14 @@ int obmf_dialect_attach(struct obmf_transport *tp,
 	return 0;
 }
 
-/* The decoded forms take a header more than the slot holds */
-int obmf_dialect_ch_alloc(struct obmf_channel *ch, size_t rx_cap)
+/* The decoded forms take a header more than the slot or a record holds */
+int obmf_dialect_ch_alloc(struct obmf_channel *ch, size_t cap)
 {
 	const struct obmf_dialect *dialect = obmf_dialect(ch->core);
 
 	if (!dialect || !dialect->decode)
 		return 0;
-	ch->dec_cap = OBMF_HDR_LEN + rx_cap;
+	ch->dec_cap = OBMF_HDR_LEN + cap;
 	ch->rx_dec = kmalloc(ch->dec_cap, GFP_KERNEL);
 	ch->dreq_dec = kmalloc(ch->dec_cap, GFP_KERNEL);
 	if (!ch->rx_dec || !ch->dreq_dec)
@@ -133,10 +133,11 @@ int obmf_dialect_encode_answer(struct obmf_channel *ch, u8 *msg, size_t *len)
 
 /*
  * The dialect's way to send a message in its own wire form: no encode,
- * no decode, no echo check. The reply comes back header included. The
- * slot's wire flag is set for this request only, under the slot lock;
- * only the translated receive path reads it, so the dialect must
- * decode.
+ * no decode, no echo check. The reply comes back header included, its
+ * first @cap bytes if longer. The slot's wire flag is set for this
+ * request only, under the slot lock; only the translated receive path
+ * reads it, so the dialect must decode. Fails as obmf_ch_request() on a
+ * stop: -ESHUTDOWN once it has begun, -ENODEV after (obmf_ended()).
  */
 int obmf_ch_xfer_wire(struct obmf_channel *ch, const void *msg, size_t len,
 		      void *reply, size_t cap, size_t *reply_len,
@@ -145,18 +146,22 @@ int obmf_ch_xfer_wire(struct obmf_channel *ch, const void *msg, size_t len,
 	const struct obmf_dialect *dialect = obmf_dialect(ch->core);
 	struct obmf_core *core = ch->core;
 	struct obmf_slot *slot = &ch->slot;
+	bool began;
 	int ret;
 
 	if (WARN_ON_ONCE(!dialect || !dialect->decode))
 		return -EINVAL;
-	if (len < OBMF_HDR_LEN || len > ch->tx_cap ||
+	if (len < OBMF_HDR_LEN || len > OBMF_HDR_LEN + ch->info.max_req ||
 	    len > core->tp->max_tx_msg)
 		return -EMSGSIZE;
 
 	CLASS(obmf_inflight, inflight)(core);
 	if (!inflight)
 		return -ENODEV;
+	began = obmf_begins(core);
 	guard(mutex)(&slot->lock);
+	if (!ch->tx_buf)
+		return obmf_ended(core, began, -ENODEV);
 
 	memcpy(ch->tx_buf, msg, len);
 	scoped_guard(spinlock_irqsave, &slot->rx_lock)
@@ -165,11 +170,15 @@ int obmf_ch_xfer_wire(struct obmf_channel *ch, const void *msg, size_t len,
 	scoped_guard(spinlock_irqsave, &slot->rx_lock)
 		slot->wire = false;
 	if (ret)
-		return ret;
-	if (slot->len > cap)
+		return obmf_ended(core, began, ret);
+	if (cap < OBMF_HDR_LEN)
 		return -EMSGSIZE;
-	memcpy(reply, slot->buf, slot->len);
-	*reply_len = slot->len;
+	*reply_len = min(slot->len, cap);
+	if (slot->len > cap)
+		dev_dbg_ratelimited(core->dev,
+				    "channel %u: %zu bytes, %zu used\n",
+				    ch->info.number, slot->len, cap);
+	memcpy(reply, slot->buf, *reply_len);
 	return 0;
 }
 
@@ -185,15 +194,19 @@ static void obmf_rx_wire_response(struct obmf_channel *ch, const u8 *msg,
 	struct obmf_slot *slot = &ch->slot;
 	const u8 *body = msg;
 	ssize_t n = len;
+	bool owed;
 
 	guard(spinlock_irqsave)(&slot->rx_lock);
+	/* The one a held channel owes stays for obmf_ch_owed(), as without */
+	owed = !slot->armed && slot->held;
 	if (!slot->armed) {
 		obmf_ch_count(ch, OBMF_CH_RX_LATE);
 		dev_dbg_ratelimited(ch->core->dev,
-				    "channel %u: late response dropped\n",
+				    "channel %u: late response\n",
 				    ch->info.number);
-		obmf_slot_late(slot);
-		return;
+		if (!owed)
+			return;
+		slot->err = 0;
 	}
 	slot->armed = false;
 	slot->raw_status = msg[1] & OBMF_HDR_STATUS;
@@ -220,6 +233,11 @@ static void obmf_rx_wire_response(struct obmf_channel *ch, const u8 *msg,
 	} else {
 		memcpy(slot->buf, body, n);
 		slot->len = n;
+	}
+	if (owed) {
+		slot->owed_got = true;
+		obmf_slot_late(slot);
+		return;
 	}
 	obmf_ch_count(ch, OBMF_CH_RX_RESPONSES);
 	complete(&slot->done);
@@ -307,6 +325,20 @@ int obmf_dialect_status_read(struct obmf_channel *ch, u8 *status, u8 *specific)
 	return ret;
 }
 
+/* As obmf_dialect_status_read(), for the type-specific bytes */
+int obmf_dialect_specific_read(struct obmf_channel *ch, u8 *status, u8 *control)
+{
+	const struct obmf_dialect *dialect = obmf_dialect(ch->core);
+	int ret;
+
+	guard(mutex)(&ch->core->ch0_lock);
+	ret = dialect->ch_reg(ch, OBMF_CH_REG_SPECIFIC_STATUS, 0, 0, status);
+	if (!ret)
+		ret = dialect->ch_reg(ch, OBMF_CH_REG_SPECIFIC_CONTROL, 0, 0,
+				      control);
+	return ret;
+}
+
 #if IS_ENABLED(CONFIG_OBMF_KUNIT_TEST)
 #include <kunit/device.h>
 #include <kunit/test.h>
@@ -331,7 +363,7 @@ int obmf_dialect_status_read(struct obmf_channel *ch, u8 *status, u8 *specific)
 #define DT_CH 0x100
 #define DT_LIMIT 1000
 /* its configuration, OBMF-ICP 1.0.0, 5.15.2, Table 79: 100 kHz */
-#define DT_CFG (DT_CH + 0x20)
+#define DT_CFG (DT_CH + OBMF_CH_HDR_LEN)
 #define DT_CFG_LEN 2
 /* the wire form of the fake dialect: the payload XOR this byte */
 #define DT_KEY 0x5a
@@ -339,9 +371,48 @@ int obmf_dialect_status_read(struct obmf_channel *ch, u8 *status, u8 *specific)
 #define DT_ERR 0x40
 #define DT_ERRNO (-ENOTCONN)
 
-/* OBMF-ICP 1.0.0, 5.15, Tables 64 and 65 */
+/* OBMF-ICP 1.0.0, 5.15, Tables 64 and 65: the same in either layout */
 #define DT_CH0_NUM 0x26
-#define DT_CH0_OFFSETS 0x2c
+#define DT_ROLE 0x12
+/* the registers from CONFIG_STATUS and CHANNEL_STATUS on, as built */
+#define DT_CH0_OFFSETS OBMF_CH0_TABLE
+#define DT_STATUS OBMF_CH_STATUS
+#define DT_CONTROL OBMF_CH_CONTROL
+#define DT_SPEC_STATUS OBMF_CH_SPECIFIC_STATUS
+#define DT_SPEC_CONTROL OBMF_CH_SPECIFIC_CONTROL
+/*
+ * What a payload limit counts beyond the payload, never taken from the
+ * driver: 4 in the 1.0.0 layout, whose limits are read as counting the
+ * 4-byte message header, which the 1.0.0 text does not say (OBMF-ICP
+ * 1.0.0, 5.15, Table 65); 0 in Errata 1 (3 Dec 2026), Issue 7: "The 4-byte
+ * OBMF-ICP Message header (Table 3) is not included"
+ */
+#if IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0)
+#define DT_LIMIT_HDR 4
+#else
+#define DT_LIMIT_HDR 0
+#endif
+/*
+ * Channel 0 messages of one switch of a channel the host switches: the
+ * write in the 1.0.0 layout; in Errata 1 (3 Dec 2026) a read of CHANNEL_STATUS
+ * and CHANNEL_CONTROL, the write, a read of CHANNEL_CONTROL (the fake applies
+ * at the write) and one of CHANNEL_STATUS
+ */
+#if IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0)
+#define DT_SW_MSGS 1
+#else
+#define DT_SW_MSGS 4
+#endif
+/*
+ * CHANNEL_CONTROL of a channel the fake gives on: CHANNEL_ENABLE in the
+ * 1.0.0 layout; in Errata 1 (3 Dec 2026) nothing, CHANNEL_ENABLED being the
+ * enable
+ */
+#if IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0)
+#define DT_CTL_ON OBMF_CH_CONTROL_ENABLE
+#else
+#define DT_CTL_ON 0
+#endif
 
 enum {
 	DT_ENCODE = BIT(0),
@@ -363,7 +434,7 @@ struct dt_fake {
 	struct obmf_usb_proto proto;
 	bool wire;
 	u8 mem[DT_MEM];
-	u8 regs[OBMF_CH_REG_SPECIFIC_CONTROL + 1];
+	u8 regs[OBMF_CH_REG_NR];
 	u8 status;
 	/* encode or decode reports one byte past its buffer */
 	unsigned int over;
@@ -372,11 +443,14 @@ struct dt_fake {
 	size_t req_len;
 	u8 ans[16];
 	size_t ans_len;
+	/* the next answer's send fails with it */
+	int ans_ret;
 	int encodes;
 	int decodes;
 	int discovers;
 	int errnos;
 	int ch_regs;
+	struct obmf_test_sl sl;
 };
 
 /* What one run saw; the messages as they went to the transport */
@@ -428,6 +502,29 @@ static void dt_deliver(struct dt_fake *f, u8 *msg, size_t len)
 	obmf_core_rx(f->tp.core, msg, len);
 }
 
+/*
+ * Errata 1 (3 Dec 2026), Issue 7, Table 65: a write of the channel's
+ * CHANNEL_CONTROL with APPLY_CONFIGURATION applies its CHANNEL_ENABLE:
+ * CHANNEL_ENABLED follows it, the latches clear
+ */
+static void dt_apply(struct dt_fake *f, u32 addr)
+{
+	u8 *c = f->mem + DT_CH + DT_CONTROL;
+	u16 st;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0) ||
+	    addr != DT_CH + DT_CONTROL || !(*c & OBMF_CH_CONTROL_APPLY))
+		return;
+	st = get_unaligned_le16(f->mem + DT_CH + DT_STATUS);
+	if (st & OBMF_CH_STATUS_RUNTIME_SUPPORTED) {
+		st &= ~OBMF_CH_STATUS_ENABLED;
+		if (*c & OBMF_CH_CONTROL_ENABLE)
+			st |= OBMF_CH_STATUS_ENABLED;
+		put_unaligned_le16(st, f->mem + DT_CH + DT_STATUS);
+	}
+	*c &= ~(OBMF_CH_CONTROL_ENABLE | OBMF_CH_CONTROL_APPLY);
+}
+
 /* Channel 0 takes short reads and writes (OBMF-ICP 1.0.0, 5.3, Table 5) */
 static void dt_ch0(struct dt_fake *f, const u8 *msg, size_t len)
 {
@@ -440,6 +537,7 @@ static void dt_ch0(struct dt_fake *f, const u8 *msg, size_t len)
 		if (addr + len - 10 > DT_MEM)
 			goto bad;
 		memcpy(f->mem + addr, msg + 10, len - 10);
+		dt_apply(f, addr);
 	} else {
 		n = get_unaligned_le16(msg + 10);
 		if (n > 64 || addr + n > DT_MEM)
@@ -458,6 +556,7 @@ static int dt_send(struct obmf_transport *tp, const void *buf, size_t len,
 	struct dt_fake *f = container_of(tp, struct dt_fake, tp);
 	u8 msg[DT_MSG], out[OBMF_HDR_LEN + 3];
 
+	obmf_test_sl_add(&f->sl, OBMF_TEST_SL_SEND, buf, len);
 	/* answers come from the core's work queue: no assertion */
 	if (len > sizeof(msg)) {
 		KUNIT_FAIL(f->test, "a %zu-byte message", len);
@@ -465,9 +564,12 @@ static int dt_send(struct obmf_transport *tp, const void *buf, size_t len,
 	}
 	memcpy(msg, buf, len);
 	if (msg[1] & OBMF_HDR_RQRESP) {
+		int ret = f->ans_ret;
+
+		f->ans_ret = 0;
 		f->ans_len = min(len, sizeof(f->ans));
 		memcpy(f->ans, msg, f->ans_len);
-		return 0;
+		return ret;
 	}
 	if (!msg[0]) {
 		if (f->wire)
@@ -488,11 +590,28 @@ static int dt_send(struct obmf_transport *tp, const void *buf, size_t len,
 
 static int dt_start(struct obmf_transport *tp)
 {
+	obmf_test_sl_add(&container_of(tp, struct dt_fake, tp)->sl,
+			 OBMF_TEST_SL_START, NULL, 0);
 	return 0;
 }
 
 static void dt_stop(struct obmf_transport *tp)
 {
+	obmf_test_sl_add(&container_of(tp, struct dt_fake, tp)->sl,
+			 OBMF_TEST_SL_STOP, NULL, 0);
+}
+
+static void dt_quiesce(struct obmf_transport *tp)
+{
+	obmf_test_sl_add(&container_of(tp, struct dt_fake, tp)->sl,
+			 OBMF_TEST_SL_QUIESCE, NULL, 0);
+}
+
+static int dt_resume(struct obmf_transport *tp)
+{
+	obmf_test_sl_add(&container_of(tp, struct dt_fake, tp)->sl,
+			 OBMF_TEST_SL_RESUME, NULL, 0);
+	return 0;
 }
 
 /* The case unbinds a failed core itself */
@@ -503,8 +622,8 @@ static void dt_release(struct obmf_transport *tp)
 static const struct obmf_transport_ops dt_ops = {
 	.start = dt_start,
 	.stop = dt_stop,
-	.quiesce = dt_stop,
-	.resume = dt_start,
+	.quiesce = dt_quiesce,
+	.resume = dt_resume,
 	.send = dt_send,
 	.release = dt_release,
 };
@@ -545,7 +664,8 @@ static int dt_discover(struct obmf_core *core, struct obmf_channel **found,
 
 	f->discovers++;
 	ch = obmf_ch_alloc(core, 1, DT_LIMIT - OBMF_HDR_LEN,
-			   DT_LIMIT - OBMF_HDR_LEN, DT_LIMIT + OBMF_HDR_LEN);
+			   DT_LIMIT - OBMF_HDR_LEN, DT_LIMIT + OBMF_HDR_LEN,
+			   DT_LIMIT + OBMF_HDR_LEN);
 	if (!ch)
 		return -ENOMEM;
 	ch->config = kmemdup(f->mem + DT_CFG, DT_CFG_LEN, GFP_KERNEL);
@@ -556,11 +676,11 @@ static int dt_discover(struct obmf_core *core, struct obmf_channel **found,
 	ch->info.config = ch->config;
 	ch->info.config_len = DT_CFG_LEN;
 	ch->info.type = h[0];
-	ch->info.role = h[0x12];
+	ch->info.role = h[DT_ROLE];
 	obmf_copy_name(ch->info.name, h + 2, 16);
 	ch->hdr_off = DT_CH;
-	ch->status = h[OBMF_CH_REG_STATUS];
-	ch->control = h[OBMF_CH_REG_CONTROL];
+	ch->status = h[DT_STATUS];
+	ch->control = h[DT_CONTROL];
 	found[1] = ch;
 	return 0;
 }
@@ -620,8 +740,13 @@ static void dt_unbind_action(void *data)
 	obmf_core_unbind(core, true);
 }
 
-static struct dt_fake *dt_bind(struct kunit *test,
-			       const struct obmf_dialect *dialect)
+/*
+ * The fake with its channel of @type and @role, CHANNEL_CONTROL @control,
+ * request limit @req and response limit @resp
+ */
+static struct dt_fake *dt_bind_lim(struct kunit *test,
+				   const struct obmf_dialect *dialect, u8 type,
+				   u8 role, u8 control, u16 req, u16 resp)
 {
 	struct dt_fake *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
 	struct obmf_core *core;
@@ -630,22 +755,36 @@ static struct dt_fake *dt_bind(struct kunit *test,
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	f->test = test;
+	obmf_test_sl_init(test, &f->sl);
 	f->mem[1] = 0x01;
 	memcpy(f->mem + 6, "dt", 2);
 	f->mem[DT_CH0_NUM] = 1;
 	put_unaligned_le32(DT_CH, f->mem + DT_CH0_OFFSETS);
 	h = f->mem + DT_CH;
-	h[0] = OBMF_TYPE_I2C_CONTROLLER;
+	h[0] = type;
 	h[1] = 1;
 	memcpy(h + 2, "i2c", 3);
-	h[0x12] = OBMF_ROLE_PRODUCER;
-	h[OBMF_CH_REG_STATUS] = 0xa1;
-	h[OBMF_CH_REG_CONTROL] = OBMF_CH_CONTROL_ENABLE;
-	h[OBMF_CH_REG_SPECIFIC_STATUS] = 0x42;
-	h[OBMF_CH_REG_SPECIFIC_CONTROL] = 0xa5;
-	put_unaligned_le16(DT_LIMIT, h + 0x17);
-	put_unaligned_le16(DT_LIMIT, h + 0x19);
-	put_unaligned_le32(DT_CFG_LEN, h + 0x1c);
+	h[DT_ROLE] = role;
+	h[DT_STATUS] = 0xa1;
+	h[DT_CONTROL] = control;
+	/*
+	 * Errata 1 (3 Dec 2026), Issue 7: the runtime configuration available,
+	 * and a channel on reads CHANNEL_ENABLED, with nothing pending in its
+	 * CHANNEL_CONTROL, as an apply leaves it
+	 */
+	if (!IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0)) {
+		h[DT_STATUS + 1] = (OBMF_CH_STATUS_RUNTIME_SUPPORTED |
+				    (control & OBMF_CH_CONTROL_ENABLE ?
+					     OBMF_CH_STATUS_ENABLED :
+					     0)) >>
+				   8;
+		h[DT_CONTROL] = 0;
+	}
+	h[DT_SPEC_STATUS] = 0x42;
+	h[DT_SPEC_CONTROL] = 0xa5;
+	put_unaligned_le16(req, h + OBMF_CH_MAX_REQUEST);
+	put_unaligned_le16(resp, h + OBMF_CH_MAX_RESPONSE);
+	put_unaligned_le32(DT_CFG_LEN, h + OBMF_CH_CONFIG_SIZE);
 	f->regs[OBMF_CH_REG_STATUS] = 0x33;
 	f->regs[OBMF_CH_REG_SPECIFIC_STATUS] = 0x44;
 	f->regs[OBMF_CH_REG_SPECIFIC_CONTROL] = 0xa5;
@@ -670,7 +809,26 @@ static struct dt_fake *dt_bind(struct kunit *test,
 	KUNIT_ASSERT_EQ(test, obmf_core_bind(core), 0);
 	flush_work(&core->bind_work);
 	KUNIT_ASSERT_EQ(test, core->bind_err, 0);
+	/* The buffers the channel's driver would allocate at its enable */
+	if (core->chans[1])
+		KUNIT_ASSERT_EQ(test, obmf_ch_bufs_alloc(core->chans[1]), 0);
 	return f;
+}
+
+/* The fake with its channel of @type and @role, CHANNEL_CONTROL @control */
+static struct dt_fake *dt_bind_ch(struct kunit *test,
+				  const struct obmf_dialect *dialect, u8 type,
+				  u8 role, u8 control)
+{
+	return dt_bind_lim(test, dialect, type, role, control, DT_LIMIT,
+			   DT_LIMIT);
+}
+
+static struct dt_fake *dt_bind(struct kunit *test,
+			       const struct obmf_dialect *dialect)
+{
+	return dt_bind_ch(test, dialect, OBMF_TYPE_I2C_CONTROLLER,
+			  OBMF_ROLE_PRODUCER, OBMF_CH_CONTROL_ENABLE);
 }
 
 static void dt_observe(struct kunit *test, const struct obmf_dialect *dialect,
@@ -714,7 +872,7 @@ static void dt_observe(struct kunit *test, const struct obmf_dialect *dialect,
 
 	o->st_ret = obmf_ch_status_read(ch->fdev, &o->st, &o->spec);
 	o->cu_ret = obmf_ch_control_update(ch->fdev, 0x0f, 0x03);
-	o->cu_mem = f->mem[DT_CH + OBMF_CH_REG_SPECIFIC_CONTROL];
+	o->cu_mem = f->mem[DT_CH + DT_SPEC_CONTROL];
 	o->reg_spec_control = f->regs[OBMF_CH_REG_SPECIFIC_CONTROL];
 
 	o->encodes = f->encodes;
@@ -805,10 +963,14 @@ static void dt_check(struct kunit *test, const struct obmf_dialect *dialect,
 		KUNIT_EXPECT_EQ(test, o->ch0_cap, n->ch0_cap);
 	}
 
-	/* the header's limits less a 4-byte header, and one more */
+	/*
+	 * the header's limits (the channel is discovered natively): less a
+	 * 4-byte header in the 1.0.0 layout, as they are in Errata 1; and the
+	 * receive cap one header more in both
+	 */
 	if (sites & DT_KEEP_CH_LIMITS) {
-		KUNIT_EXPECT_EQ(test, o->max_req, 996);
-		KUNIT_EXPECT_EQ(test, o->max_resp, 996);
+		KUNIT_EXPECT_EQ(test, o->max_req, DT_LIMIT - DT_LIMIT_HDR);
+		KUNIT_EXPECT_EQ(test, o->max_resp, DT_LIMIT - DT_LIMIT_HDR);
 		KUNIT_EXPECT_EQ(test, o->cap, 1004);
 	} else {
 		KUNIT_EXPECT_EQ(test, o->max_req, n->max_req);
@@ -844,6 +1006,33 @@ static void dt_ch_reg_alone(struct kunit *test)
 static void dt_ch0_whole_msgs_alone(struct kunit *test)
 {
 	dt_check(test, &dt_ch0_whole_msgs_only, DT_CH0_WHOLE_MSGS);
+}
+
+/*
+ * The decode buffers take a header more than the larger of the reply
+ * buffer and a device request: rows with the request limit above the
+ * response limit, then below it
+ */
+static void dt_dec_cap_both_kinds(struct kunit *test)
+{
+	static const u16 lim[][2] = { { 300, 200 }, { 200, 300 } };
+	struct obmf_channel *ch;
+	struct dt_fake *f;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(lim); i++) {
+		f = dt_bind_lim(test, &dt_pair, OBMF_TYPE_I2C_CONTROLLER,
+				OBMF_ROLE_PRODUCER, OBMF_CH_CONTROL_ENABLE,
+				lim[i][0], lim[i][1]);
+		ch = f->tp.core->chans[1];
+		KUNIT_ASSERT_NOT_NULL(test, ch);
+		KUNIT_EXPECT_EQ_MSG(test, ch->rx_cap, lim[i][1] + OBMF_HDR_LEN,
+				    "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, ch->dreq_cap,
+				    lim[i][0] + OBMF_HDR_LEN, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, ch->dec_cap, 2 * OBMF_HDR_LEN + 300,
+				    "row %d", i);
+	}
 }
 
 /* keep_ch_limits needs encode, so it comes with the pair */
@@ -931,7 +1120,124 @@ static void dt_wire_needs_decode(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->ch0_msgs, sent);
 }
 
-/* The line of a bound device names the dialect's protocol, or OBMF-ICP */
+/*
+ * A driver of the consumed memory device channel that publishes, no ops,
+ * and switches the channel on
+ */
+static int dt_pub_probe(struct auxiliary_device *adev,
+			const struct auxiliary_device_id *id)
+{
+	struct obmf_fdev *fdev = to_obmf_fdev(adev);
+	int ret;
+
+	ret = devm_obmf_enable(fdev);
+	if (!ret)
+		ret = devm_obmf_publish(fdev, NULL);
+	return ret ?: obmf_fdev_switch(fdev, true);
+}
+
+static const struct auxiliary_device_id dt_pub_ids[] = {
+	{ .name = "obmf.test-memdev_host" },
+	{}
+};
+
+static struct auxiliary_driver dt_pub_driver = {
+	.name = "dt-pub",
+	.probe = dt_pub_probe,
+	.id_table = dt_pub_ids,
+};
+
+/*
+ * The host switches a channel the device consumes on and off through
+ * channel 0, unless ch_reg makes the channel header the dialect's: then
+ * it switches nothing. Found on, its driver's bind writes CHANNEL_CONTROL
+ * twice (off at publish, as an earlier binding left it on, then on) and
+ * its unbind once, through channel 0, without a dialect and with one
+ * that keeps channel 0 (encoded), and nothing, through channel 0 or the
+ * ch_reg op, with ch_reg. Found off, it is kept unless ch_reg is set.
+ * Expected: the warning "channel 1: not enabled, ignored" once.
+ */
+static void dt_consumer_switch(struct kunit *test)
+{
+	static const struct obmf_dialect *const sites[] = {
+		NULL,
+		&dt_ch_reg_only,
+		&dt_pair,
+	};
+	struct obmf_channel *ch;
+	struct dt_fake *f;
+	int i, msgs;
+	bool own;
+
+	for (i = 0; i < ARRAY_SIZE(sites); i++) {
+		own = sites[i] && sites[i]->ch_reg;
+		f = dt_bind_ch(test, sites[i], OBMF_TYPE_MEMDEV,
+			       OBMF_ROLE_CONSUMER, OBMF_CH_CONTROL_ENABLE);
+		ch = f->tp.core->chans[1];
+		KUNIT_ASSERT_NOT_NULL_MSG(test, ch, "site %d", i);
+		KUNIT_ASSERT_NOT_NULL_MSG(test, ch->fdev, "site %d", i);
+		msgs = f->ch0_msgs;
+		KUNIT_ASSERT_EQ(test, auxiliary_driver_register(&dt_pub_driver),
+				0);
+		KUNIT_EXPECT_NOT_NULL_MSG(test, ch->fdev->adev.dev.driver,
+					  "site %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, f->ch0_msgs - msgs,
+				    own ? 0 : 2 * DT_SW_MSGS, "site %d", i);
+		device_release_driver(&ch->fdev->adev.dev);
+		auxiliary_driver_unregister(&dt_pub_driver);
+		KUNIT_EXPECT_EQ_MSG(test, f->ch0_msgs - msgs,
+				    own ? 0 : 3 * DT_SW_MSGS, "site %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, f->ch_regs, 0, "site %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, f->mem[DT_CH + DT_CONTROL],
+				    own ? DT_CTL_ON : 0, "site %d", i);
+
+		f = dt_bind_ch(test, sites[i], OBMF_TYPE_MEMDEV,
+			       OBMF_ROLE_CONSUMER, 0);
+		ch = f->tp.core->chans[1];
+		if (own)
+			KUNIT_EXPECT_NULL_MSG(test, ch, "site %d", i);
+		else
+			KUNIT_EXPECT_NOT_NULL_MSG(test, ch, "site %d", i);
+	}
+}
+
+/*
+ * A memory device channel whose header is the dialect's (ch_reg): an
+ * answer that could not be sent does not reset the channel alone, as
+ * its CHANNEL_RESET is not in channel 0. Nothing goes to channel 0, and
+ * nothing is reset: the answer is reported and counted.
+ */
+static void dt_memdev_lost_answer(struct kunit *test)
+{
+	struct dt_fake *f = dt_bind_ch(test, &dt_ch_reg_only, OBMF_TYPE_MEMDEV,
+				       OBMF_ROLE_CONSUMER,
+				       OBMF_CH_CONTROL_ENABLE);
+	struct obmf_core *core = f->tp.core;
+	struct obmf_channel *ch = core->chans[1];
+	u8 msg[OBMF_HDR_LEN + 1 + sizeof(struct obmf_memdev_req)] = {};
+	long sent;
+	int msgs;
+
+	KUNIT_ASSERT_NOT_NULL(test, ch);
+	msgs = f->ch0_msgs;
+	f->ans_ret = -EIO;
+	msg[OBMF_HDR_LEN] = OBMF_MEMDEV_READ;
+	dt_deliver(f, msg, dt_hdr(msg, 1, 0, sizeof(msg) - OBMF_HDR_LEN));
+	flush_workqueue(core->wq);
+	flush_work(&ch->reset_work);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&ch->cnt[OBMF_CH_TX_ERRORS]), 1);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&ch->cnt[OBMF_CH_RESETS]), 0);
+	KUNIT_EXPECT_EQ(test, f->ch0_msgs, msgs);
+	KUNIT_EXPECT_EQ(test, f->ch_regs, 0);
+	sent = atomic_long_read(&core->events[OBMF_EV_ANSWER_NOT_SENT]);
+	KUNIT_EXPECT_EQ(test, sent, 1);
+}
+
+/*
+ * The line of a bound device names the dialect's protocol, or OBMF-ICP,
+ * and no register layout: the core names a layout for a device without a
+ * dialect only
+ */
 static void dt_info_line(struct kunit *test)
 {
 	static const struct obmf_dialect named = {
@@ -1028,8 +1334,11 @@ static struct kunit_case obmf_dialect_cases[] = {
 	KUNIT_CASE(dt_ch_reg_alone),
 	KUNIT_CASE(dt_ch0_whole_msgs_alone),
 	KUNIT_CASE(dt_keep_ch_limits_with_pair),
+	KUNIT_CASE(dt_dec_cap_both_kinds),
 	KUNIT_CASE(dt_attach),
 	KUNIT_CASE(dt_wire_needs_decode),
+	KUNIT_CASE(dt_consumer_switch),
+	KUNIT_CASE_SLOW(dt_memdev_lost_answer),
 	KUNIT_CASE(dt_info_line),
 	KUNIT_CASE(dt_overrun),
 	{}

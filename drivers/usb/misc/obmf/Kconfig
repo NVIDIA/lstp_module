@@ -13,6 +13,32 @@ config USB_OBMF
 	  To compile this driver as a module, choose M here: the module
 	  will be called obmf.
 
+config USB_OBMF_LAYOUT_1_0_0
+	bool "OBMF-ICP 1.0.0 register layout, before Errata 1"
+	depends on USB_OBMF
+	default y
+	help
+	  OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026) moves the channel 0 registers
+	  from CONFIG_STATUS on, every channel's registers from CHANNEL_STATUS
+	  on and the 2-byte fields of a GPIO configuration entry, and
+	  supersedes the first layout. A device reports the same version
+	  in either layout, so the host and the device must be built for
+	  the same one.
+
+	  Errata 1 (3 Dec 2026) also changes how the host switches a memory
+	  device channel on and off: with N the switch is an apply
+	  (CHANNEL_ENABLE with APPLY_CONFIGURATION), put off while another
+	  party's configuration change is pending on the device, and a
+	  channel reset leaves the channel as the device's own
+	  configuration has it, so the host switches it on again after
+	  the reset.
+
+	  Say Y for devices whose firmware predates Errata 1, N for
+	  devices built to Errata 1 (3 Dec 2026). This option goes away once no
+	  device of the first layout is in use.
+
+	  If unsure, say Y.
+
 config OBMF_DIALECTS
 	bool "Devices that speak another wire protocol"
 	depends on USB_OBMF
@@ -30,8 +56,8 @@ config OBMF_LSTP
 	help
 	  Also bind USB devices that speak LSTP 1.0 (interface class 255,
 	  subclass 63, protocol 1) from the listed vendors. Their messages
-	  are translated to OBMF-ICP, so the same I2C and serial drivers
-	  serve their channels.
+	  are translated to OBMF-ICP, so the same I2C, serial, GPIO and
+	  SPI drivers serve their channels.
 
 	  If unsure, say N.
 
@@ -81,6 +107,32 @@ config SPI_OBMF
 	  To compile this driver as a module, choose M here: the module
 	  will be called spi-obmf.
 
+config USB_OBMF_MEMDEV_HOST
+	tristate "Memory device served to an OBMF-ICP device"
+	depends on USB_OBMF && MTD
+	help
+	  A RAM-backed MTD device, /dev/mtdN, for each memory device
+	  channel an OBMF-ICP device consumes: the device's reads of the
+	  channel are answered from the image user space writes to the
+	  MTD device. The MTD device is named by the channel's name, which
+	  devices of one kind share; one without a name takes the name of
+	  its parent, the channel's device.
+
+	  Writes go to a staged copy, which the MTD device reads back;
+	  the device is served the image committed last: the staged copy
+	  as it was when a writer closed the MTD device after every byte
+	  of it was written since the last commit. An erase does not
+	  count as written. The channel stays off until the first commit,
+	  so the device sees it only with a whole image; a new image
+	  takes it off and on again around the change, and the same bytes
+	  again change nothing. Two writers at once commit what they wrote
+	  together. A write past the end fails with ENOSPC. The image is
+	  lost when the driver unbinds; user space writes it again after
+	  the next bind.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called obmf_memdev_host.
+
 config OBMF_KUNIT_TEST
 	bool "KUnit tests for OBMF-ICP over USB" if !KUNIT_ALL_TESTS
 	depends on USB_OBMF && KUNIT
@@ -90,9 +142,9 @@ config OBMF_KUNIT_TEST
 	help
 	  KUnit tests of the OBMF-ICP message layer and channel discovery,
 	  run against a fake transport, and of the USB probe checks. They
-	  are built into the obmf module. With the I2C controller driver
-	  or the serial driver built in, it is tested on the fake
-	  transport too.
+	  are built into the obmf module. With a function driver built in
+	  (I2C, serial, GPIO, SPI or the memory device host), it is tested
+	  on the fake transport too.
 
 	  Select this option only if you will boot the kernel for the
 	  purpose of running unit tests (e.g. under UML or qemu).

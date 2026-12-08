@@ -1,0 +1,90 @@
+What:		/config/usb-gadget/gadget/functions/obmf.name
+Date:		November 2026
+Description:
+		The attributes of the device, read when the function is
+		bound; a write while the function is in a configuration
+		fails with EBUSY:
+
+		================  ==========================================
+		obmf_device_name  OBMF_DEVICE_NAME (OBMF-ICP 1.0.0 Table
+				  64), up to 31 bytes (longer: EOVERFLOW)
+		vendor_id	  VENDOR_ID (Table 64), PCI-SIG; not idVendor
+		device_id	  DEVICE_ID (Table 64); not idProduct
+		================  ==========================================
+
+		Each channel is a directory made in this one, named
+		<type>.<number>: the type is memdev, a memory device the
+		host produces and this device consumes; the number,
+		CHANNEL_NUMBER (Table 65), is 1 to 16. The name is the
+		channel's default channel_name, so it is at most 15 bytes.
+		A name of another form or type, or longer, fails with
+		EINVAL, a number out of range with ERANGE, and a number
+		another channel of the function has, or any mkdir while
+		the function is in a configuration, with EBUSY. Numbers
+		need not follow each other. Removing a channel's
+		directory while the function is in a configuration
+		unbinds the gadget.
+
+		A function with no channel, or with two channels of one
+		channel_name, fails to bind. A gadget takes one obmf
+		function, which may be linked into several configurations
+		and keeps one set of channels. A second obmf function, in
+		the same configuration or in another one, fails to bind.
+
+What:		/config/usb-gadget/gadget/functions/obmf.name/memdev.N
+Date:		November 2026
+Description:
+		The attributes of memory device channel N, read when the
+		function is bound; a write while the function is in a
+		configuration fails with EBUSY:
+
+		================  ==========================================
+		channel_name	  CHANNEL_NAME (Table 65), up to 15 bytes
+				  (longer: EOVERFLOW) of UTF-8 without
+				  control characters (else EINVAL); by
+				  default the directory's name
+		device_size	  DEVICE_SIZE (Table 87) in bytes, 1024 to
+				  1048576; a multiple of erase_size
+		erase_size	  ERASE_SIZE (Table 87) in bytes, a power of
+				  two, 1024 to 1048576
+		max_read_size	  MAX_READ_SIZE (Table 87) in bytes, 64 to
+				  4096; after a read the host refuses
+				  for its size (0x41), reads are half
+				  the size, down to 64, until the host
+				  next enables the channel
+		================  ==========================================
+
+		While the host has the channel enabled, an auxiliary
+		device usb_f_obmf.memdev.I is a child of the gadget's
+		device; it is deleted when the channel is disabled or the
+		link goes. Each time the host enables the channel it gets
+		a new device, also when the host disabled and enabled it
+		again before the old one was deleted. I is a number of
+		its own, which the channel's next device does not take
+		while this one is held; the device's attributes name and
+		channel give the channel's channel_name and number. Its
+		MTD driver shows the contents as a read-only MTD device
+		named after the channel's channel_name, or after the
+		auxiliary device when that is empty (/dev/mtdM, and with
+		CONFIG_NVMEM the MTD core's
+		/sys/bus/nvmem/devices/mtdM/nvmem). A read of it fails
+		with EBUSY until the host has the image, ETIMEDOUT if the
+		host does not answer in 1 s, ENODEV once the channel goes
+		offline (for good: a read of the device of an earlier
+		enable fails so), EINTR if the reader is killed, and EIO
+		on any other answer. Each Memory Read of a read that
+		the host's channel reset drops is sent again, up to 5
+		times, and the read fails with EIO only when each try
+		of one Memory Read is dropped; it fails with ENODEV if
+		the channel went offline meanwhile.
+		One request is outstanding per channel: after a read the
+		host did not answer in time, or one in flight when the
+		channel went offline, the channel waits for that answer,
+		and a read meanwhile waits up to 1 s, then fails with
+		EBUSY with nothing sent. The answer, however late, the
+		host resetting the channel, the read turning out not to
+		have reached the host, an interface reset or disable,
+		or the link going end the wait; the host disabling the
+		channel does not. A channel reset drops the channel's
+		request and an answer not taken yet, and completes
+		within the write that asks for it.

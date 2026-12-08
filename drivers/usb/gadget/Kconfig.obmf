@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# The OBMF-ICP gadget function. A kernel tree that takes it moves
+# USB_F_OBMF beside USB_F_HID and the other entries beside
+# USB_CONFIGFS_F_HID in drivers/usb/gadget/Kconfig.
+
+config USB_F_OBMF
+	tristate
+	select AUXILIARY_BUS
+
+config USB_CONFIGFS_F_OBMF
+	bool "OBMF-ICP memory device function"
+	depends on USB_CONFIGFS
+	select USB_F_OBMF
+	help
+	  The OBMF function presents an OCP OBMF-ICP over USB 1.0
+	  interface with memory device channels that the USB host
+	  produces, one per directory made in its configfs directory.
+	  While the host has a channel enabled, the function adds an
+	  auxiliary device, usb_f_obmf.memdev.I under the gadget's device,
+	  through which the contents are read.
+	  The MTD driver MTD_OBMF binds it and shows the contents as a
+	  read-only MTD device, /dev/mtdM.
+
+	  For more information, see Documentation/usb/gadget-testing.rst.
+
+config USB_F_OBMF_LAYOUT_1_0_0
+	bool "OBMF-ICP 1.0.0 register layout, before Errata 1"
+	depends on USB_CONFIGFS_F_OBMF
+	default y
+	help
+	  OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026) moves the channel 0
+	  registers from CONFIG_STATUS on and every channel's registers
+	  from CHANNEL_STATUS on, and supersedes the first layout. A
+	  device reports the same version in either layout, so the host
+	  and the device must be built for the same one. In the Errata 1
+	  layout a channel is enabled or disabled only by an apply of its
+	  configuration, and a reset leaves it disabled.
+
+	  Say Y for hosts whose OBMF-ICP driver predates Errata 1, N for
+	  hosts built to Errata 1 (3 Dec 2026). This option goes away
+	  once no host of the first layout is in use.
+
+	  If unsure, say Y.
+
+config USB_F_OBMF_KUNIT_TEST
+	tristate "KUnit tests for the OBMF function" if !KUNIT_ALL_TESTS
+	depends on KUNIT && USB_F_OBMF
+	depends on USB_F_OBMF=m || KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests of the OBMF function's channel 0 registers, options,
+	  message handling and memory reads, run without a UDC. They are
+	  built into the usb_f_obmf module.
+
+	  For more information on KUnit and unit tests in general,
+	  please refer to the KUnit documentation in
+	  Documentation/dev-tools/kunit/.
+
+	  If unsure, say N.

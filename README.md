@@ -1,13 +1,19 @@
-# OBMF-ICP over USB: Linux drivers (evaluation drop 5)
+# OBMF-ICP over USB: Linux drivers (evaluation drop 6)
 
 This is a Linux driver for USB devices that implement the OCP Open
 Boot and Management Framework Interface Consolidation Protocol
 (OBMF-ICP 1.0.0) over USB (OBMF-ICP over USB 1.0). It discovers the
 channels of the device through channel 0 and gives each channel that
 has a function driver its own device on the auxiliary bus. Function
-drivers for I2C controller, serial and GPIO channels are included,
-and for SPI controller channels (a first
-version).
+drivers for I2C controller, serial, GPIO and SPI controller channels
+are included, and a memory device host driver that serves an image
+to a device through a memory device channel the device consumes.
+For the other end of that channel, a USB device running Linux, the
+tree also has a USB gadget function that presents such a memory device
+channel to the host and shows what it reads as a read-only MTD device.
+The driver supports the register layout of OBMF-ICP 1.0.0 and that of
+OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026), one of them chosen when it is
+built ("Build", below).
 
 As an option, the same driver also serves devices that speak LSTP 1.0.
 Their messages are translated to OBMF-ICP where they enter and leave
@@ -15,12 +21,12 @@ the driver, so the function drivers and user space see OBMF-ICP only.
 
 ## Status
 
-This is the fifth evaluation drop of work in progress toward
-upstream Linux. It is not a release. Module names, device names,
-sysfs and debugfs files, and the in-kernel interface for function
-drivers can still change, before or during upstream review. We share
-it to get your feedback on the design, the requirements on devices
-and firmware descriptions, and the behaviour on your hardware.
+This is the sixth evaluation drop of work in progress toward upstream
+Linux. It is not a release. Module names, device names, sysfs, configfs
+and debugfs files, and the in-kernel interface for function drivers can
+still change, before or during upstream review. We share it to get your
+feedback on the design, the requirements on devices and firmware
+descriptions, and the behaviour on your hardware.
 
 ## Modules
 
@@ -31,380 +37,619 @@ and firmware descriptions, and the behaviour on your hardware.
 | `obmf_tty.ko` | `drivers/tty/obmf_tty.c` | one `/dev/ttyOBMF<n>` per serial channel | auxiliary devices `obmf.serial` |
 | `gpio-obmf.ko` | `drivers/gpio/gpio-obmf.c` | one GPIO chip per GPIO channel, with edge interrupts on its inputs | auxiliary devices `obmf.gpio` |
 | `spi-obmf.ko` | `drivers/spi/spi-obmf.c` | one SPI controller per SPI channel | auxiliary devices `obmf.spi` |
+| `obmf_memdev_host.ko` | `drivers/usb/misc/obmf/obmf-memdev-host.c` | one RAM-backed MTD device per memory device channel the device consumes; the device reads the image user space writes there | auxiliary devices `obmf.memdev_host` |
+| `usb_f_obmf.ko` | `drivers/usb/gadget/function/f_obmf.c` | on a USB device: the gadget function, one OBMF-ICP over USB interface whose channels are memory devices the device reads from the host; while the host has a channel enabled, one auxiliary device per channel | a configfs gadget's `obmf` function (`functions/obmf.<name>`) |
+| `mtd_obmf.ko` | `drivers/mtd/devices/mtd_obmf.c` | one read-only MTD device per memory device of the gadget function, named after its channel | auxiliary devices `usb_f_obmf.memdev` |
 
-The function drivers use symbols of `obmf.ko`, so load `obmf.ko`
-first. `gpio-obmf.ko` is built only against a kernel with
-`CONFIG_GPIOLIB_IRQCHIP`, `spi-obmf.ko` only against one with
-`CONFIG_SPI_MASTER`.
+The function drivers and the memory device host use symbols of
+`obmf.ko`, so load `obmf.ko` first. Out of tree, `gpio-obmf.ko` is
+built only against a kernel with `CONFIG_GPIOLIB_IRQCHIP`,
+`spi-obmf.ko` only against one with `CONFIG_SPI_MASTER`, and
+`obmf_memdev_host.ko` only against one with `CONFIG_MTD`, unless the
+build asks for them ("Build").
+
+The gadget function and its MTD driver run on the USB device, not on
+the host: they need no `obmf.ko`. `mtd_obmf.ko` uses symbols of
+`usb_f_obmf.ko`, so load `usb_f_obmf.ko` first (a configfs gadget
+loads it when its `obmf` function directory is made). Out of tree,
+`usb_f_obmf.ko` is built only against a kernel with
+`CONFIG_USB_CONFIGFS` and `CONFIG_AUXILIARY_BUS`, and `mtd_obmf.ko`
+only against one that also has `CONFIG_MTD`, unless the build asks for
+them ("Build").
+
+**Memory device: bench BMC only.** Leave `obmf_memdev_host.ko` and
+`mtd_obmf.ko` out of the build ("Build") unless you evaluate the
+memory device on a bench BMC, and a bench USB device, whose boot
+command line, module options and aliases, initramfs, mounts and
+crash-log or UBI configuration you control and have checked. Each
+registers an MTD device as a channel comes up, named after the channel
+(for a channel with no valid name, after its parent:
+`obmf.memdev_host.<id>`, on the device `usb_f_obmf.memdev.<I>`) and
+given the lowest MTD device number free, and the kernel can hand it to
+a storage consumer as it registers, before udev or a flash tool sees
+it, or when that consumer starts later: by name or number
+(`mtdparts=`, `mtdoops.mtddev=`, `pstore_blk.blkdev=`, `ubi.mtd=`), by
+block or character device number or path (with `pstore_blk` built in
+and `pstore_blk.best_effort=Y`, `pstore_blk.blkdev=31:3` is
+`/dev/mtdblock3`), through an option given under a module alias, or
+by a mount or `block2mtd`. On the host ours is writable RAM, so an
+oops log or pstore records written to it change the image the device
+reads; on the device it is read only, so they are lost. The checks in
+`TESTING.md`, "Memory device host", help on such a bench; they do not
+cover every way a kernel selects a storage device, so passing them
+does not clear a board. A build without the modules leaves the copies
+an earlier build installed, and an old memory device driver still
+loaded, or built into the running kernel, binds a new channel with no
+load at all: upgrade a board that ran an earlier drop as "Build" says,
+before either side is connected. A `blacklist` line in a `.conf` file
+of `/etc/modprobe.d/` is an optional extra control, not a fallback: it
+stops the load by the device's alias, not a load as another module's
+dependency, from an initramfs built without it or by hand, nor a
+driver built into the kernel (`=y`).
 
 ## The tree
 
-The sources sit where they would in a kernel tree:
+The host sources sit where they would in a kernel tree:
 
-- `drivers/usb/misc/obmf/`: the core, with its `Kconfig`, `Makefile`
-  and `.kunitconfig`;
-- `include/linux/usb/obmf.h`: the interface for function drivers;
+- `drivers/usb/misc/obmf/`: the core and the memory device host, with
+  their `Kconfig`, `Makefile` and `.kunitconfig`;
+- `include/linux/usb/obmf.h`: the interface for function drivers, and
+  the wire structures the host and the gadget function share;
 - `drivers/i2c/busses/i2c-obmf.c`, `drivers/tty/obmf_tty.c`,
-  `drivers/gpio/gpio-obmf.c` and `drivers/spi/spi-obmf.c`:
-  the function drivers;
-- `compat/obmf-compat.h`: what an out-of-tree build needs from
-  kernels older than the one the code is written for;
+  `drivers/gpio/gpio-obmf.c` and `drivers/spi/spi-obmf.c`: the
+  function drivers;
+- `Documentation/ABI/testing/sysfs-bus-usb-devices-obmf`: the
+  interface's `obmf/name` and `obmf/state`;
+- `drivers/usb/gadget/function/f_obmf.c` and `u_obmf.h`: the gadget
+  function, with `drivers/usb/gadget/Kconfig.obmf` and its KUnit
+  suite under `drivers/usb/gadget/function/tests/`;
+- `drivers/mtd/devices/mtd_obmf.c`: the gadget's MTD driver, with
+  `drivers/mtd/devices/Kconfig.obmf` and its KUnit suite under
+  `drivers/mtd/devices/tests/`;
+- `Documentation/ABI/testing/configfs-usb-gadget-obmf`,
+  `Documentation/ABI/testing/sysfs-bus-auxiliary-devices-usb_f_obmf`
+  and `Documentation/usb/gadget-testing-obmf.rst`: the gadget
+  function's configfs attributes, its auxiliary device's attributes,
+  and how to set it up and test it: its testing section starts with
+  the storage rule behind "Memory device: bench BMC only" (above), the
+  upgrade before either side is connected and the checks before the
+  memory device drivers load, and reads the MTD device through one
+  open checked to be the device found.
+- `compat/obmf-compat.h`: what an out-of-tree build needs from kernels
+  older than the one the code is written for;
 - `Kbuild` and `Makefile`: the out-of-tree build.
 
 The tree holds no other build or check scripts.
 
 ## Build
 
+Leave out the memory device modules ("Memory device: bench BMC
+only"): give `OBMF_MEMDEV_HOST=n OBMF_GADGET_MTD=n` to every `make`
+that builds, and in a kernel tree leave `CONFIG_USB_OBMF_MEMDEV_HOST`
+and `CONFIG_MTD_OBMF` unset. Without them a plain `make` builds each
+where the kernel has MTD, and once installed each loads by itself,
+with no command, when its device is added. On a board that ran an
+earlier drop, upgrade before a module of this drop loads and before
+either side is connected, with both sides disconnected (`TESTING.md`,
+"Build and load", gives the commands). Name the release and the module
+root, `<root>`: the staging root of the board's image, given to the
+install as `INSTALL_MOD_PATH`, or `/` for an install on the running
+board itself, for its own kernel. Use the same two in each step: delete
+any `obmf_memdev_host.ko*` and `mtd_obmf.ko*` under
+`<root>/lib/modules/<release>/` (the `find` of `TESTING.md` follows
+links, and stops the upgrade if it fails), install, run `depmod -b
+<root> <release>` after the install (`modules_install` skips it, and
+still succeeds, where the host has no `depmod` or the build no
+`System.map`), and rebuild that release's initramfs where it held them.
+Then check each side's running kernel, not its files: reboot into a
+replaced kernel or image of a running release first, check that it is
+the one running, that it is that release, and that neither driver is
+registered on the auxiliary bus (`/sys/bus/auxiliary/drivers`); a check
+that fails or cannot be made holds the connection. An old driver still
+loaded, or built in, binds a new channel with no load. Unload one that
+is loaded; boot a kernel or image without one that is built in or does
+not unload. A read-only or managed image is replaced with one built
+without them instead.
+
 Out of tree, against the headers of the running kernel or of another
 kernel build:
 
 ```sh
-make                              # /lib/modules/$(uname -r)/build
-make KDIR=/path/to/kernel/build   # another kernel
+make OBMF_MEMDEV_HOST=n OBMF_GADGET_MTD=n   # /lib/modules/$(uname -r)/build
+sudo make modules_install       # on the running board: /lib/modules/$(uname -r)/updates/
 make clean
 ```
+
+For another kernel, into the staging root `<root>` of its image, in this
+order (`ARCH` and `CROSS_COMPILE` for a cross build only; first, on an
+upgrade, the deletion above):
+
+```sh
+make OBMF_MEMDEV_HOST=n OBMF_GADGET_MTD=n KDIR=/path/to/kernel/build \
+     ARCH=<arch> CROSS_COMPILE=<prefix>
+cat /path/to/kernel/build/include/config/kernel.release   # <release>
+make KDIR=/path/to/kernel/build ARCH=<arch> CROSS_COMPILE=<prefix> \
+     INSTALL_MOD_PATH=<root> modules_install   # to <root>/lib/modules/<release>/updates/
+depmod -b <root> <release>
+make KDIR=/path/to/kernel/build clean
+```
+
+When `KDIR` is not given the Makefile takes `KERNEL_SRC`, so a Yocto
+recipe with `inherit module` and `S` set to this directory needs no
+install step of its own; give its `make` the two memory device switches
+above, as any build; an upgrade takes the steps above, checked in the
+deployed image and its packages, not the recipe's staging directory.
+`make modules_install` installs the
+modules the last build in this directory made (`modules.order`). After a
+build with `KDIR=`, give `modules_install` and `clean` the same `KDIR=`,
+and the install its `INSTALL_MOD_PATH`, as above: without `KDIR=` they
+take the running kernel's tree, and the modules go under its release;
+without `INSTALL_MOD_PATH` they go under the build host's own
+`/lib/modules`.
+
+The kernel must have `CONFIG_AUXILIARY_BUS=y`
+(`REQUIREMENTS.md`). Without it the build stops before compiling,
+with "the kernel has no CONFIG_AUXILIARY_BUS: enable a driver that
+selects it".
+
+Two kinds of kernel need a variable on the `make` line (below):
+
+- The gadget function includes a header of the kernel's source tree
+  (`drivers/usb/gadget/configfs.h`), which a kernel header package can
+  lack (`KNOWN-ISSUES.md`). Against such
+  headers, on a kernel with `CONFIG_USB_CONFIGFS`, build the host side
+  only, `make OBMF_GADGET=n OBMF_GADGET_MTD=n OBMF_MEMDEV_HOST=n`, and
+  build the device side against the configured source and build tree
+  of the device's kernel.
+- The build takes `obmf.ko`, `i2c-obmf.ko` and `obmf_tty.ko` whatever
+  the kernel has (`KNOWN-ISSUES.md`): on a kernel without
+  `CONFIG_USB` build the device side only, `make OBMF_PROFILE=gadget
+  OBMF_GADGET_MTD=n`; without `CONFIG_I2C` add `OBMF_I2C=n`, without
+  `CONFIG_TTY` add `OBMF_TTY=n`.
 
 The switches go on the `make` line:
 
 | switch | effect |
 |---|---|
+| `OBMF_LAYOUT_1_0_0=n` | builds for devices of the Errata 1 (3 Dec 2026) register layout; unset or `y`, the 1.0.0 layout (below) |
 | `OBMF_DIALECTS=y` | builds the dialect support, for devices whose wire protocol is translated to OBMF-ICP |
 | `OBMF_LSTP=y` | also binds LSTP devices; implies `OBMF_DIALECTS=y` |
 | `OBMF_DEBUG=y` | builds the `dev_dbg()` messages in, for kernels without dynamic debug |
 | `OBMF_KUNIT_TEST=y` | builds the KUnit cases into `obmf.ko`, with the LSTP cases when `OBMF_LSTP=y` is set too; the kernel needs `CONFIG_KUNIT` and `CONFIG_DTC`. **For test kernels only: do not load a KUnit build on a system that drives real devices** |
+| `OBMF_PROFILE=memdev-host` | builds `obmf.ko` and `obmf_memdev_host.ko` only, for a host that serves a memory device: a bench BMC only ("Memory device: bench BMC only") |
+| `OBMF_PROFILE=gadget` | builds `usb_f_obmf.ko` and `mtd_obmf.ko` only, for a USB device that reads a memory device from its host; add `OBMF_GADGET_MTD=n` except on a bench ("Memory device: bench BMC only") |
 
 Without `OBMF_DIALECTS=y` or `OBMF_LSTP=y`, `obmf.ko` holds no dialect
 code at all: it serves OBMF-ICP devices only. `Kbuild` also has an
 `OBMF_CHECK_NAMES=y` switch, a source check for the maintainers; it
 needs a script that is not in this drop, so leave it unset.
 
+By default every module the kernel can take is built, but for the
+core, I2C and serial modules, which are built whatever the kernel has
+(above). One variable per module chooses otherwise: `y` builds
+it and stops the build, before compiling, if the kernel lacks what it
+needs (`OBMF_CORE` checks nothing, `OBMF_I2C` and `OBMF_TTY` only for
+the core: none checks for the kernel's USB, I2C or TTY support,
+above); `n` leaves it out.
+
+| variable | module | in a kernel tree |
+|---|---|---|
+| `OBMF_CORE` | `obmf.ko` | `CONFIG_USB_OBMF` |
+| `OBMF_I2C` | `i2c-obmf.ko` | `CONFIG_I2C_OBMF` |
+| `OBMF_TTY` | `obmf_tty.ko` | `CONFIG_OBMF_TTY` |
+| `OBMF_GPIO` | `gpio-obmf.ko` | `CONFIG_GPIO_OBMF` |
+| `OBMF_SPI` | `spi-obmf.ko` | `CONFIG_SPI_OBMF` |
+| `OBMF_MEMDEV_HOST` | `obmf_memdev_host.ko` | `CONFIG_USB_OBMF_MEMDEV_HOST` |
+| `OBMF_GADGET` | `usb_f_obmf.ko` | `CONFIG_USB_CONFIGFS_F_OBMF` (selects `CONFIG_USB_F_OBMF`, the module) |
+| `OBMF_GADGET_MTD` | `mtd_obmf.ko` | `CONFIG_MTD_OBMF` |
+
+The function drivers and the memory device host need the core: with
+`OBMF_CORE=n` they are left out, and one of them set to `y` stops the
+build. A variable on the `make` line wins over the profile:
+`make OBMF_PROFILE=memdev-host OBMF_I2C=y` adds the I2C driver (a
+bench BMC only, as the profile). `cat modules.order` lists what was
+built.
+
+The gadget function and its MTD driver do not need the core:
+`OBMF_CORE=n` leaves them as they are. `mtd_obmf.ko` needs the gadget
+function: with `OBMF_GADGET=n` it is left out, and `OBMF_GADGET_MTD=y`
+then stops the build. `make OBMF_PROFILE=gadget` builds the two device
+modules only; add `OBMF_GADGET_MTD=n` except on a bench.
+`OBMF_LAYOUT_1_0_0` applies to them as to the host ("The register
+layout").
+
+### The register layout
+
+OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026) moves the channel 0 registers
+from CONFIG_STATUS on, every channel's registers from CHANNEL_STATUS
+on, and the 2-byte fields of a GPIO channel's configuration entry
+(Table 77). A device reports the same version in either layout, so the
+driver cannot tell which one a device uses: build the host for the
+layout of the device's firmware. A loaded host module has one layout
+for every device it binds, so devices of both layouts cannot share one
+host.
+
+| device firmware | in a kernel tree | out of tree |
+|---|---|---|
+| built before Errata 1 (the default of this drop) | `CONFIG_USB_OBMF_LAYOUT_1_0_0=y` | nothing, or `OBMF_LAYOUT_1_0_0=y` |
+| built to Errata 1 (3 Dec 2026) | `# CONFIG_USB_OBMF_LAYOUT_1_0_0 is not set` | `OBMF_LAYOUT_1_0_0=n` |
+
+`make` prints the layout it builds (`obmf: layout 1.0.0` or `obmf:
+layout errata1`), and `modinfo -F layout obmf.ko` prints the layout of
+a built module: check it before installing.
+
+The gadget function has the same choice, and
+must be built for the same layout as the host it is plugged into:
+
+| the host | build the gadget function with |
+|---|---|
+| built for the 1.0.0 layout (the default of this drop, and every earlier drop) | `CONFIG_USB_F_OBMF_LAYOUT_1_0_0=y` (the default); out of tree, nothing or `OBMF_LAYOUT_1_0_0=y` |
+| built for Errata 1 (3 Dec 2026) | `CONFIG_USB_F_OBMF_LAYOUT_1_0_0` not set; out of tree, `OBMF_LAYOUT_1_0_0=n` |
+
+The function names its layout when it binds:
+"obmf: OBMF-ICP register layout 1.0.0" or "... errata1", and
+`modinfo -F layout usb_f_obmf.ko` prints the layout a built module
+has: check it before installing. Two different layout words in the
+host's and the device's logs mean a mixed pair: build both for one
+layout. With a mixed pair no channel is expected to bind, so the
+device's MTD device never appears.
+
+The driver names its layout when it binds: the bind line reads
+"OBMF-ICP 1.0 device '<name>' (layout 1.0.0): ..." or "(layout
+errata1)", and a failed discovery "discovery failed (layout <layout>):
+<errno>". A host built for the other layout than the device's mostly
+binds no channel, or fails its discovery: channel numbers "ignored" at
+bind ("channel <i>: header gives number <j>, ignored"), then a bind
+line with no channel, or "discovery failed (layout errata1): -EIO". A
+host built for 1.0.0 can also read the vendor configuration region of
+a device built to Errata 1 as a channel 1. Check the layout first when
+a device that bound before binds no channel, or a channel it does not
+have.
+The layout changes nothing for LSTP devices. The 1.0.0 option is for
+the transition: a later drop makes Errata 1 the default, and the
+option then goes away.
+
+The Errata 1 build also follows Errata 1 where the host switches and
+resets a memory device channel: a switch is an apply (CHANNEL_ENABLE
+with APPLY_CONFIGURATION), put off while another party's configuration
+change is pending on the device ("channel <n>: switch deferred, other
+party's change"); a channel whose RUNTIME_CONFIG_SUPPORTED reads 0 is
+switched by the device ("channel <n>: runtime configuration not
+available"); and after a channel reset the host switches the channel
+on again when it has an image committed, unless the device switches it
+then, or a suspend, a transport failure or the device's loss cut the
+reset short. `KNOWN-ISSUES.md` lists what this means for a device that
+another party configures too.
+
+Provisioning a device (writing its manufacturing configuration and
+locking it) while this driver is bound to it is not supported in this
+drop, in either build. Unbind the driver from the interface before the
+first manufacturing configuration write, keep it unbound, and do not let
+the tool or udev attach it again until the global commit is done; then
+check each channel's CHANNEL_STATUS: CONFIGURATION_LOCKED, and on an
+Errata 1 device also CHANNEL_ENABLED and RUNTIME_CONFIG_SUPPORTED.
+`KNOWN-ISSUES.md` lists the issues this avoids.
+
+In a kernel tree, `drivers/usb/misc/obmf/Kconfig` describes `obmf.ko`,
+the memory device host and their options, with the entries of the
+I2C, serial, GPIO and SPI drivers (`I2C_OBMF`, `OBMF_TTY`,
+`GPIO_OBMF`, `SPI_OBMF`); a kernel tree that takes them moves each
+entry to the `Kconfig` of the directory its driver sits in.
+`.kunitconfig` builds every suite. `REQUIREMENTS.md` covers the kernel
+versions and the Kconfig options.
+
 `spi-obmf.ko` has the module parameter `auto_bind_spidev` (default
-off), in the out-of-tree build only. **It is for development and debugging
-only, not for production**: with `auto_bind_spidev=1`, each chip
-select of an SPI channel that has no firmware description of its
+off), in the out-of-tree build only. **It is for development and
+debugging only, not for production**: with `auto_bind_spidev=1`, each
+chip select of an SPI channel that has no firmware description of its
 clients gets a spidev device. Describe SPI clients in device tree or
-ACPI instead (`REQUIREMENTS.md`). `make OBMF_SPI_SPIDEV=n` leaves
-the parameter out.
+ACPI instead (`REQUIREMENTS.md`). `OBMF_SPI_SPIDEV=n` on the `make`
+line leaves the parameter out.
 
 The modules are out of tree and unsigned, so the first `insmod`
 taints the kernel. `TESTING.md` covers loading and checking them.
 
-In a kernel tree, `drivers/usb/misc/obmf/Kconfig` describes `obmf.ko`
-and its options. The same `Kconfig` has the entries of the I2C,
-serial, GPIO and SPI drivers (`I2C_OBMF`, `OBMF_TTY`, `GPIO_OBMF`,
-`SPI_OBMF`); a kernel tree that takes them moves each entry to the
-`Kconfig` of the directory its driver sits in.
-`.kunitconfig` builds every suite. `REQUIREMENTS.md` covers the kernel
-versions and the Kconfig options.
+## What changed since drop 5
 
-## What changed since drop 4
+`CHANGELOG.md` lists every change, the fixed and new known issues and
+what was tested for every drop; this section describes the changes
+you act on.
 
-`CHANGELOG.md` lists the changes, the fixed and new known issues and
-what was tested for every drop; this section describes drop 5's
-changes in full.
+The memory device host, new in this drop:
 
-SPI channels, new in this drop (a first version):
+- `obmf_memdev_host.ko` serves each memory device channel the device
+  consumes (DEVICE_ROLE 1, OBMF-ICP 1.0.0, 5.12, Table 59) from a
+  RAM-backed MTD device under the channel's auxiliary device,
+  `/sys/bus/auxiliary/devices/obmf.memdev_host.<id>/mtd/`, named after
+  the channel. Pad the image to the MTD device's size (the `size` of
+  its `mtd<n>` there), then write every byte of it and close the
+  device: the close commits it. Read it only through one open checked
+  to be the MTD device you found, and write it only through a writable
+  open made again from such a checked open and checked the same way
+  before a byte goes; never by its path with
+  `flashcp`, `dd`, `cat`, `cmp` or a shell `>`, nor through the MTD
+  core's nvmem view of it: when ours goes, another MTD device, another
+  channel's or one of the board's own flash, can take its number
+  before the path is opened (`TESTING.md`, "Memory device host", pads
+  the image and writes it so, refusing an image larger than the MTD
+  device).
+  An erase does not count as written: after a write of fewer bytes
+  than the size nothing is committed, the image served before stays,
+  and before the first image the only sign is the line `no image
+  committed 300 s after bind`. Find the MTD device under its parent,
+  not by its number or name alone.
+- The memory device host and the gadget's MTD driver are for a bench
+  BMC only. A plain `make` builds them where the kernel has MTD; the
+  build commands of this README pass
+  `OBMF_MEMDEV_HOST=n OBMF_GADGET_MTD=n` and leave them out; its profile
+  examples `make OBMF_PROFILE=memdev-host` and
+  `make OBMF_PROFILE=gadget`, marked bench only in the table of "Build",
+  build them ("Memory device: bench BMC only", "Build"). On such a
+  bench, `TESTING.md`, "Memory device host", has checks of the names and
+  numbers the kernel may select an MTD device by; they help, but do not
+  clear a board. The MTD device takes the channel's name, or for a
+  channel with no valid name (none, not valid UTF-8, or holding a
+  character below U+0020 or U+007F) its parent's,
+  `obmf.memdev_host.<id>`.
+- The host switches the channel on only with a committed image, so the
+  device reads a channel without one only when the channel is still on
+  from before the bind and the switch-off at bind is put off or fails
+  (answered busy until an image is in place; `KNOWN-ISSUES.md`); a new
+  image takes the channel off, answers every read of the old image and
+  switches it on again with the new one. The image is lost when the
+  driver unbinds: write it again after each bind (a udev rule on the MTD
+  device's `add` can do that). In the Errata 1 build a channel whose
+  RUNTIME_CONFIG_SUPPORTED reads 0 is the device's to switch: it may
+  read before the first image, answered busy, and a new image goes in
+  place while it may read (`KNOWN-ISSUES.md`).
+- When an answer to the device cannot be sent on such a channel, the
+  host resets that channel alone (CHANNEL_RESET, OBMF-ICP 1.0.0, 5.15,
+  Table 65), keeping it on while it is on with its image in place
+  (in the Errata 1 layout it switches the channel on again after the
+  reset, unless the device switches it then, or a suspend, a transport
+  failure or the device's loss cut the reset short); a device that
+  drops the request it waited for before it answers the reset write
+  goes on. Other channels are not touched. A device that answers the
+  reset write first can get the data of another read after the reset
+  (`KNOWN-ISSUES.md`), from the reset itself on, before any line is
+  logged. With firmware whose order is not known, or known to answer
+  first, an evaluation that relies on the bytes served leaves no room
+  for this automatic reset: once the channel has lost an answer
+  (`channel <n>: answer not sent`, the reset's trigger; the interface's
+  `events/answer_not_sent`, `events/channel_reset` and
+  `events/channel_reset_failed` count each one, also those the rate
+  limit keeps out of the log, but for the whole interface: a rise of
+  one that the log does not attribute to a channel holds every memory
+  device channel of the interface), take no memory device read since
+  then as right until the USB device was reset or replugged, the image
+  committed again and the bytes the device reads checked. Neither a
+  `channel <n>: reset` line, its absence nor `obmf/state` reading
+  `live` shows that they are right.
 
-- `spi-obmf.ko` gives each SPI channel an SPI controller, on OBMF-ICP
-  devices and on LSTP devices. Each transfer is one request: a write
-  and read of the same length (full duplex), a write, or a read. The
-  chip select travels in each request: the device asserts it before
-  the first transfer of a message and releases it after the last one,
-  and a `cs_change` on a transfer in the middle releases it and
-  asserts it again. The chip select is always released at the end of
-  a message; `cs_change` on the last transfer is ignored.
-- On LSTP devices a write answered with success and data succeeds,
-  with nothing read: LSTP 1.0 (4.2.2) gives the answer to a write as
-  the header alone, and LSTP firmware has been seen to add a byte. The
-  status decides, and the data is dropped with a rate-limited debug
-  line (`ASSUMPTIONS.md`); an error status, or an answer longer than
-  the request's buffer, still fails the transfer.
-- The settings are the channel's configuration, read at bind and not
-  changed by the host: the number of chip selects (1 to 4; on LSTP at
-  most 2, a larger number is cut to 2 with one warning), the mode
-  bits, 8 bits per word, and one clock. A client is refused at setup
-  when it asks for other mode bits, for no chip select, for chip
-  select setup or hold times, or for a clock below the channel's; a
-  faster clock is lowered to the channel's by the SPI core. For each
-  refused setup the SPI core logs an error line (`Failed to setup
-  device: -22`, or `setup: unsupported mode bits <bits>` for mode bits
-  the channel does not have); the driver's own reason is a debug line,
-  and an error line for chip select setup or hold times.
-- A transfer is at most the channel's request and response size (less
-  the SPI header), at most 65535 bytes, and at most what the clock
-  sends in 400 ms, so each request finishes well inside the default
-  wait of 1 s. The SPI core splits a longer transfer and keeps the
-  chip select asserted across the pieces.
-- Refused with `EINVAL` before anything is sent, with a debug line
-  only (user space can send such messages at will): a message whose
-  first or last transfer has no data, a transfer without data that
-  has `cs_change`, a delay between words (`word_delay`), a delay on a
-  transfer that releases the chip select (one with `cs_change`, or the
-  last), a transfer without data with a delay right after one that
-  releases the chip select, and `cs_off`. A channel is refused at
-  bind (no controller, one message) when its configuration asks for no
-  chip select, ready signalling, dual, quad or octal lines, a chip
-  select per word, a word size other than 8 bits, 0 or more than 4
-  chip selects, a clock of 0 or below 20 Hz, or sizes too small for
-  the header. On LSTP, a configuration without the device count and
-  the clock (its first 5 bytes) leaves the channel out at discovery,
-  with one warning.
-- Errors: a timeout status from the device and no answer in time are
-  `ETIMEDOUT`; a refused or failed request gives the errno of its
-  status (`TESTING.md` lists them). After a failed transfer that held
-  or may have held the chip select, the driver sends one request with
-  no data that releases it; the failed data is never sent again.
-- Clients bind from the firmware description of the channel: device
-  tree children of the channel's `spi` node (`reg` is the chip
-  select), or ACPI `SpiSerialBus` resources (`REQUIREMENTS.md`).
-  Without them no client binds.
-- `auto_bind_spidev=1` (module parameter of `spi-obmf.ko`, built out
-  of tree only, off by default) is **for development and debugging
-  only, not for production**: each chip select of a channel without a
-  firmware description of its clients gets a spidev device
-  (`/dev/spidev<bus>.<cs>`), removed at unbind. A board's firmware
-  description (device tree, ACPI) is the supported way to bind SPI
-  clients. A spidev user that asks for another mode or a lower clock
-  is refused at setup, with the SPI core's error line (above); so
-  `spidev_test` needs `-s` with the channel's clock (`TESTING.md`), and
-  flashrom's `linux_spi`
-  programmer needs its `spispeed=` option set to the
-  channel's clock when that clock is above flashrom's default speed.
-- An unbind of the SPI driver (sysfs `unbind` of `obmf.spi.<id>`,
-  `rmmod spi_obmf`) or of the whole USB interface: the SPI core
-  removes the clients first, and every message a removed client left
-  queued then fails with `ESHUTDOWN` without being sent; the SPI core
-  logs "SPI transfer failed: -108" on the client for each. Only the
-  message in flight and at most one request that releases its chip
-  select are left, so the unbind ends inside the SPI core's wait for
-  its queue (about 5 s) whatever the device does, as long as the host
-  cancels a timed-out transfer in under about 0.5 s
-  (`ASSUMPTIONS.md`): with a device that has stopped answering, after
-  about 4 s if it takes the requests and does not answer, or about
-  2 s if it does not take them (bulk OUT NAKed), with one warning
-  "chip select <n> not released". A chip select whose client is removed
-  serves its next client normally. A system suspend while the device
-  does not answer is a known issue (`KNOWN-ISSUES.md`).
+The gadget function and its MTD driver, new in this drop:
 
-The unbind of a function driver (new in this drop):
+- On a USB device that runs Linux, `usb_f_obmf.ko` presents the
+  memory device channels made in its configfs directory
+  (`functions/obmf.<name>/memdev.<N>`, with `channel_name`,
+  `device_size`, `erase_size` and `max_read_size`), and `mtd_obmf.ko`
+  shows each one the host enables as a read-only MTD device under
+  `/sys/bus/auxiliary/devices/usb_f_obmf.memdev.<I>/mtd/`, named after
+  the channel. Find it under its parent, by the parent's `name`
+  attribute, not by its number or name alone: each enable gives a new
+  auxiliary device and a new MTD device.
+- With the memory device host of this drop on the other end, the
+  device's MTD device appears when the first image is committed on the
+  host, goes and comes back with each new image (`remove`, then `add`),
+  and stays across a reset of the channel; in the
+  Errata 1 layout a reset of the channel removes it, and it comes back
+  when the host enables the channel again, which this drop's host does
+  after the reset while it serves an image, retried as any switch,
+  except after a reset that a suspend, a transport failure or the
+  device's loss cut short (after a suspend the resume writes the reset
+  again; after a transport failure or the device's loss nothing more
+  is written to the channel). Reads of it return the
+  image committed last, `EBUSY` while the host has none, and `ENODEV`
+  once the device has gone; see `CHANGELOG.md` for every errno.
+- `Documentation/ABI/testing/configfs-usb-gadget-obmf` has the full
+  text of the attributes and of what a read returns.
 
-- While a function driver is being unbound (sysfs `unbind` of its
-  `obmf.<type>.<id>` device, or unloading its module), each request
-  of its teardown goes out over the live device and ends on its own
-  timeout like any other request: if the device does not answer, it
-  fails with `ETIMEDOUT` after its wait (by default 1 s), after at
-  most the hold an earlier timeout on that channel leaves (also 1 s),
-  so about 2 s at most per request. A request waits for the one in
-  flight on its own channel, never for another channel's: with the
-  new USB transport (below) other channels' sends no longer add to
-  it. A timeout does not fail the requests after it: a device that
-  drops one reply, or answers late, still gets the rest of the
-  teardown. The device's own requests on that channel are still
-  answered, and the other channels go on. A device that takes a
-  request and does not answer logs "channel <n>: no response in <ms>
-  ms" and counts `timeouts` for it, at most a hold and a wait (about
-  2 s). A device that does not take the request (bulk OUT NAKed, as
-  `ASSUMPTIONS.md` expects of a stopped firmware) logs nothing at
-  the default level: the send fails after its wait (about 1 s), with
-  no hold after it, and counts the channel's `tx_errors` and the
-  interface's `tx_urb_errors`.
-- An unbind of the whole USB interface still stops the device at its
-  first timeout ("no response during unbind, device stopped"), and
-  an unplug behaves as before.
+A held channel after a timeout:
 
-The USB transport (new in this drop):
+- After a request gets no response in time, nothing else is sent on
+  its channel until the late response comes; no timer ends the wait.
+  A request meanwhile fails with `EBUSY` after its own timeout, with
+  one line per held period (`channel <n>: reply owed, request
+  refused`). A device that never sends the late response keeps the
+  channel held until the USB device is reset or replugged. Do not
+  rebind the interface instead: that ends the hold on the host only,
+  and the device may still send the response, to the new binding
+  (`KNOWN-ISSUES.md`). On channel 0 that also means no channel can be
+  switched on, off or reset (`KNOWN-ISSUES.md`).
 
-- Each message goes out in its own bulk OUT transfer, and no lock is
-  held across a transfer. A send waits for its transfer at most its
-  own timeout and then cancels it, whatever the other channels send,
-  so a request is bounded by its own waits: before, on a device that
-  took no data, each send held the others for its whole timeout, and
-  a request (or a function driver's unbind) could wait for several
-  other channels' timeouts first. Messages of one channel keep their
-  order; messages of different channels can be queued on the endpoint
-  together (OBMF-ICP over USB 1.0, 6).
-- A bulk OUT stall: the send that met it fails with `EPIPE` at once,
-  with "bulk out stalled". The transport's recovery work then cancels
-  every message queued on the endpoint (they fail with `EPIPE`; an
-  I2C or SPI transfer with `EIO`) and clears the halt; until the clear
-  succeeds, every send fails with `EPIPE` and sends nothing. A failed
-  clear ("bulk out clear halt failed: <errno>") is tried again every
-  250 ms, and ten in a row stop the device ("transport failed"). A
-  serial port whose write is cancelled this way drops those
-  characters (`KNOWN-ISSUES.md`). Before, the send cleared the halt
-  itself, for up to 5 s, with every other send waiting.
-- A request can fail with `ENOMEM`: each send allocates its transfer,
-  and a submission the USB core refuses for lack of memory is `ENOMEM`
-  too (other refused submissions stay `EIO`). A system suspend waits
-  for every send in flight, each within its own timeout. Unit cases
-  check, without a device, the order in which a send is refused
-  (stopped, suspended, stalled), the stall mark, a cancelled
-  transfer's errno, the suspend wait and the stop; the transfers
-  themselves, a real stall and its clear need a device.
-- These changes apply to every channel and every function driver.
+A device that needs a reset:
 
-The core:
+- `/sys/bus/usb/devices/<interface>/obmf/state` reads `needs_reset`
+  while the device needs a reset of the USB device to work again: a
+  transport error stopped it, a channel 0 request was refused for a
+  response that never came, or a channel reset after an unsent answer
+  failed, before it was sent or before the device confirmed it; else
+  `live`. A change the driver samples wakes `poll()` on the file and
+  sends a uevent on the interface (`ACTION=change`, `OBMF_STATE=live` or
+  `OBMF_STATE=needs_reset`), so a udev rule can reset the USB device;
+  the driver itself never resets it. The notice is best effort: the
+  driver samples the value when its work runs and notifies it only if
+  it differs from the last one it notified, so a state that comes and
+  goes before then wakes and sends nothing, a cause that begins or ends
+  while the file stays `needs_reset` sends nothing, and a uevent that
+  cannot be sent is not sent again, its value counting as notified.
+  Read the file when you start to watch, after each wake
+  or uevent, and at intervals if you take uevents only: it says what
+  holds now. The kernel log has a line at each event that sets a cause
+  (the refused request's and the failed reset's lines rate limited),
+  which can come again while the cause holds, but not whether that cause
+  still holds. A held channel 0 ends by itself when its response comes,
+  and a failed channel reset when an answer is sent on that channel or a
+  later reset of it succeeds; the file then reads `live` again unless
+  another cause still holds. A device whose configuration cannot be read
+  is released: its signal is the interface's unbind uevent, after a
+  "discovery failed" line.
+  `Documentation/ABI/testing/sysfs-bus-usb-devices-obmf` has the full
+  text.
 
-- Discovery runs after probe, in a work item: a device that does not
-  answer no longer holds the probe, the module load or the parent
-  device's lock. `obmf/name` reads empty until discovery has read the
-  device's name. An unbind ends a running discovery at its next
-  request or in the wait between passes; a system suspend ends it the
-  same way, and resume runs it again.
-- A failed discovery releases the interface: the driver unbinds from
-  it, so a replug or a manual bind tries again. Before, the interface
-  stayed bound with no function device. A resume whose discovery
-  fails does the same. The line "discovery failed: <errno>" is then
-  the only record: the interface's counters go with the binding.
-- A timeout status from the device (0x02, or 0x40 on I2C, I3C and
-  serial channels) now reaches function drivers as `ETIME`; no answer
-  in time stays `ETIMEDOUT`. I2C clients, GPIO users and a serial
-  break see `ETIMEDOUT` for both, as before.
-- The configuration warnings of one bind are capped at ten, followed
-  by one line "<n> more configuration warnings not logged", so a
-  broken device cannot fill the log and cannot hide another device's
-  lines.
-- The length a dialect returns for a message is checked against its
-  buffer; a control-register update with an empty mask sends nothing;
-  an answer to a device request is not started once the core has
-  stopped.
+I2C bus recovery:
 
-LSTP devices:
+- An I2C channel whose configuration has BUS_RECOVERY_SUPPORTED (Table
+  79) gets the I2C core's bus recovery. When a transfer fails with the
+  I2C timeout (0x40) or Bus Busy (0x42) status, the driver reads
+  I2C_CONTROLLER_STATUS (Table 69): with SDA held low (SDA_LOW_TIMEOUT)
+  and the device's automatic recovery off (AUTO_BUS_RECOVERY_ENABLE
+  clear), it starts one recovery: CLEAR_STATUS, then
+  TRIGGER_BUS_RECOVERY, then BUS_RECOVERY_SUCCESS or
+  BUS_RECOVERY_FAILED read for up to 100 ms. The transfer still returns
+  its own error; the client retries as it would. SCL held low alone,
+  and SDA held low with the device's automatic recovery on, are only
+  logged. The driver never changes AUTO_BUS_RECOVERY_ENABLE: it stays as
+  the device sets it. Each outcome has a line and a counter in the
+  interface's `events/` (`CHANGELOG.md`). That is the host's own
+  trigger, on OBMF-ICP channels only: on LSTP adapters the host starts
+  no recovery. Another kernel caller can still ask the I2C core for one
+  (`i2c_recover_bus()`) on any channel that offers it, LSTP channels
+  included, whatever the device's automatic recovery setting; and a
+  device with automatic recovery on runs its own. A recovery can cut
+  another controller's transfer on a shared bus: keep the channel the
+  only I2C controller on its bus (`KNOWN-ISSUES.md`), from before
+  `i2c-obmf.ko` loads with the device present, as the adapter can
+  reach its bus as it registers (firmware-described or detected
+  clients). A shared bus takes both of these: no kernel caller of the
+  recovery for the channel's adapter (on an OBMF-ICP channel,
+  BUS_RECOVERY_SUPPORTED turned off in its configuration removes it;
+  an LSTP channel always offers recovery to the I2C core, so every
+  kernel caller of `i2c_recover_bus()` for its adapter is excluded),
+  and the firmware's own recovery safe on that bus, or not available,
+  as its author says.
 
-- An I2C write-read whose write part is at the adapter's write limit
-  fits in one message; a plain write's limit is 2 bytes lower (57
-  instead of 59 bytes at 64-byte packets).
-- The status "not supported" is reported as the OBMF-ICP status
-  "invalid", and a lost arbitration on a channel other than I2C as a
-  permanent error (errnos unchanged). A debug line gives the status
-  the device sent next to the OBMF-ICP status it became.
+Errnos that differ from drop 5:
 
-Serial channels: the "transmit stalled" line names the reason
-"timeout status" or "no answer" (before: "timed out").
+- `EBUSY` from any function driver: a request on a channel held for a
+  late response (above).
+- `ESHUTDOWN` from the GPIO, SPI and serial
+  drivers: a request in progress when the interface unbinds or the
+  device is unplugged (before: `ENODEV`); a request after that still
+  fails with `ENODEV`, as does one the USB core refuses before the
+  disconnect runs. I2C clients still see `ENODEV`.
+- `ENODEV` instead of `EIO`: a send the USB core refuses because the
+  host controller has stopped (it is being removed, as when a dock is
+  unplugged, or has died), or because the device is already marked
+  gone.
+- Fewer `EPROTO`: a response longer than its fields is taken, cut to
+  what the request expects; a GPIO or IPMI response whose command byte
+  differs from the request's in bits [7:4] is now `EPROTO`.
 
-Building: the core and the serial driver build on Linux v6.12.0
-itself again. The driver builds on Linux 6.18 stable releases whose
-`kzalloc_obj()` takes the allocation flags as a required argument
-(seen on v6.18.34; drop 4 did not build there either).
-Out of tree, the kernel the modules are built for must itself have
-`CONFIG_AUXILIARY_BUS=y`. From Linux 7.0 `CONFIG_ACPI` selects it;
-before 7.0, and on any kernel without ACPI, it is set only when
-another driver in the kernel's configuration selects it
-(`REQUIREMENTS.md`).
+The register layout: the default build is for devices of the 1.0.0
+layout, as all earlier drops were; a device built to Errata 1 (3 Dec
+2026) needs the option of "The register layout", above.
 
-KUnit: the I2C, serial, GPIO and SPI drivers have Kconfig entries
-(`I2C_OBMF`, `OBMF_TTY`, `GPIO_OBMF`, `SPI_OBMF`), and `drivers/usb/misc/obmf/.kunitconfig`
-builds every suite with LSTP. The test drivers in the KUnit cases bind
-only devices the tests create, never a real device. A kernel or
-module built with the KUnit cases is for test kernels only: each load
-of `obmf.ko` runs every suite (`KNOWN-ISSUES.md`).
+Device requests that come before the host has read the channels (serial
+input right after the device is plugged in, reset or bound again) are
+now answered once the channels are read (a GPIO Interrupt Notify
+Datagram, and on an LSTP device any GPIO interrupt, needs no answer and
+is dropped); before, they were dropped and the device's channel waited.
+If the bind fails first, one line says so ("<n> device requests not
+answered: reset the device"): reset the USB device or replug it. An
+unbind before the channels are read leaves them unanswered too, with no
+line: reset or replug then as well.
 
 ## What was tested
 
-These modules, built from this tree. The runs on OBMF-ICP firmware,
-on the USB4715-based board and in the guest used this tree before its
-last change, the LSTP SPI write fix (`CHANGELOG.md`, Fixed), which
-changes only how the answer to an LSTP SPI write is read; none of
-those runs sends one. The runs on LSTP firmware used this tree.
+These modules, built from this tree:
 
-- Linux 6.12, arm64: a development microcontroller (MCU) board with
-  OBMF-ICP firmware: I2C through an at24 EEPROM client (a 256-byte
-  pattern read back and compared), a 100,000-byte serial loopback
-  compared byte for byte, the GPIO chip's lines, names and
-  directions, one output looped to one input set to both levels and
-  read back on both, the refused directions, unbind and bind, and two
-  cable pulls, one idle and one during I2C reads. All passed.
-- The same MCU with LSTP firmware: the same I2C, serial and GPIO
-  checks and the same two cable pulls, and its SPI channel through
-  spidev (`auto_bind_spidev=1`): the controller and its spidev
-  devices, a write, a write and read, and a 4096-byte message on chip
-  select 0 (a read of the SPI NOR flash there). All passed. Before the
-  fix, the earlier runs of this drop on two LSTP firmware images had
-  the write and the 4096-byte message fail, and showed the chip select
-  release after a failed transfer refused (`KNOWN-ISSUES.md`).
-- Linux 6.18, arm64: a USB4715-based LSTP board. On the hub's own LSTP
-  interface: discovery, an I2C scan and EEPROM reads, its GPIO lines
-  (outputs looped to inputs, set and read back in pairs, the refused
-  directions), the UART, and unbind, idle and during I2C traffic. On
-  the board's LSTP microcontroller, whose SPI channel has two SPI NOR
-  flash chips: the controller, a spidev device per chip select
-  (`auto_bind_spidev=1`), and read-only commands on each chip (JEDEC
-  ID 50 times, device ID), with the expected IDs every time. Nothing
-  was written to the flash. All passed. The UART: a paced
-  100,000-byte loopback compared equal; the unpaced loopback and a
-  serial break behave as `KNOWN-ISSUES.md` describes (the break is
-  new in this drop's checks).
-- Device tree and ACPI, at Linux v7.3-rc6 in an arm64 KVM guest on a
-  Linux 6.12 host, with the MCU device passed through, and the
-  modules built with LSTP: the I2C and the serial channel matched to
-  their nodes or objects, an at24 client created from the I2C node
-  and read back, the tty below the serial function device, and a
-  4096-byte serial loopback; a disabled serial node, a disabled I2C
-  node, an I2C node with another name, no channel nodes, and on ACPI
-  no interface object or one that is not present. All passed.
-- KUnit on x86_64 at Linux v7.3-rc6: the native suites, with the I2C,
-  serial, GPIO and SPI drivers
-  built in, and with LSTP; new in this drop: discovery after probe
-  (unbind and suspend during discovery, a failed discovery and a
-  failed resume releasing the interface once), the timeout status's
-  errno per function driver, the cap on configuration warnings, a
-  dialect result past its buffer, and the SPI
-  driver (probe refusals, setup, transfers, chip select handling, the
-  refused messages, the split at the limit, the errno per status, the
-  release after an error, an LSTP write answered with data, an unbind
-  while the device does not answer,
-  unplug and suspend), the unbind (each teardown request on its own
-  timeout, a lost reply failing no later request, the interface
-  unbind's stop at its first timeout; the SPI unbind with a silent
-  device, with a slow device and a long queue, on the SPI function and
-  on the whole interface, and a removed client's messages), the send
-  bound (unbinds and serial writes while other channels' sends take
-  their whole timeout) and the USB transport's bulk OUT refusals,
-  stall mark, suspend wait and stop without a device:
-  208 of 208 tests passed without LSTP, 289 of 289 with it.
-- A build against Linux v6.18.34, a 6.18 stable release whose
-  `kzalloc_obj()` takes the allocation flags as a required argument,
-  without and with LSTP: rc 0, 0 warnings, all five modules built.
+- KUnit on x86_64 at Linux v7.3-rc6: the native suites with the I2C,
+  serial, GPIO and SPI drivers and the memory device host built in,
+  and with LSTP, each with the 1.0.0 layout and with Errata 1: 418
+  cases without LSTP, 518 with it, all passed with Errata 1, and with
+  the 1.0.0 layout all but the 15 cases of the Errata 1 layout's
+  rules, which that build skips; also with KASAN and debug
+  objects, with lock debugging and with `FORTIFY_SOURCE`, no kernel
+  report.
+- Builds with `W=1 C=1` against Linux v7.3-rc6 (x86_64, with KASAN and
+  with `FORTIFY_SOURCE`), v6.18.34 and the Raspberry Pi 6.12 kernel
+  (arm64), without and with LSTP, and the `memdev-host` profile: 0
+  warnings; the build stop on a kernel without the auxiliary bus.
+- The memory device host against the gadget function
+  and its MTD driver of this tree, both in one QEMU guest at v7.3-rc6
+  with KASAN and lockdep, over `dummy_hcd`, with the 1.0.0 layout and
+  with Errata 1 on both sides: the memory device scenarios (bind,
+  image and new image, read-only access, an image past the end, host
+  rebind, link loss and gadget teardown, two gadgets, partitions,
+  module removal under a reader, a read held after a host timeout,
+  races with a reader running), 47 in each layout: with 1.0.0, 40
+  passed, 4 skipped (superseded by the host's present switching) and 3
+  showed the known issue of a memory device that cannot be switched
+  while the host holds channel 0 (`KNOWN-ISSUES.md`); with Errata 1,
+  41 passed, the same 4 and 1 more skipped (its premise is not reached
+  in that layout) and 1 showed that issue; and the two-channel
+  scenarios (among them a channel reset after an answer the host could
+  not send, with the device kept and the reader's reads all served in
+  the 1.0.0 layout, the device removed and added again with Errata 1),
+  9 in each layout, all passed; the layout check in each layout,
+  passed; with Errata 1 also 6 scenarios of the channel switch and
+  reset, 5 passed and 1 not built (a suspend between the reset and the
+  switch on). No kernel report.
+- The host against a model of a device in the same guest: in each
+  layout 13 scenarios (bind, I2C, serial, unplugs, rebind, unload,
+  channels the device has off, the layout, and twice the model in the
+  other layout: no channel bound), all passed; with Errata 1 also 2 on
+  the I2C and serial channels' enable, passed, and 28 memory device
+  scenarios: 27 passed, and 1 failed by the known issue of a read
+  answered across a channel reset (`KNOWN-ISSUES.md`): its model
+  answers the channel reset write before it resets (our gadget
+  function resets first). No kernel report.
+- The gadget function and its MTD driver: KUnit at Linux v7.3-rc6 with
+  both layouts, 86 cases, 75 of them the gadget function's, also run
+  alone (1 skipped without the MTD driver built in), and in each layout
+  the cases of the other layout's rules skipped (3 in the 1.0.0 build, 9
+  in the Errata 1 build); the gadget function built with `W=1 C=1`
+  against Linux v7.3-rc6 and v6.18.34 (x86_64) and the Raspberry Pi 6.12
+  kernel (arm64), its MTD driver against the Raspberry Pi 6.12 kernel, 0
+  warnings, and the `gadget` profile against Linux v7.3-rc6.
+- On hardware: the 1.0.0 build on Linux 6.12 (arm64, a Raspberry
+  Pi 5) with a development microcontroller board running LSTP firmware
+  and then OBMF-ICP firmware: I2C, serial, GPIO reads and writes with
+  one output looped to one input, unbinds, a USB reset and three cable
+  pulls on each (idle, during I2C reads, with every function in use),
+  and on LSTP SPI through spidev, where the LSTP firmware's SPI issues
+  of `KNOWN-ISSUES.md` showed as described. No hardware run set up or
+  received a GPIO interrupt: GPIO interrupts were tested only with
+  emulation, in the KUnit suites, whose fake transport plays the
+  device.
 
-- KUnit on x86_64 at Linux 6.12 (in QEMU), on two kernel sources,
-  each with the driver's `.kunitconfig`, which builds LSTP, run on
-  this tree before its last change (the LSTP SPI write fix, above,
-  which adds one LSTP case; not rerun at 6.12): 289 cases, the 288
-  LSTP cases of that tree and the `auto_bind_spidev` case, built only
-  with the out-of-tree spidev option, which these runs enabled (at
-  6.12 nothing ran without LSTP); on v6.12.0,
-  277 passed and 12 were skipped, the cases for kernel interfaces
-  6.12 does not have (GPIO set callbacks that return an error, added
-  in 6.17, and a KUnit helper that suppresses expected warnings); on
-  the Raspberry Pi 6.12.112 source, the same 12 skipped, 275 passed
-  and two GPIO cases failed: one because that tree changes gpiolib's
-  refusal to drive a line used as an interrupt, so the driver refuses
-  it instead, and one where a GPIO read in flight at unbind ends with
-  `ENODEV` instead of at its timeout (cause not yet found).
+No Errata 1 hardware was available: the Errata 1 build is tested with
+KUnit, against our own gadget function and against the model only.
 
-Not tested yet: SPI clients described through a firmware node (device
-tree or ACPI; only spidev through `auto_bind_spidev` ran on a device),
-a function driver's unbind (SPI among them) while the device does
-not answer or answers slowly, on a device (KUnit runs it on the fake
-transport), writes to SPI flash, GPIO interrupts
-on a device (no device we have raises them; KUnit runs them on the
-fake transport), GPIO consumers described through a firmware node,
-the report lines on a device (KUnit makes each one on the fake
-transport), system sleep and resume on a device (KUnit runs it on the
-fake transport, discovery included), a failed discovery on a device,
-the USB transport's error handling (transfer errors, a real stall,
-the failure after repeated errors, the fault injection attributes:
-none of these ran on a device or under fault injection, and KUnit
-covers the layers above the transport only), the per-message bulk
-OUT transfers on a device that takes no data or stalls its bulk OUT
-endpoint (KUnit shows the bound on the fake transport; the runs above
-are the transfers' first test on a device, where the device takes
-every message), the hold after a real
-response timeout, a transport failure and the serial hang-up on a
-device, a USB reset, module autoload, two OBMF-ICP devices on one
-host, a kernel with KASAN at run time on a device, a
-`clock-frequency` that differs from the channel's speed, and the
-out-of-tree KUnit build.
+Not tested yet: the memory device host against a device other than
+our gadget function and the model; the I2C bus recovery
+on a device (KUnit runs it on the fake transport); `obmf/state` and
+its uevents on a device; a held channel after a real response timeout
+on a device; the channel reset of a memory device channel on a device;
+the gadget function on a hardware USB device controller (it has run
+only on `dummy_hcd`); a mixed pair of layouts
+on hardware; a build against a kernel header package, and the
+`TESTING.md` recipes as a whole (their copy steps were replayed into
+a clean Linux v7.3-rc6 tree and checked with the preprocessor only,
+and the image padding on files); and, still from drop 5: SPI clients
+described through a firmware node (device tree or ACPI), a function
+driver's unbind while the device does not answer or answers slowly,
+on a device (KUnit runs it on the fake transport), writes to SPI
+flash, GPIO interrupts on a device, GPIO consumers described through
+a firmware node, the report lines on a device, system sleep and
+resume on a device, a failed discovery on a device, the USB
+transport's error handling on a device (transfer errors, a real
+stall, the failure after repeated errors), the per-message bulk OUT
+transfers on a device that takes no data or stalls its bulk OUT
+endpoint, a transport failure and the serial hang-up on a device, module
+autoload, two OBMF-ICP hardware devices on one host, a kernel with KASAN
+at run time on a device, a `clock-frequency` that differs from the
+channel's speed, and the out-of-tree KUnit build.
 
 `TESTING.md` describes how to repeat these checks on your hardware.
 
@@ -412,17 +657,19 @@ out-of-tree KUnit build.
 
 | file | what |
 |---|---|
-| `ARCHITECTURE.md` | the layers, how a channel becomes a device, the request and device request flows, the dialect support, lifetime and power management, the counters |
-| `REQUIREMENTS.md` | kernel versions, Kconfig and build switches, the USB match, what the driver needs from a device, how to describe function devices in device tree and ACPI, the interfaces to user space |
+| `ARCHITECTURE.md` | the layers, how a channel becomes a device, the request and device request flows, the memory device host, the gadget function and its MTD driver, the dialect support, lifetime and power management, the counters |
+| `REQUIREMENTS.md` | kernel versions, Kconfig and build switches, the register layout, the USB match, what the driver needs from a device, what the gadget function needs from its kernel and its host, how to describe function devices in device tree and ACPI, the interfaces to user space |
 | `KNOWN-ISSUES.md` | what is wrong or missing, why, and what closes each item |
 | `ASSUMPTIONS.md` | where the specifications leave a point open: the reading this driver takes, the options, what a device needs, and what closes each item |
-| `TESTING.md` | KUnit, build and load, what the kernel log shows, I2C, serial, GPIO and SPI checks, unbind and unplug, the counters, what to send with a report |
+| `TESTING.md` | KUnit, build and load, what the kernel log shows, I2C, serial, GPIO, SPI and memory device checks, the gadget function and its MTD driver, unbind and unplug, the counters, what to send with a report |
 | `CHANGELOG.md` | per drop: what was added, changed and fixed, the known issues closed, opened and changed, and what it was tested on |
 
 The specification sections these documents cite are those of
-OBMF-ICP 1.0.0 and OBMF-ICP over USB 1.0, and for LSTP devices of
-LSTP 1.0.
+OBMF-ICP 1.0.0 (and, for the Errata 1 layout, OBMF-ICP 1.0.0 Errata 1
+(3 Dec 2026)) and
+OBMF-ICP over USB 1.0, and for LSTP devices of LSTP 1.0.
 
-When a report is about a known issue or an assumption, please quote
-its number from `KNOWN-ISSUES.md` or `ASSUMPTIONS.md`, and attach what
-`TESTING.md` "What to send with a report" lists.
+When a report is about a known issue or an assumption, please quote its
+number from `KNOWN-ISSUES.md` or `ASSUMPTIONS.md`, and attach what
+`TESTING.md` "What to send with a report" lists. Include `obmf/state`
+and the interface's `events/` counters.

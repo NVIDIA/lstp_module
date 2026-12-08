@@ -1,0 +1,70 @@
+What:		/sys/bus/usb/devices/<INTERFACE>/obmf/name
+Date:		November 2026
+Contact:	linux-usb@vger.kernel.org
+Description:
+		(RO) The DEVICE_NAME (OCP OBMF-ICP 1.0.0, Table 64) of the
+		OBMF-ICP device on this interface, as read from its channel 0
+		configuration space; empty for a device that gives none, and
+		empty while the driver still reads the configuration space
+		after it binds. The obmf directory exists while the obmf
+		driver is bound to the interface.
+
+What:		/sys/bus/usb/devices/<INTERFACE>/obmf/state
+Date:		December 2026
+Contact:	linux-usb@vger.kernel.org
+Description:
+		(RO) Whether the OBMF-ICP device on this interface is in a
+		state that a reset of the USB device ends, and that may last
+		until one. One of:
+
+		===========  ===============================================
+		live         none of the states below holds; a request of a
+		             function device may still fail, with the errno
+		             its consumer gets
+		needs_reset  a transport error stopped the device; or a
+		             channel 0 request got no response and a later
+		             one was refused for it, so until the response
+		             comes no channel can be switched on, off or
+		             reset; or the driver reset a channel after a
+		             response to the device it could not send, and
+		             the reset failed: before its write was sent,
+		             or the device did not confirm it
+		===========  ===============================================
+
+		More than one of these can hold at once. The kernel log has a
+		line at each event that sets one (the last two rate limited),
+		which can come again while it holds (a channel reset that
+		fails again logs again), and none when it ends: the lines are
+		events, not the bounds of a state; read this file for what
+		holds now. A held channel 0
+		ends when its response comes; a failed channel reset ends
+		when that channel's reset succeeds or the driver sends a
+		response on it; a stopped device only when the interface is
+		bound again, as after a reset of the USB device.
+
+		While the driver still reads the device's configuration after
+		it binds, the file reads live. A device whose configuration
+		cannot be read is given up: the interface is unbound, with its
+		unbind uevent, and this file is gone.
+
+		The driver samples the value after an input of it changes:
+		when the value sampled differs from the last one it notified,
+		it wakes poll() on this file and sends a uevent with
+		ACTION=change on the interface, with OBMF_STATE=<value> in its
+		environment. A value that changes and changes back before it
+		is sampled wakes no poll() and sends no uevent, nor does a new
+		reason while the value stays needs_reset. A uevent that cannot
+		be sent is not sent again, and its value counts as notified: a
+		consumer reads the file when it starts to watch, after each
+		wake and each uevent, and, if it takes uevents only, also at
+		intervals. No such uevent comes
+		while this file is absent: the driver creates it before it
+		reads the device's configuration, and stops sending before it
+		removes the file as it unbinds. The removal wakes no poll()
+		already waiting on an open file, and a later poll() on it
+		returns at once while its read fails with ENODEV: a consumer
+		polls with a timeout, reads the value after each wake, takes a
+		failed read for the file gone, and opens the file again after
+		the next bind. A suspend and a successful resume change
+		nothing; a failed resume of a device that was live reads
+		needs_reset.

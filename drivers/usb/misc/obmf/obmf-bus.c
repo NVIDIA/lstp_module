@@ -6,6 +6,7 @@
  * function driver, named after the type.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/acpi.h>
 #include <linux/auxiliary_bus.h>
 #include <linux/debugfs.h>
@@ -38,19 +39,32 @@ static const struct obmf_fdev_type obmf_fdev_types[] = {
 	{ OBMF_TYPE_SERIAL, OBMF_ROLE_SYMMETRIC, "serial", "serial",
 	  "test-serial" },
 	{ OBMF_TYPE_SPI, OBMF_ROLE_PRODUCER, "spi", "spi", "test-spi" },
+	{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "memdev_host", "memdev",
+	  "test-memdev_host" },
 };
 
 static DEFINE_IDA(obmf_ida);
 
-static const struct obmf_fdev_type *obmf_fdev_type(struct obmf_channel *ch)
+static const struct obmf_fdev_type *obmf_fdev_type_of(u8 type, u8 role)
 {
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(obmf_fdev_types); i++)
-		if (obmf_fdev_types[i].type == ch->info.type &&
-		    obmf_fdev_types[i].role == ch->info.role)
+		if (obmf_fdev_types[i].type == type &&
+		    obmf_fdev_types[i].role == role)
 			return &obmf_fdev_types[i];
 	return NULL;
+}
+
+static const struct obmf_fdev_type *obmf_fdev_type(struct obmf_channel *ch)
+{
+	return obmf_fdev_type_of(ch->info.type, ch->info.role);
+}
+
+/* Whether a function driver of the host serves a channel of @type, @role */
+bool obmf_fdev_serves(u8 type, u8 role)
+{
+	return obmf_fdev_type_of(type, role);
 }
 
 static ssize_t name_show(struct device *dev, struct device_attribute *attr,
@@ -91,7 +105,22 @@ static ssize_t intf_name_show(struct device *dev, struct device_attribute *attr,
 static struct device_attribute dev_attr_intf_name =
 	__ATTR(name, 0444, intf_name_show, NULL);
 
-static struct attribute *obmf_intf_attrs[] = { &dev_attr_intf_name.attr, NULL };
+/* What a platform acts on; a change wakes poll() and sends a uevent */
+static ssize_t intf_state_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct obmf_transport *tp = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%s\n",
+			  obmf_intf_state_name(obmf_core_intf_state(tp->core)));
+}
+
+static struct device_attribute dev_attr_intf_state =
+	__ATTR(state, 0444, intf_state_show, NULL);
+
+static struct attribute *obmf_intf_attrs[] = { &dev_attr_intf_name.attr,
+					       &dev_attr_intf_state.attr,
+					       NULL };
 
 static const struct attribute_group obmf_intf_group = {
 	.name = "obmf",
@@ -312,6 +341,7 @@ static void obmf_fdev_disable(void *data)
 
 	flush_work(&ch->work);
 	obmf_ch_answer_leftovers(ch);
+	obmf_ch_bufs_free(ch);
 	ch->bound = false;
 }
 
@@ -331,12 +361,20 @@ static int obmf_fdev_usable(struct obmf_fdev *fdev)
  * devm_obmf_enable - first call of a function driver's probe
  * @fdev: the function device
  *
- * Books the steps that end the binding: leftover device requests get the
- * default answer. The device enables its channels; the core never
- * switches one on or off.
+ * Allocates the channel's buffers, sized by its limits; until then a
+ * device request on the channel gets the default answer. Books the steps
+ * that end the binding: leftover device requests get the default answer,
+ * the buffers are freed. A channel the host switches (obmf_ch_switched())
+ * is switched on and off by its driver, with obmf_fdev_switch(), and off
+ * by devm_obmf_publish() and at unbind where the device may have it on;
+ * a reset of the channel after a lost answer is written by the driver's
+ * channel_reset operation, with CHANNEL_ENABLE as the driver has it, or
+ * by the core with it clear for a driver without one. The core switches
+ * none on by itself. The device switches the others.
+ * From here to the last step of the unbind the driver is bound.
  *
  * Return: 0 or a negative errno, -ENODEV once the device has stopped or
- * failed.
+ * failed, -ENOMEM without memory for the buffers.
  */
 int devm_obmf_enable(struct obmf_fdev *fdev)
 {
@@ -344,6 +382,9 @@ int devm_obmf_enable(struct obmf_fdev *fdev)
 	int ret;
 
 	ret = obmf_fdev_usable(fdev);
+	if (ret)
+		return ret;
+	ret = obmf_ch_bufs_alloc(ch);
 	if (ret)
 		return ret;
 
@@ -358,9 +399,149 @@ static void obmf_fdev_unpublish(void *data)
 	struct obmf_fdev *fdev = data;
 	struct obmf_channel *ch = fdev->ch;
 
-	guard(mutex)(&ch->dispatch_lock);
-	ch->ops = NULL;
-	ch->publisher = NULL;
+	scoped_guard(mutex, &ch->dispatch_lock) {
+		ch->ops = NULL;
+		ch->publisher = NULL;
+	}
+	/* A channel reset that read the ops calls its channel_reset */
+	flush_work(&ch->reset_work);
+}
+
+/**
+ * obmf_fdev_switch - switch the channel on or off on the device
+ * @fdev: the function device
+ * @on: the CHANNEL_ENABLE to write
+ *
+ * A channel the host switches (obmf_ch_switched(): one the device
+ * consumes, on an OBMF-ICP device) is switched by its driver: on once
+ * what the device consumes is there (OBMF-ICP 1.0.0, 4.3 step 2a), off
+ * before the driver takes it away; the core switches it off at unbind,
+ * and with a reset of the channel after a lost answer if the driver has
+ * no channel_reset operation. Nothing for another channel, which the
+ * device switches.
+ *
+ * In the 1.0.0 layout one channel 0 write. In the Errata 1 layout
+ * (Errata 1 (3 Dec 2026), Issue 7, Table 65) the switch is an apply of
+ * CHANNEL_ENABLE, written only while no configuration change of another
+ * party is pending in CHANNEL_CONTROL or, on a device that can lock its
+ * configuration and has not, in CONFIG_CONTROL, and taken once the
+ * device's CHANNEL_ENABLED reads @on. A device whose
+ * RUNTIME_CONFIG_SUPPORTED reads 0 switches the channel itself from then
+ * on: the call writes nothing and returns 0, now and until a channel
+ * reset the device confirms shows the runtime configuration available
+ * again. While a change of another party is pending the call writes
+ * nothing and returns -EAGAIN: a driver tries again later, and the
+ * device is checked again 200 ms after the first refusal, then twice as
+ * late each time up to 10 s, each call before then refused without a
+ * check. Up to five channel 0 exchanges and a wait of up to a second
+ * for the apply to complete.
+ * Sleeps.
+ *
+ * After a channel reset the device did not confirm, a CHANNEL_RESET
+ * still read 1 is taken for that reset, not yet done: the call writes
+ * nothing and returns -EAGAIN, checked again in the same way. So is an
+ * APPLY_CONFIGURATION still read 1 after a switch that failed once its
+ * apply was written, taken for that apply with the CHANNEL_ENABLE a
+ * switch on latched beside it.
+ *
+ * Return: 0; -EAGAIN while the device is suspended, while a
+ * configuration change of another party is pending (the switch is
+ * deferred), or while the host's own channel reset or apply is not done;
+ * -EIO if the device did not take the switch; or the errno of a channel
+ * 0 exchange that failed, -ETIMEDOUT if the apply did not complete in
+ * time.
+ */
+int obmf_fdev_switch(struct obmf_fdev *fdev, bool on)
+{
+	struct obmf_channel *ch = fdev->ch;
+
+	if (!obmf_ch_host_switched(ch))
+		return 0;
+	return obmf_ch_enable(ch, on);
+}
+EXPORT_SYMBOL_NS_GPL(obmf_fdev_switch, "OBMF");
+
+/**
+ * obmf_fdev_switched_on - whether the device may have the channel on
+ * @fdev: the function device
+ *
+ * True from a switch on, answered or not (the device may have taken a
+ * write whose answer was lost), until a switch off the device answered
+ * (in the Errata 1 layout, one after which the device's CHANNEL_ENABLED
+ * reads 0), or a reset of the channel the device answered with CHANNEL_ENABLE
+ * clear, which switched it off (in the Errata 1 layout, a reset the
+ * device confirmed after which CHANNEL_ENABLED reads 0); also when
+ * discovery found the channel on and the publish's switch off failed.
+ * In the Errata 1 layout a channel reset the device confirmed sets it to
+ * CHANNEL_ENABLED as the reset last read it, whoever switches the
+ * channel, and one the device did not confirm only sets it, when
+ * CHANNEL_ENABLED reads 1; a switch's read that finds
+ * RUNTIME_CONFIG_SUPPORTED 0 sets it to CHANNEL_ENABLED.
+ * A driver switches the channel off first when this is true, before
+ * what it serves changes.
+ *
+ * Return: true if the device may have the channel on.
+ */
+bool obmf_fdev_switched_on(struct obmf_fdev *fdev)
+{
+	return READ_ONCE(fdev->ch->may_be_on);
+}
+EXPORT_SYMBOL_NS_GPL(obmf_fdev_switched_on, "OBMF");
+
+/**
+ * obmf_fdev_flush - wait until the device requests read so far are done
+ * @fdev: the function device
+ *
+ * Each request read from the device before the call has been delivered,
+ * answered by the core, or dropped by a reset of the channel, as the
+ * device drops it, when it returns; one the driver kept is still its
+ * own. During a reset the requests are not delivered, and it returns
+ * at once: what the device sent before the reset's answer is dropped.
+ * A driver whose channel_reset operation writes the reset under the lock
+ * it holds here sees that write after its own switches: the device's
+ * requests after the reset's answer are new. Sleeps; not from the
+ * device_request operation.
+ */
+void obmf_fdev_flush(struct obmf_fdev *fdev)
+{
+	KUNIT_STATIC_STUB_REDIRECT(obmf_fdev_flush, fdev);
+	flush_work(&fdev->ch->work);
+}
+EXPORT_SYMBOL_NS_GPL(obmf_fdev_flush, "OBMF");
+
+/*
+ * The device learns that the host's driver of a channel it consumes is
+ * gone. A device that does not answer holds the unbind for the requests
+ * queued on channel 0 before it, each bounded, and for this request's
+ * own wait twice: for a late reply's hold to end, then for its answer;
+ * the core reports the failure and the unbind goes on. -ENODEV and
+ * -ESHUTDOWN are not reported: the device is gone, or the core has
+ * stopped it, before or during the write, and reported why. A switch
+ * deferred for another party's configuration change (obmf_ch_apply()),
+ * here and at the publish, is tried once, whatever the deferral's
+ * interval, and logged as one line of its own: the channel is left as
+ * the device has it. One put off for the host's own channel reset or
+ * apply is not logged: the reset reported its failure, and the apply's
+ * caller was told.
+ */
+static void obmf_fdev_switch_off(void *data)
+{
+	struct obmf_fdev *fdev = data;
+	struct obmf_channel *ch = fdev->ch;
+	struct device *dev = ch->core->dev;
+	enum obmf_apply res;
+	int ret;
+
+	if (!READ_ONCE(ch->may_be_on) || !obmf_ch_host_switched(ch))
+		return;
+	res = obmf_ch_apply(ch, false, true, &ret);
+	if (res == OBMF_APPLY_DEFERRED)
+		dev_info(dev,
+			 "channel %d: left on, other party's change pending\n",
+			 ch->info.number);
+	else if (ret && ret != -ENODEV && ret != -ESHUTDOWN &&
+		 res != OBMF_APPLY_OWN)
+		obmf_fdev_report(fdev, OBMF_EV_SWITCH_FAILED, 0, ret);
 }
 
 /**
@@ -369,7 +550,12 @@ static void obmf_fdev_unpublish(void *data)
  * @ops: device request operations, or NULL
  *
  * From here on device requests go to @ops; before, they get the default
- * answer. Needs devm_obmf_enable() first.
+ * answer. Needs devm_obmf_enable() first. A channel the host switches
+ * (obmf_ch_switched(): DEVICE_ROLE 1 on an OBMF-ICP device) that the
+ * device may have on, left so by an earlier binding, is switched off
+ * now, and off again at unbind before the ops are cleared; its driver
+ * switches it on with obmf_fdev_switch(). Other channels are left as
+ * the device has them.
  *
  * Its undo is the first step of the unbind, after the driver's remove
  * callback. Requests of the teardown after it go out over the live
@@ -384,21 +570,26 @@ int devm_obmf_publish(struct obmf_fdev *fdev, const struct obmf_fdev_ops *ops)
 	struct obmf_channel *ch = fdev->ch;
 	int ret;
 
-	ret = obmf_fdev_usable(fdev);
-	if (ret)
-		return ret;
 	if (WARN_ON_ONCE(!ch->bound))
 		return -EINVAL;
-
 	/* A stop after this check queues the failed operation behind it */
 	scoped_guard(mutex, &ch->dispatch_lock) {
 		ret = obmf_fdev_usable(fdev);
-		if (ret)
-			return ret;
-		ch->ops = ops;
-		ch->publisher = fdev;
+		if (!ret) {
+			ch->ops = ops;
+			ch->publisher = fdev;
+		}
 	}
-	return devm_add_action_or_reset(&fdev->adev.dev, obmf_fdev_unpublish,
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(&fdev->adev.dev, obmf_fdev_unpublish,
+				       fdev);
+	if (ret || !obmf_ch_switched(ch->core, ch->info.type, ch->info.role))
+		return ret;
+
+	/* Off first: nothing of this binding is there yet */
+	obmf_fdev_switch_off(fdev);
+	return devm_add_action_or_reset(&fdev->adev.dev, obmf_fdev_switch_off,
 					fdev);
 }
 EXPORT_SYMBOL_NS_GPL(devm_obmf_publish, "OBMF");
@@ -506,6 +697,7 @@ static const char *const obmf_if_names[OBMF_IF_NR] = {
 	[OBMF_IF_TX_MESSAGES] = "tx_messages",
 	[OBMF_IF_RX_MALFORMED] = "rx_malformed",
 	[OBMF_IF_RX_NO_CHANNEL] = "rx_no_channel",
+	[OBMF_IF_RX_EARLY] = "rx_early",
 	[OBMF_IF_RX_URB_ERRORS] = "rx_urb_errors",
 	[OBMF_IF_TX_URB_ERRORS] = "tx_urb_errors",
 	[OBMF_IF_STALLS] = "stalls",
@@ -526,6 +718,14 @@ static const char *const obmf_ch_names[OBMF_CH_NR] = {
 	[OBMF_CH_RX_DROPPED] = "rx_dropped",
 	[OBMF_CH_RX_REPLACED] = "rx_replaced",
 	[OBMF_CH_DREQ_MAX_DEPTH] = "dreq_max_depth",
+	[OBMF_CH_DISCARDED] = "reset_discarded",
+	[OBMF_CH_HELD_REFUSED] = "held_refused",
+	[OBMF_CH_RESETS] = "channel_resets",
+	[OBMF_CH_RESET_DROPPED] = "reset_dropped",
+	[OBMF_CH_SWITCH_DEFERRED] = "switch_deferred",
+	[OBMF_CH_DEVICE_SWITCHED] = "device_switched",
+	[OBMF_CH_OWN_RESET_PENDING] = "own_reset_pending",
+	[OBMF_CH_OWN_APPLY_PENDING] = "own_apply_pending",
 };
 
 static const char *const obmf_ev_names[OBMF_EV_NR] = {
@@ -534,6 +734,7 @@ static const char *const obmf_ev_names[OBMF_EV_NR] = {
 	[OBMF_EV_OUT_STALL] = "out_stalled",
 	[OBMF_EV_IN_CLEAR_HALT] = "in_clear_halt_failed",
 	[OBMF_EV_OUT_CLEAR_HALT] = "out_clear_halt_failed",
+	[OBMF_EV_IN_OVERFLOW] = "in_overflow",
 	[OBMF_EV_NO_RESPONSE] = "no_response",
 	[OBMF_EV_DEVICE_ERROR] = "device_error",
 	[OBMF_EV_BAD_RESPONSE] = "bad_response",
@@ -545,10 +746,25 @@ static const char *const obmf_ev_names[OBMF_EV_NR] = {
 	[OBMF_EV_ANSWER_NOT_SENT] = "answer_not_sent",
 	[OBMF_EV_CH_HEALTH] = "channel_health",
 	[OBMF_EV_QUEUE_FULL] = "device_request_queue_full",
+	[OBMF_EV_DREQ_TOO_LARGE] = "device_request_too_large",
+	[OBMF_EV_CH_HELD] = "channel_held",
+	[OBMF_EV_CH_RESET] = "channel_reset",
+	[OBMF_EV_CH_RESET_FAILED] = "channel_reset_failed",
+	[OBMF_EV_MMIO_NO_HEAD] = "mmio_no_head",
+	[OBMF_EV_EARLY_UNANSWERED] = "early_unanswered",
 	[OBMF_EV_TX_DROPPED] = "tx_dropped",
 	[OBMF_EV_GPIO_SET] = "gpio_set_failed",
 	[OBMF_EV_GPIO_IRQ] = "gpio_irq_config_failed",
 	[OBMF_EV_GPIO_IRQ_UNUSED] = "gpio_irq_unused",
+	[OBMF_EV_MEMDEV_REFUSED] = "memdev_refused",
+	[OBMF_EV_MEMDEV_NOT_READY] = "memdev_not_ready",
+	[OBMF_EV_SWITCH_FAILED] = "switch_failed",
+	[OBMF_EV_MEMDEV_NO_IMAGE] = "memdev_no_image",
+	[OBMF_EV_I2C_SCL_HELD] = "i2c_scl_held",
+	[OBMF_EV_I2C_DEVICE_RECOVERS] = "i2c_device_recovers",
+	[OBMF_EV_I2C_RECOVERED] = "i2c_recovered",
+	[OBMF_EV_I2C_RECOVERY_FAILED] = "i2c_recovery_failed",
+	[OBMF_EV_I2C_RECOVERY_NO_RESULT] = "i2c_recovery_no_result",
 };
 
 static int obmf_counter_get(void *data, u64 *val)

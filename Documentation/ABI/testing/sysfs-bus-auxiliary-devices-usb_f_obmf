@@ -1,0 +1,20 @@
+What:		/sys/bus/auxiliary/devices/usb_f_obmf.memdev.I/name
+Date:		November 2026
+Description:
+		(RO) The CHANNEL_NAME (OCP OBMF-ICP 1.0.0, Table 65) of the
+		memory device channel this device serves, as written to the
+		channel's channel_name in configfs
+		(configfs-usb-gadget-obmf); empty for a channel with no name.
+		The device exists while the USB host has the channel
+		enabled, a new one for each time it enables it; I is a
+		number of its own, which a channel's next device does not
+		take while this one is still held. Its read-only MTD device
+		is named after the channel, so a udev rule finds a channel
+		by ATTRS{name}.
+
+What:		/sys/bus/auxiliary/devices/usb_f_obmf.memdev.I/channel
+Date:		November 2026
+Description:
+		(RO) The CHANNEL_NUMBER (Table 65) of the channel this
+		device serves, 1 to 16: the number of its configfs
+		directory memdev.N.

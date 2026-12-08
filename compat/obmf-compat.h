@@ -3,11 +3,35 @@
  * Out-of-tree build only: what the code needs from kernels older than
  * the one it is written for (v7.3). Not part of the upstream code; Kbuild
  * includes it ahead of every source file. Each fallback is the v7.3
- * definition, used only where the target kernel lacks it.
+ * definition, used only where the target kernel lacks it. It also sets
+ * the two register layout options from Kbuild's OBMF_LAYOUT_1_0_0.
  */
 
 #ifndef __OBMF_COMPAT_H
 #define __OBMF_COMPAT_H
+
+/*
+ * The register layout of the host (CONFIG_USB_OBMF_LAYOUT_1_0_0) and of
+ * the gadget function (CONFIG_USB_F_OBMF_LAYOUT_1_0_0) is the one Kbuild
+ * passes as OBMF_KBUILD_LAYOUT_1_0_0, 1 or 0, from OBMF_LAYOUT_1_0_0. A
+ * kernel with these drivers in its tree may set either option in its
+ * autoconf.h, which kbuild includes before this file
+ * (include/linux/kconfig.h:5, Makefile:592 @ v7.3-rc6), and a -U on the
+ * command line cannot undo it: GCC handles -D and -U before any -include.
+ * So both options are undefined here and defined again from Kbuild's
+ * value, before any source tests them: an out-of-tree build has the
+ * layout its make command names, whatever the kernel's configuration
+ * says. Without OBMF_KBUILD_LAYOUT_1_0_0, in a kernel tree that
+ * includes this file, the options stay the kernel's.
+ */
+#ifdef OBMF_KBUILD_LAYOUT_1_0_0
+#undef CONFIG_USB_OBMF_LAYOUT_1_0_0
+#undef CONFIG_USB_F_OBMF_LAYOUT_1_0_0
+#if OBMF_KBUILD_LAYOUT_1_0_0
+#define CONFIG_USB_OBMF_LAYOUT_1_0_0 1
+#define CONFIG_USB_F_OBMF_LAYOUT_1_0_0 1
+#endif
+#endif
 
 #include <linux/cleanup.h>
 #include <linux/export.h>
@@ -165,6 +189,18 @@ static inline void tty_port_tty_vhangup(struct tty_port *port)
  */
 #ifdef OBMF_KBUILD_SPI_DRIVER_OVERRIDE
 #define OBMF_COMPAT_SPI_DRIVER_OVERRIDE
+#endif
+
+/*
+ * OBMF_COMPAT_CONFIGFS_OPS_NONCONST: a config_item_type points to its
+ * item and group operations const (include/linux/configfs.h:67-68 @
+ * v7.3, from v6.19) and non-const before (:67-68 @ v6.18.34, @ v6.12).
+ * Kbuild passes
+ * OBMF_KBUILD_CONFIGFS_OPS_NONCONST when the target's configfs.h has
+ * the non-const form.
+ */
+#ifdef OBMF_KBUILD_CONFIGFS_OPS_NONCONST
+#define OBMF_COMPAT_CONFIGFS_OPS_NONCONST
 #endif
 
 #endif /* __OBMF_COMPAT_H */

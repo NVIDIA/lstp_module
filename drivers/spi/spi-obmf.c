@@ -130,8 +130,8 @@ static int obmf_spi_request(struct obmf_spi *s, u8 cmd, const void *tx,
  * the SPI core's own release cannot reach. One write without data that
  * only de-asserts frees it; the failed command is never sent again, as it
  * may have reached the device. If this fails too, the next message's
- * first request asserts the chip select afresh. -ENODEV: nothing was
- * sent, as the device is gone, which the core has reported.
+ * first request asserts the chip select afresh. -ENODEV, -ESHUTDOWN:
+ * the device is gone, which the core has reported.
  */
 static void obmf_spi_release(struct obmf_spi *s, struct spi_device *spi)
 {
@@ -140,7 +140,7 @@ static void obmf_spi_release(struct obmf_spi *s, struct spi_device *spi)
 	int ret;
 
 	ret = obmf_spi_request(s, cmd, NULL, NULL, 0);
-	if (ret && ret != -ENODEV)
+	if (ret && ret != -ENODEV && ret != -ESHUTDOWN)
 		dev_warn_ratelimited(&spi->dev,
 				     "chip select %u not released: %pe\n",
 				     spi_get_chipselect(spi, 0), ERR_PTR(ret));
@@ -176,8 +176,11 @@ static int obmf_spi_transfer_one(struct spi_controller *ctlr,
 
 	ret = obmf_spi_request(s, cmd, xfer->tx_buf, xfer->rx_buf, xfer->len);
 	s->cs_held = !ret && !(cmd & OBMF_SPI_DEASSERT);
-	/* -ENODEV: the device is gone or stopping, nothing can be sent */
-	if (ret && ret != -ENODEV)
+	/*
+	 * -ENODEV, -ESHUTDOWN: the device is gone or stopping, before or
+	 * during the request; nothing can be sent
+	 */
+	if (ret && ret != -ENODEV && ret != -ESHUTDOWN)
 		obmf_spi_release(s, spi);
 	return ret;
 }
@@ -470,9 +473,22 @@ static int obmf_spi_probe(struct auxiliary_device *adev,
 	return devm_obmf_publish(fdev, NULL);
 }
 
+/*
+ * When the controller's queue does not stop in time, the SPI core fails
+ * the suspend but leaves the controller marked suspended, and a device
+ * whose suspend failed is not resumed: clear the mark here. The queue
+ * never stopped, so the core's restart is refused and nothing else
+ * changes.
+ */
 static int obmf_spi_suspend(struct device *dev)
 {
-	return spi_controller_suspend(dev_get_drvdata(dev));
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	int ret;
+
+	ret = spi_controller_suspend(ctlr);
+	if (ret)
+		spi_controller_resume(ctlr);
+	return ret;
 }
 
 static int obmf_spi_resume(struct device *dev)

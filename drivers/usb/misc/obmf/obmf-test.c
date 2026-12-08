@@ -23,7 +23,9 @@
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/irq.h>
+#include <linux/jhash.h>
 #include <linux/jiffies.h>
+#include <linux/kernfs.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
 #include <linux/moduleparam.h>
@@ -58,12 +60,82 @@
 #define FAKE_SHORT_READ 0
 #define FAKE_SHORT_WRITE 1
 
-/* OBMF-ICP 1.0.0, 5.15, Tables 64 and 65 */
+/* OBMF-ICP 1.0.0, 5.15, Tables 64 and 65: the same in either layout */
 #define FAKE_CH0_DEVICE_ID 0x04
 #define FAKE_CH0_NUM 0x26
-#define FAKE_CH0_OFFSETS 0x2c
-#define FAKE_CH_CONTROL 0x14
-#define FAKE_CH_HDR_LEN 0x20
+#define FAKE_CH_ROLE 0x12
+
+/*
+ * The fake's registers from CONFIG_STATUS and CHANNEL_STATUS on, where
+ * the build's layout has them, so that every case runs on it; the rows
+ * of obmf_test_layout_*() check that layout against the text
+ */
+#define FAKE_CH0_OFFSETS OBMF_CH0_TABLE
+#define FAKE_CH_STATUS OBMF_CH_STATUS
+#define FAKE_CH_CONTROL OBMF_CH_CONTROL
+#define FAKE_CH_SPEC_STATUS OBMF_CH_SPECIFIC_STATUS
+#define FAKE_CH_SPEC_CONTROL OBMF_CH_SPECIFIC_CONTROL
+#define FAKE_CH_MAX_REQ OBMF_CH_MAX_REQUEST
+#define FAKE_CH_MAX_RESP OBMF_CH_MAX_RESPONSE
+#define FAKE_CH_CONFIG_SIZE OBMF_CH_CONFIG_SIZE
+#define FAKE_CH_HDR_LEN OBMF_CH_HDR_LEN
+
+/*
+ * What a payload limit counts beyond the payload in the build's layout,
+ * written here for the cases that check a limit, never taken from the
+ * driver: 4 in the 1.0.0 layout, whose limits are read as counting the
+ * 4-byte message header (Table 3), which the 1.0.0 text does not say
+ * (OBMF-ICP 1.0.0, 5.15, Table 65: "the maximum size of a Request"); 0 in
+ * Errata 1 (3 Dec 2026), Issue 7: "The 4-byte OBMF-ICP Message header (Table 3)
+ * is not included"
+ */
+#if IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0)
+#define FAKE_LIMIT_HDR 4
+#else
+#define FAKE_LIMIT_HDR 0
+#endif
+
+/* The layout word of the bind line, and the line's start before the list */
+#if IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0)
+#define FAKE_LAYOUT " (layout 1.0.0)"
+#else
+#define FAKE_LAYOUT " (layout errata1)"
+#endif
+#define INFO_DEV(name) "OBMF-ICP 1.0 device '" name "'" FAKE_LAYOUT
+
+/*
+ * The low byte of the CHANNEL_CONTROL write that switches a channel on,
+ * and off; and what the register reads once the device took a switch on
+ * or a reset written with CHANNEL_ENABLE, and on a channel the fake's
+ * layout gives on (fake_layout()): in the 1.0.0 layout
+ * CHANNEL_ENABLE is a level; in Errata 1 (3 Dec 2026) it is a latch an apply
+ * takes (Issue 7, Table 65), so the switch is an apply, and the register reads
+ * 0 once it is done
+ */
+#if IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0)
+#define FAKE_SW_ON OBMF_CH_CONTROL_ENABLE
+#define FAKE_SW_OFF 0
+#define FAKE_CTL_TAKEN OBMF_CH_CONTROL_ENABLE
+#else
+#define FAKE_SW_ON (OBMF_CH_CONTROL_ENABLE | OBMF_CH_CONTROL_APPLY)
+#define FAKE_SW_OFF OBMF_CH_CONTROL_APPLY
+#define FAKE_CTL_TAKEN 0
+#endif
+
+/*
+ * The low byte of the channel reset's write when the host keeps the
+ * channel on, and the switch-ons that follow it: in the 1.0.0 layout the
+ * reset carries CHANNEL_ENABLE and nothing follows; in Errata 1 (3 Dec 2026)
+ * the reset is written alone (it clears the latch, Issue 7, Table 65) and the
+ * channel is switched on again after it
+ */
+#if IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0)
+#define FAKE_RESET_ON (OBMF_CH_CONTROL_RESET | OBMF_CH_CONTROL_ENABLE)
+#define FAKE_RESWITCH 0
+#else
+#define FAKE_RESET_ON OBMF_CH_CONTROL_RESET
+#define FAKE_RESWITCH 1
+#endif
 #define FAKE_FIRST_CH 0x100
 
 /* OBMF-ICP 1.0.0, 5.4.1, Table 18 */
@@ -80,6 +152,7 @@ enum fake_ev {
 	FAKE_RESUME,
 	FAKE_SEND,
 	FAKE_RX,
+	FAKE_STOP_RX,
 };
 
 /* One logged event; for messages the first FAKE_KEEP bytes */
@@ -175,6 +248,15 @@ struct obmf_fake {
 	/* sends per channel number, the message's first byte */
 	unsigned int ch_sends[U8_MAX + 1];
 	unsigned int quiesced_sends;
+	/*
+	 * sendlog: hashes of every action of the host on the transport, in
+	 * the log or not, and of each channel's sends
+	 */
+	u32 sl_hash;
+	unsigned int sl_n;
+	unsigned int sl_unlogged;
+	u32 sl_ch_hash[U8_MAX + 1];
+	unsigned int sl_ch_n[U8_MAX + 1];
 	bool stopped;
 	bool quiesced;
 	int resume_ret;
@@ -206,10 +288,23 @@ struct obmf_fake {
 	u8 *mem;
 	size_t mem_len;
 	u32 hi_base;
+	/* channel 0 answered with the head of Table 5 (the default) */
 	bool head;
+	/*
+	 * a device held to the least it must take: a read whose response
+	 * payload, the head included, is over 64 bytes or whose response is
+	 * over the read transfer size is refused as a size it does not
+	 * support, and counted
+	 */
+	bool ch0_least;
+	unsigned int ch0_refused;
 	unsigned int reads;
 	unsigned int hdr_reads;
 	int read_ret;
+	/* the read numbered read_fail_at fails read_fail_ret, counted */
+	unsigned int read_fail_at;
+	int read_fail_ret;
+	unsigned int read_failed;
 	unsigned int drop_read;
 	/* the read answered with the timeout status */
 	unsigned int status_read;
@@ -218,9 +313,82 @@ struct obmf_fake {
 	unsigned int bump_to;
 	bool stale_first;
 	bool stale_hdr;
+	/*
+	 * a channel 0 answer an earlier binding left on the device, sent
+	 * this long after the start (0: none), and a second one at stray2_ms
+	 */
+	unsigned int stray_ms;
+	unsigned int stray2_ms;
+	/* a serial write on channel 2 sent this long after the start (0: none) */
+	unsigned int stray_dreq_ms;
+	/* the read answered this long after it was sent, past its wait */
+	unsigned int late_read;
+	unsigned int late_ms;
 	unsigned int ch0_delay_ms;
+	/* what a channel 0 write's send returns, the write logged and lost */
+	int ch0_write_ret;
+	/* what a channel 0 write's send returns, the write taken: no answer */
+	int ch0_taken_ret;
+	/* a channel 0 write taken and sent, its answer lost on the way */
+	bool ch0_lost;
+	/* channel 0 writes while watch_ch is published, and while not */
+	struct obmf_channel *watch_ch;
+	unsigned int watch_pub;
+	unsigned int watch_unpub;
 	unsigned int fatal_hdr;
 	bool fatal_armed;
+	/*
+	 * CHANNEL_RESET of channel chreset_nr, as a device takes it: counted,
+	 * RESET_DONE set (unless chreset_never) and cleared when read;
+	 * chreset_stale, a request of that channel the device sent before
+	 * the reset, reaches the host before the write's answer
+	 */
+	int chreset_nr;
+	bool chreset_never;
+	/*
+	 * Errata 1 (3 Dec 2026): what the reset reapplies, "from its persistent
+	 * values (or default values ...)": CHANNEL_ENABLED rs_on (our
+	 * gadget: off); RUNTIME_CONFIG_SUPPORTED kept (rs_runtime 0), set
+	 * (1) or cleared (-1); rs_hold, a reset that never completes, its
+	 * CHANNEL_RESET read 1 until the case clears it; rs_ignore_off, a
+	 * device that ignores a reset of a disabled channel, no RESET_DONE
+	 */
+	bool rs_on;
+	int rs_runtime;
+	bool rs_hold;
+	bool rs_ignore_off;
+	/*
+	 * Errata 1 (fake_apply()): applies taken; an apply refused, as a
+	 * device refuses a configuration (CHANNEL_ENABLED unchanged); an
+	 * apply done only after apply_late reads of its CHANNEL_CONTROL
+	 * (UINT_MAX: never), the channel late_nr, late_left reads to go;
+	 * a write of that register meanwhile keeps it in progress and
+	 * starts no second one
+	 */
+	unsigned int applies;
+	bool apply_refuse;
+	unsigned int apply_late;
+	int late_nr;
+	unsigned int late_left;
+	/*
+	 * An image at a layout's literal offsets (lay_image()): the table,
+	 * CHANNEL_STATUS and CHANNEL_CONTROL the fake reads are there, and it
+	 * takes a CHANNEL_RESET only with CHANNEL_ENABLE in the same write
+	 */
+	bool lay;
+	u8 lay_table, lay_status, lay_control;
+	/* the CHANNEL_RESET write refused with this status, not taken */
+	u8 chreset_status;
+	/* every channel 0 write refused with this status, not taken */
+	u8 ch0_write_status;
+	unsigned int chresets;
+	/*
+	 * Called for each channel 0 write the fake took, with its first
+	 * byte, and each read, before the answer; in the sender's thread
+	 */
+	void (*ch0_hook)(struct obmf_fake *f, bool write, u32 addr, u8 val);
+	u8 chreset_stale[8];
+	size_t chreset_stale_len;
 
 	/* a message the quiesce operation delivers before it returns */
 	u8 q_msg[16];
@@ -248,6 +416,11 @@ struct obmf_fake {
 	 */
 	atomic_t sends_after_stop;
 	bool late_send_ok;
+	/*
+	 * chan() gives no channel the buffers a driver's enable would;
+	 * test_fn_publish() still does
+	 */
+	bool lazy;
 	long stop_events[OBMF_EV_NR];
 
 	/*
@@ -265,6 +438,8 @@ struct obmf_fake {
 	bool release_hold;
 	struct completion release_entered;
 	struct completion release_go;
+	/* what the transport's start returns */
+	int start_ret;
 
 	struct hrtimer fatal_timer;
 	int fatal_err;
@@ -288,7 +463,7 @@ static long ev_cnt(struct obmf_core *core, enum obmf_event ev)
 }
 
 #define TEST_LOG_LINES 32
-#define TEST_LOG_LINE 160
+#define TEST_LOG_LINE 256
 
 /*
  * The kernel log lines of one device in the running case, as the console
@@ -426,7 +601,10 @@ static int test_log_wait(struct kunit *test, struct test_log *log,
 	return test_log_lines(test, log, text);
 }
 
-/* Records of @ch held by queued, delivered or kept device requests */
+/*
+ * Records of @ch held by queued, delivered or kept device requests; a
+ * channel without its buffers has no reserve to take from
+ */
 static int dreq_out(struct obmf_channel *ch)
 {
 	int i, n;
@@ -434,9 +612,47 @@ static int dreq_out(struct obmf_channel *ch)
 	guard(spinlock_irqsave)
 		(&ch->dreq_lock);
 	n = ch->queued;
-	for (i = 0; i < OBMF_DREQ_RESERVE; i++)
+	for (i = 0; ch->has_bufs && i < OBMF_DREQ_RESERVE; i++)
 		n += !ch->reserve[i];
 	return n;
+}
+
+/*
+ * sendlog=1: each fake hashes what the host does on its transport, in
+ * order: every send's length and bytes, and every start, stop, quiesce,
+ * resume and receive stop; and, per channel, that channel's sends. The
+ * fake's own replies are left out, and so are the times and the send
+ * timeouts. At the end of its case, after its unbind, the fake logs the
+ * hashes with their counts, so runs of two builds can be compared case
+ * by case: a send added, dropped, changed or moved changes them, past the
+ * end of the log and where a case stops the log too. sendlog=2 logs each
+ * record of the log as well. The other suites' fakes hash the same way
+ * (obmf-kunit.h).
+ */
+unsigned int obmf_test_sendlog;
+module_param_named(sendlog, obmf_test_sendlog, uint, 0400);
+MODULE_PARM_DESC(sendlog,
+		 "log the host's actions per fake: 1 hashes, 2 records too");
+
+static u32 fake_sendlog_hash(enum fake_ev ev, const u8 *msg, size_t len, u32 h)
+{
+	h = jhash_2words(ev, len, h);
+	return msg && len ? jhash(msg, len, h) : h;
+}
+
+/* Under the fake's lock */
+static void fake_sendlog_add(struct obmf_fake *f, enum fake_ev ev,
+			     const u8 *msg, size_t len)
+{
+	f->sl_hash = fake_sendlog_hash(ev, msg, len, f->sl_hash);
+	f->sl_n++;
+	if (f->nolog || f->nlog == FAKE_LOG_LEN)
+		f->sl_unlogged++;
+	if (ev != FAKE_SEND)
+		return;
+	f->sl_ch_hash[*msg] =
+		fake_sendlog_hash(ev, msg, len, f->sl_ch_hash[*msg]);
+	f->sl_ch_n[*msg]++;
 }
 
 static void fake_log(struct obmf_fake *f, enum fake_ev ev, const u8 *msg,
@@ -451,6 +667,8 @@ static void fake_log(struct obmf_fake *f, enum fake_ev ev, const u8 *msg,
 			if (f->quiesced)
 				f->quiesced_sends++;
 		}
+		if (obmf_test_sendlog && ev != FAKE_RX)
+			fake_sendlog_add(f, ev, msg, len);
 		if (!f->nolog && f->nlog < FAKE_LOG_LEN) {
 			r = &f->log[f->nlog++];
 			r->ev = ev;
@@ -497,6 +715,29 @@ static int fake_count(struct obmf_fake *f, enum fake_ev ev, int ch, int answer)
 	while ((i = fake_find(f, i + 1, ev, ch, answer)) >= 0)
 		n++;
 	return n;
+}
+
+/* The channel 0 writes sent */
+static int ch0_writes(struct obmf_fake *f)
+{
+	int i = -1, n = 0;
+
+	while ((i = fake_find(f, i + 1, FAKE_SEND, 0, 0)) >= 0)
+		n += f->log[i].msg[4] == FAKE_SHORT_WRITE;
+	return n;
+}
+
+/* The first byte of channel 0 write @k (from 0), U8_MAX if none */
+static u8 ch0_write_byte(struct obmf_fake *f, int k)
+{
+	int i = -1;
+
+	while ((i = fake_find(f, i + 1, FAKE_SEND, 0, 0)) >= 0) {
+		if (f->log[i].msg[4] != FAKE_SHORT_WRITE || k--)
+			continue;
+		return f->log[i].msg[10];
+	}
+	return U8_MAX;
 }
 
 static unsigned int fake_nlog(struct obmf_fake *f)
@@ -625,17 +866,206 @@ static void fake_inject(struct obmf_fake *f, u8 ch, u8 status, const u8 *data,
 	fake_rx(f, msg, fake_msg(msg, ch, status, data, len));
 }
 
+static u32 fake_ch_off(struct obmf_fake *f, int nr);
+
+/* Channel @nr's CHANNEL_STATUS and CHANNEL_CONTROL; under the fake's lock */
+static u8 *fake_st(struct obmf_fake *f, int nr)
+{
+	return f->mem + fake_ch_off(f, nr) +
+	       (f->lay ? f->lay_status : FAKE_CH_STATUS);
+}
+
+static u8 *fake_ctl(struct obmf_fake *f, int nr)
+{
+	return f->mem + fake_ch_off(f, nr) +
+	       (f->lay ? f->lay_control : FAKE_CH_CONTROL);
+}
+
+/* Errata 1: CHANNEL_STATUS bits set and cleared; under the fake's lock */
+static void fake_st_bits(struct obmf_fake *f, int nr, u16 set, u16 clear)
+{
+	u8 *p = fake_st(f, nr);
+
+	put_unaligned_le16((get_unaligned_le16(p) & ~clear) | set, p);
+}
+
+/* Errata 1 (3 Dec 2026), Issue 7: CHANNEL_ENABLED; under the fake's lock */
+static void fake_set_enabled(struct obmf_fake *f, int nr, bool on)
+{
+	fake_st_bits(f, nr, on ? OBMF_CH_STATUS_ENABLED : 0,
+		     on ? 0 : OBMF_CH_STATUS_ENABLED);
+}
+
+/* Errata 1, Issue 7: whether channel @nr is on; under the fake's lock */
+static bool fake_enabled(struct obmf_fake *f, int nr)
+{
+	return get_unaligned_le16(fake_st(f, nr)) & OBMF_CH_STATUS_ENABLED;
+}
+
+/*
+ * The channel whose CHANNEL_CONTROL a channel 0 access of @n bytes at
+ * @addr covers, 0 for none; under the fake's lock
+ */
+static int fake_ctl_nr(struct obmf_fake *f, u32 addr, size_t n)
+{
+	u32 table = f->lay ? f->lay_table : FAKE_CH0_OFFSETS, ctl;
+	int nr;
+
+	for (nr = 1; nr <= f->mem[FAKE_CH0_NUM]; nr++) {
+		if (table + 4 * nr > f->mem_len || !fake_ch_off(f, nr))
+			continue;
+		ctl = fake_ch_off(f, nr) +
+		      (f->lay ? f->lay_control : FAKE_CH_CONTROL);
+		if (addr <= ctl && ctl < addr + n)
+			return nr;
+	}
+	return 0;
+}
+
+/*
+ * Errata 1 (3 Dec 2026), Issue 7, Table 65: an apply of channel @nr. "The apply
+ * uses the values of CHANNEL_ENABLE and RUNTIME_CONFIG_DISABLE that are
+ * set when this bit is written"; CHANNEL_ENABLED is "Updated when a
+ * configuration is applied"; the latches are "self-clearing after
+ * apply"; with RUNTIME_CONFIG_SUPPORTED 0 "apply requests for that
+ * channel are ignored" (5.15, runtime step 2a). Issue 6: an apply takes
+ * MANUF_PERSIST_ON_APPLY on a device that can lock its configuration.
+ * Under the fake's lock.
+ */
+static void fake_apply(struct obmf_fake *f, int nr)
+{
+	u8 *c = fake_ctl(f, nr), *ccp = f->mem + OBMF_CH0_CONFIG_CONTROL;
+	u16 st = get_unaligned_le16(fake_st(f, nr));
+	u16 cs = get_unaligned_le16(f->mem + OBMF_CH0_CONFIG_STATUS);
+	u16 cc = get_unaligned_le16(ccp);
+
+	if (st & OBMF_CH_STATUS_RUNTIME_SUPPORTED && !f->apply_refuse) {
+		fake_set_enabled(f, nr, *c & OBMF_CH_CONTROL_ENABLE);
+		f->applies++;
+		if (cs & OBMF_CH0_STATUS_LOCK_SUPPORTED)
+			cc &= ~OBMF_CH0_CONTROL_PERSIST_ON_APPLY;
+		put_unaligned_le16(cc, ccp);
+	}
+	*c &= ~(OBMF_CH_CONTROL_ENABLE | OBMF_CH_CONTROL_APPLY |
+		OBMF_CH_CONTROL_RUNTIME_DISABLE);
+}
+
+/* An Errata 1 write of @len bytes at @addr, after the fake stored it */
+static void fake_apply_write(struct obmf_fake *f, u32 addr, size_t len)
+{
+	int nr;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		return;
+	guard(spinlock_irqsave)(&f->lock);
+	nr = fake_ctl_nr(f, addr, len);
+	/* A write does not end an apply in progress: it reads 1 until done */
+	if (nr && nr == f->late_nr) {
+		*fake_ctl(f, nr) |= OBMF_CH_CONTROL_APPLY;
+		return;
+	}
+	if (!nr || !(*fake_ctl(f, nr) & OBMF_CH_CONTROL_APPLY))
+		return;
+	if (f->apply_late) {
+		f->late_nr = nr;
+		f->late_left = f->apply_late;
+		return;
+	}
+	fake_apply(f, nr);
+}
+
+/*
+ * A read of @n bytes at @addr: a late apply is done once its
+ * CHANNEL_CONTROL was read apply_late times; under the fake's lock
+ */
+static void fake_apply_read(struct obmf_fake *f, u32 addr, size_t n)
+{
+	if (!f->late_nr || fake_ctl_nr(f, addr, n) != f->late_nr)
+		return;
+	if (f->late_left == UINT_MAX)
+		return;
+	if (f->late_left) {
+		f->late_left--;
+		return;
+	}
+	fake_apply(f, f->late_nr);
+	f->late_nr = 0;
+}
+
+/* A channel 0 write of @len bytes at @addr, after the fake stored it */
+static void fake_chreset_write(struct obmf_fake *f, u32 addr, size_t len)
+{
+	bool v100 = IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+	u16 rt = OBMF_CH_STATUS_RUNTIME_SUPPORTED;
+	int nr = READ_ONCE(f->chreset_nr);
+	u32 ctl;
+	u8 *p;
+
+	if (!nr || !len)
+		return;
+	ctl = fake_ch_off(f, nr) + (f->lay ? f->lay_control : FAKE_CH_CONTROL);
+	p = f->mem + ctl;
+	if (addr != ctl || !(*p & OBMF_CH_CONTROL_RESET) ||
+	    (f->lay && v100 && !(*p & OBMF_CH_CONTROL_ENABLE)))
+		return;
+	scoped_guard(spinlock_irqsave, &f->lock) {
+		if (!v100 && f->rs_ignore_off && !fake_enabled(f, nr)) {
+			*p &= ~OBMF_CH_CONTROL_RESET;
+			return;
+		}
+		f->chresets++;
+		if (!v100 && f->rs_hold)
+			return;
+		*p &= ~OBMF_CH_CONTROL_RESET;
+		/*
+		 * Errata 1 (3 Dec 2026): the reset clears the latches and
+		 * reapplies the persistent or default configuration, whatever
+		 * the write's CHANNEL_ENABLE
+		 */
+		if (!v100) {
+			fake_set_enabled(f, nr, f->rs_on);
+			fake_st_bits(f, nr, f->rs_runtime > 0 ? rt : 0,
+				     f->rs_runtime < 0 ? rt : 0);
+			*p &= ~(OBMF_CH_CONTROL_ENABLE |
+				OBMF_CH_CONTROL_LOCK_REQ |
+				OBMF_CH_CONTROL_RUNTIME_DISABLE);
+		}
+		if (!f->chreset_never)
+			f->mem[fake_ch_off(f, nr) +
+			       (f->lay ? f->lay_status : FAKE_CH_STATUS)] |=
+				OBMF_CH_STATUS_RESET_DONE;
+	}
+	if (f->chreset_stale_len)
+		fake_inject(f, nr, 0, f->chreset_stale, f->chreset_stale_len);
+}
+
+/* RESET_DONE is cleared when read */
+static void fake_chreset_read(struct obmf_fake *f, u32 addr, size_t n)
+{
+	int nr = READ_ONCE(f->chreset_nr);
+	u32 st;
+
+	if (!nr)
+		return;
+	st = fake_ch_off(f, nr) + (f->lay ? f->lay_status : FAKE_CH_STATUS);
+	if (addr <= st && st < addr + n)
+		f->mem[st] &= ~OBMF_CH_STATUS_RESET_DONE;
+}
+
 static int fake_ch0(struct obmf_fake *f, const u8 *msg, size_t len)
 {
 	static const u8 stale[10] = { 0xee, 0xee, 0xee, 0xee, 0xee,
 				      0xee, 0xee, 0xee, 0xee, 0xee };
+	static const u8 whead[2] = { FAKE_SHORT_WRITE, 0 };
 	const u8 *p = msg + OBMF_HDR_LEN;
 	size_t plen = len - OBMF_HDR_LEN, n, dlen;
 	unsigned int idx, hidx = 0;
+	bool over;
 	u8 out[OBMF_HDR_LEN + 2 + 64];
 	u8 *body = out + OBMF_HDR_LEN;
 	u32 addr;
 	bool hdr;
+	u8 st;
 
 	/*
 	 * Called from the core's thread, which a failed assertion must not
@@ -653,14 +1083,46 @@ static int fake_ch0(struct obmf_fake *f, const u8 *msg, size_t len)
 		addr = f->mem_len - (u32)-addr;
 
 	if (p[0] == FAKE_SHORT_WRITE) {
+		if (READ_ONCE(f->ch0_write_ret))
+			return READ_ONCE(f->ch0_write_ret);
+		st = READ_ONCE(f->ch0_write_status);
+		if (st) {
+			fake_deliver(f, FAKE_INLINE, 0, out,
+				     fake_msg(out, 0, OBMF_HDR_RQRESP | st,
+					      NULL, 0));
+			return 0;
+		}
 		dlen = plen - 6;
+		if (f->chreset_status && f->chreset_nr && dlen &&
+		    addr == fake_ch_off(f, f->chreset_nr) + FAKE_CH_CONTROL &&
+		    p[6] & OBMF_CH_CONTROL_RESET) {
+			fake_deliver(f, FAKE_INLINE, 0, out,
+				     fake_msg(out, 0,
+					      OBMF_HDR_RQRESP |
+						      f->chreset_status,
+					      NULL, 0));
+			return 0;
+		}
 		scoped_guard(spinlock_irqsave, &f->lock) {
 			if (addr + dlen <= f->mem_len)
 				memcpy(f->mem + addr, p + 6, dlen);
 		}
+		if (f->ch0_hook && dlen)
+			f->ch0_hook(f, true, addr, p[6]);
+		fake_chreset_write(f, addr, dlen);
+		fake_apply_write(f, addr, dlen);
+		if (READ_ONCE(f->ch0_taken_ret))
+			return READ_ONCE(f->ch0_taken_ret);
+		if (READ_ONCE(f->ch0_lost))
+			return 0;
+		if (f->watch_ch && READ_ONCE(f->watch_ch->publisher))
+			f->watch_pub++;
+		else if (f->watch_ch)
+			f->watch_unpub++;
 		fake_deliver(f, f->ch0_delay_ms ? FAKE_WORK : FAKE_INLINE,
 			     f->ch0_delay_ms, out,
-			     fake_msg(out, 0, OBMF_HDR_RQRESP, NULL, 0));
+			     fake_msg(out, 0, OBMF_HDR_RQRESP, whead,
+				      f->head ? sizeof(whead) : 0));
 		return 0;
 	}
 
@@ -670,6 +1132,8 @@ static int fake_ch0(struct obmf_fake *f, const u8 *msg, size_t len)
 	}
 	n = get_unaligned_le16(p + 6);
 	hdr = !addr;
+	if (f->ch0_hook)
+		f->ch0_hook(f, false, addr, 0);
 	scoped_guard(spinlock_irqsave, &f->lock) {
 		idx = ++f->reads;
 		if (hdr)
@@ -681,6 +1145,10 @@ static int fake_ch0(struct obmf_fake *f, const u8 *msg, size_t len)
 	}
 	if (idx == 1 && f->read_ret)
 		return f->read_ret;
+	if (idx == READ_ONCE(f->read_fail_at)) {
+		WRITE_ONCE(f->read_failed, f->read_failed + 1);
+		return f->read_fail_ret;
+	}
 	if (idx == f->drop_read || (hdr && f->drop_hdr))
 		return 0;
 	if (idx == f->status_read) {
@@ -694,6 +1162,17 @@ static int fake_ch0(struct obmf_fake *f, const u8 *msg, size_t len)
 		fake_rx(f, out,
 			fake_msg(out, 0, OBMF_HDR_RQRESP, stale,
 				 sizeof(stale)));
+	dlen = f->head ? 2 : 0;
+	over = f->ch0_least && (dlen + n > OBMF_CH0_MIN_PAYLOAD ||
+				OBMF_HDR_LEN + dlen + n > f->tp.max_rx_msg);
+	if (over) {
+		f->ch0_refused++;
+		fake_rx(f, out,
+			fake_msg(out, 0,
+				 OBMF_HDR_RQRESP | OBMF_STATUS_SIZE_UNSUPPORTED,
+				 NULL, 0));
+		return 0;
+	}
 	if (n > 64 || addr + n > f->mem_len) {
 		fake_rx(f, out,
 			fake_msg(out, 0, OBMF_HDR_RQRESP | OBMF_STATUS_INVALID,
@@ -707,15 +1186,22 @@ static int fake_ch0(struct obmf_fake *f, const u8 *msg, size_t len)
 		body[1] = 0;
 		dlen = 2;
 	}
-	scoped_guard(spinlock_irqsave, &f->lock)
+	scoped_guard(spinlock_irqsave, &f->lock) {
+		fake_apply_read(f, addr, n);
 		memcpy(body + dlen, f->mem + addr, n);
+		fake_chreset_read(f, addr, n);
+	}
 	out[0] = 0;
 	out[1] = OBMF_HDR_RQRESP;
 	put_unaligned_le16(dlen + n, out + 2);
 	if (hdr && hidx == f->fatal_hdr && f->fatal_armed)
 		obmf_core_fatal(f->core, -EIO);
-	fake_deliver(f, f->ch0_delay_ms ? FAKE_WORK : FAKE_INLINE,
-		     f->ch0_delay_ms, out, OBMF_HDR_LEN + dlen + n);
+	if (idx == f->late_read)
+		fake_deliver(f, FAKE_WORK, f->late_ms, out,
+			     OBMF_HDR_LEN + dlen + n);
+	else
+		fake_deliver(f, f->ch0_delay_ms ? FAKE_WORK : FAKE_INLINE,
+			     f->ch0_delay_ms, out, OBMF_HDR_LEN + dlen + n);
 	if (hdr && hidx == f->fatal_hdr && !f->fatal_armed)
 		obmf_core_fatal(f->core, -EIO);
 	return 0;
@@ -783,9 +1269,26 @@ static struct obmf_fake *to_fake(struct obmf_transport *tp)
 
 static int fake_start(struct obmf_transport *tp)
 {
+	static const u8 stray[10] = { 0xee, 0xee, 0xee, 0xee, 0xee,
+				      0xee, 0xee, 0xee, 0xee, 0xee };
+	static const u8 write[] = { 0x00, 0x02, 0x00, 'o', 'k' };
 	struct obmf_fake *f = to_fake(tp);
+	u8 out[OBMF_HDR_LEN + sizeof(stray)];
 
 	fake_log(f, FAKE_START, NULL, 0, 0);
+	if (f->start_ret)
+		return f->start_ret;
+	if (f->stray_ms)
+		fake_deliver(f, FAKE_WORK, f->stray_ms, out,
+			     fake_msg(out, 0, OBMF_HDR_RQRESP, stray,
+				      sizeof(stray)));
+	if (f->stray2_ms)
+		fake_deliver(f, FAKE_WORK, f->stray2_ms, out,
+			     fake_msg(out, 0, OBMF_HDR_RQRESP, stray,
+				      sizeof(stray)));
+	if (f->stray_dreq_ms)
+		fake_deliver(f, FAKE_WORK, f->stray_dreq_ms, out,
+			     fake_msg(out, 2, 0, write, sizeof(write)));
 	return 0;
 }
 
@@ -944,6 +1447,11 @@ static void fake_release(struct obmf_transport *tp)
 	}
 }
 
+static void fake_stop_rx(struct obmf_transport *tp)
+{
+	fake_log(to_fake(tp), FAKE_STOP_RX, NULL, 0, 0);
+}
+
 static const struct obmf_transport_ops fake_ops = {
 	.start = fake_start,
 	.stop = fake_stop,
@@ -951,6 +1459,7 @@ static const struct obmf_transport_ops fake_ops = {
 	.resume = fake_resume,
 	.send = fake_send,
 	.release = fake_release,
+	.stop_rx = fake_stop_rx,
 };
 
 static enum hrtimer_restart fake_fatal_timer(struct hrtimer *t)
@@ -980,6 +1489,32 @@ static void obmf_test_mutex_destroy(void *lock)
 	mutex_destroy(lock);
 }
 
+static void fake_sendlog(void *data)
+{
+	struct obmf_fake *f = data;
+	unsigned int n = fake_nlog(f), i;
+	const struct fake_rec *r;
+	int c;
+
+	for (i = 0; obmf_test_sendlog > 1 && i < n; i++) {
+		r = &f->log[i];
+		if (r->ev != FAKE_RX)
+			kunit_info(f->test,
+				   "obmf sendlog %u: ev %d len %zu %*phN\n", i,
+				   r->ev, r->len,
+				   (int)min_t(size_t, r->len, 64), r->msg);
+	}
+	/* the case and its fake's actions ended */
+	kunit_info(f->test,
+		   "obmf sendlog: %u acts, %u unlogged, %u sends, hash %08x\n",
+		   f->sl_n, f->sl_unlogged, f->sends, f->sl_hash);
+	for (c = 0; c <= U8_MAX; c++)
+		if (f->sl_ch_n[c])
+			kunit_info(f->test,
+				   "obmf sendlog ch %d: %u sends, hash %08x\n",
+				   c, f->sl_ch_n[c], f->sl_ch_hash[c]);
+}
+
 static atomic_t obmf_test_ids = ATOMIC_INIT(0);
 
 /*
@@ -1006,14 +1541,20 @@ static struct obmf_fake *fake_create(struct kunit *test, size_t max_msg,
 {
 	struct obmf_fake *f;
 	char name[24];
-	int i;
+	int i, ret;
 
 	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	f->test = test;
+	/* first, so it runs after every other action of the fake */
+	if (obmf_test_sendlog) {
+		ret = kunit_add_action_or_reset(test, fake_sendlog, f);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+	}
 	f->mem = kunit_kzalloc(test, FAKE_MEM, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, f->mem);
 	f->mem_len = FAKE_MEM;
+	f->head = true;
 	f->attached = true;
 	spin_lock_init(&f->lock);
 	init_waitqueue_head(&f->wq);
@@ -1066,10 +1607,16 @@ static struct obmf_fake *fake_create(struct kunit *test, size_t max_msg,
 	return f;
 }
 
-/* test_chan.off: the header bits the layout leaves clear */
+/*
+ * test_chan.off: the header bits the layout leaves clear; in
+ * Errata 1 (3 Dec 2026) FAKE_OFF_RUNTIME clears RUNTIME_CONFIG_SUPPORTED, which
+ * is set otherwise
+ */
 #define FAKE_OFF_ENABLE BIT(0)
 #define FAKE_OFF_VALID BIT(1)
+#define FAKE_OFF_RUNTIME BIT(2)
 
+/* @resp_limit: MAX_RESPONSE_PAYLOAD_SIZE when not 0, else @limit too */
 struct test_chan {
 	u8 type;
 	u8 role;
@@ -1077,11 +1624,14 @@ struct test_chan {
 	u16 limit;
 	u8 off;
 	u32 config_len;
+	u16 resp_limit;
 };
 
 static u32 fake_ch_off(struct obmf_fake *f, int nr)
 {
-	return get_unaligned_le32(f->mem + FAKE_CH0_OFFSETS + 4 * (nr - 1));
+	u32 table = f->lay ? f->lay_table : FAKE_CH0_OFFSETS;
+
+	return get_unaligned_le32(f->mem + table + 4 * (nr - 1));
 }
 
 /* An SPI channel's configuration (OBMF-ICP 1.0.0, 5.15.2, Table 84) */
@@ -1120,16 +1670,31 @@ static void fake_layout(struct obmf_fake *f, const struct test_chan *c, int n)
 		h[1] = i + 1;
 		if (c[i].name)
 			memcpy(h + 2, c[i].name, strlen(c[i].name));
-		h[0x12] = c[i].role;
+		h[FAKE_CH_ROLE] = c[i].role;
 		/* HEALTH_STATUS 1 (OK) */
-		h[OBMF_CH_REG_STATUS] = 0x01;
+		h[FAKE_CH_STATUS] = 0x01;
 		if (!(c[i].off & FAKE_OFF_VALID))
-			h[OBMF_CH_REG_STATUS] |= OBMF_CH_STATUS_CONFIG_VALID;
+			h[FAKE_CH_STATUS] |= OBMF_CH_STATUS_CONFIG_VALID;
 		if (!(c[i].off & FAKE_OFF_ENABLE))
 			h[FAKE_CH_CONTROL] = OBMF_CH_CONTROL_ENABLE;
-		put_unaligned_le16(c[i].limit, h + 0x17);
-		put_unaligned_le16(c[i].limit, h + 0x19);
-		put_unaligned_le32(c[i].config_len, h + 0x1c);
+		/*
+		 * Errata 1 (3 Dec 2026), Issue 7: a channel on reads
+		 * CHANNEL_ENABLED, and nothing pending in its CHANNEL_CONTROL,
+		 * as an apply leaves it
+		 */
+		if (!IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0)) {
+			if (!(c[i].off & FAKE_OFF_RUNTIME))
+				h[FAKE_CH_STATUS + 1] |=
+					OBMF_CH_STATUS_RUNTIME_SUPPORTED >> 8;
+			if (!(c[i].off & FAKE_OFF_ENABLE))
+				h[FAKE_CH_STATUS + 1] |=
+					OBMF_CH_STATUS_ENABLED >> 8;
+			h[FAKE_CH_CONTROL] = 0;
+		}
+		put_unaligned_le16(c[i].limit, h + FAKE_CH_MAX_REQ);
+		put_unaligned_le16(c[i].resp_limit ?: c[i].limit,
+				   h + FAKE_CH_MAX_RESP);
+		put_unaligned_le32(c[i].config_len, h + FAKE_CH_CONFIG_SIZE);
 		for (k = 0; k < c[i].config_len; k++)
 			h[FAKE_CH_HDR_LEN + k] = (u8)(i * 7 + k);
 		/* OBMF-ICP 1.0.0, 5.15.2, Table 79: 100 kHz, bus recovery */
@@ -1180,8 +1745,12 @@ static int fake_probe(struct obmf_fake *f)
 {
 	struct kunit *test = f->test;
 
-	/* a bind after an unbind is a new probe, on a transport not stopped */
+	/*
+	 * a bind after an unbind is a new probe, on a transport neither
+	 * stopped nor quiesced (an unplug during a reset leaves it so)
+	 */
 	WRITE_ONCE(f->stopped, false);
+	WRITE_ONCE(f->quiesced, false);
 	f->core = obmf_core_create(&f->tp);
 	KUNIT_ASSERT_NOT_NULL(test, f->core);
 	KUNIT_ASSERT_EQ(test,
@@ -1241,6 +1810,12 @@ static struct obmf_channel *chan(struct obmf_fake *f, int nr)
 	struct obmf_channel *ch = f->core->chans[nr];
 
 	KUNIT_ASSERT_NOT_NULL(f->test, ch);
+	/*
+	 * Once, the buffers the enable of the channel's driver gives, unless
+	 * the fake is lazy; a bound driver's enable gave them already
+	 */
+	if (!f->lazy && !READ_ONCE(ch->bound) && !READ_ONCE(ch->has_bufs))
+		KUNIT_ASSERT_EQ(f->test, obmf_ch_bufs_alloc(ch), 0);
 	return ch;
 }
 
@@ -1364,6 +1939,12 @@ static int call_request(struct test_call *c)
 			       &c->resp_len, c->timeout_ms);
 }
 
+static int call_owed(struct test_call *c)
+{
+	return obmf_ch_owed(c->ch, c->cmd, c->resp, sizeof(c->resp),
+			    &c->resp_len, c->timeout_ms);
+}
+
 static int call_quiesce(struct test_call *c)
 {
 	return obmf_core_quiesce(c->f->core);
@@ -1462,14 +2043,48 @@ static const struct obmf_fdev_ops test_fn_ops = {
 	.failed = test_fn_failed,
 };
 
-/* What devm_obmf_publish() sets, without an auxiliary driver */
+/* What the test driver's channel_reset operation saw and does */
+static struct {
+	int calls;
+	bool in_work;
+	bool dispatch_held;
+	bool on;
+	int err;
+} chop;
+
+static int test_fn_channel_reset(struct obmf_fdev *fdev)
+{
+	struct obmf_channel *ch = fdev->ch;
+	bool sent;
+
+	chop.calls++;
+	chop.in_work = current_work() == &ch->reset_work;
+	chop.dispatch_held = mutex_is_locked(&ch->dispatch_lock);
+	if (chop.err)
+		return chop.err;
+	return obmf_fdev_reset(fdev, chop.on, &sent);
+}
+
+/* A driver that writes its channel's reset itself */
+static const struct obmf_fdev_ops test_fn_reset_ops = {
+	.device_request = test_fn_request,
+	.failed = test_fn_failed,
+	.channel_reset = test_fn_channel_reset,
+};
+
+/*
+ * What devm_obmf_enable() and devm_obmf_publish() set, without an
+ * auxiliary driver
+ */
 static struct obmf_test_fn *test_fn_publish(struct obmf_fake *f,
 					    struct obmf_channel *ch)
 {
 	struct obmf_test_fn *fn = &f->fn;
 
+	KUNIT_ASSERT_EQ(f->test, obmf_ch_bufs_alloc(ch), 0);
 	fn->fdev.ch = ch;
 	fn->fdev.info = &ch->info;
+	ch->bound = true;
 	guard(mutex)
 		(&ch->dispatch_lock);
 	ch->ops = &test_fn_ops;
@@ -1573,18 +2188,18 @@ static void obmf_test_request_lengths(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->log[send_index(f, CH_GPIO)].len,
 			OBMF_HDR_LEN + 512);
 
-	/* longer than the caller's buffer */
+	/* longer than the caller's buffer: cut to it */
 	f->dflt.plen = 8;
 	KUNIT_EXPECT_EQ(test,
-			obmf_ch_request(ch, 1, NULL, 0, resp, 4, &rlen, 0),
-			-EPROTO);
-	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_PROTOCOL_ERRORS), 1);
+			obmf_ch_request(ch, 1, NULL, 0, resp, 4, &rlen, 0), 0);
+	KUNIT_EXPECT_EQ(test, rlen, 4);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_PROTOCOL_ERRORS), 0);
 
 	/* a fixed-length response, shorter */
 	f->dflt.plen = 2;
 	KUNIT_EXPECT_EQ(test, obmf_ch_request(ch, 1, NULL, 0, resp, 4, NULL, 0),
 			-EPROTO);
-	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_PROTOCOL_ERRORS), 2);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_PROTOCOL_ERRORS), 1);
 
 	f->dflt.plen = 4;
 	KUNIT_EXPECT_EQ(test, obmf_ch_request(ch, 1, NULL, 0, resp, 4, NULL, 0),
@@ -1595,9 +2210,55 @@ static void obmf_test_request_lengths(struct kunit *test)
 	KUNIT_EXPECT_EQ(test,
 			obmf_ch_request(ch, 1, NULL, 0, resp, 4, &rlen, 0),
 			-EPROTO);
-	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_PROTOCOL_ERRORS), 3);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_PROTOCOL_ERRORS), 2);
 	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_TX_REQUESTS), 5);
 	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_RESPONSES), 5);
+}
+
+/*
+ * A response longer than the caller's buffer, fixed (GPIO) or variable
+ * (I2C), by 1 or 100 bytes: the buffer gets its first bytes, with no
+ * protocol error and no report. A fixed one a byte short is -EPROTO.
+ */
+static void obmf_test_reply_longer(struct kunit *test)
+{
+	static const u8 want[] = { 0x5a, 0x5b, 0x58, 0x59 };
+	static const size_t more[] = { 1, 100 };
+	struct obmf_fake *f = core_setup(test, 0);
+	struct obmf_channel *gpio = chan(f, CH_GPIO);
+	struct obmf_channel *i2c = chan(f, CH_I2C);
+	u8 resp[4];
+	size_t rlen;
+	int i;
+
+	f->dflt.fill = true;
+	for (i = 0; i < ARRAY_SIZE(more); i++) {
+		f->dflt.plen = sizeof(resp) + more[i];
+		memset(resp, 0, sizeof(resp));
+		KUNIT_EXPECT_EQ(test,
+				obmf_ch_request(gpio, 1, NULL, 0, resp,
+						sizeof(resp), NULL, 0),
+				0);
+		KUNIT_EXPECT_MEMEQ(test, resp, want, sizeof(want));
+		memset(resp, 0, sizeof(resp));
+		rlen = 0;
+		KUNIT_EXPECT_EQ(test,
+				obmf_ch_request(i2c, 1, NULL, 0, resp,
+						sizeof(resp), &rlen, 0),
+				0);
+		KUNIT_EXPECT_EQ(test, rlen, sizeof(resp));
+		KUNIT_EXPECT_MEMEQ(test, resp, want, sizeof(want));
+	}
+	KUNIT_EXPECT_EQ(test, ch_cnt(gpio, OBMF_CH_PROTOCOL_ERRORS), 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(i2c, OBMF_CH_PROTOCOL_ERRORS), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_BAD_RESPONSE), 0);
+
+	f->dflt.plen = sizeof(resp) - 1;
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(gpio, 1, NULL, 0, resp, sizeof(resp),
+					NULL, 0),
+			-EPROTO);
+	KUNIT_EXPECT_EQ(test, ch_cnt(gpio, OBMF_CH_PROTOCOL_ERRORS), 1);
 }
 
 struct echo_vec {
@@ -1606,7 +2267,7 @@ struct echo_vec {
 	int ret;
 };
 
-/* echo masks, I2C [6:0], GPIO, IPMI, SPI [3:0], others none */
+/* echo masks, GPIO, IPMI [7:0], I2C [6:0], SPI [3:0], others none */
 static void obmf_test_echo_masks(struct kunit *test)
 {
 	static const struct echo_vec vecs[] = {
@@ -1615,9 +2276,9 @@ static void obmf_test_echo_masks(struct kunit *test)
 		{ CH_I2C, BIT(6), -EPROTO },
 		{ CH_I2C, BIT(7), 0 },
 		{ CH_GPIO, BIT(3), -EPROTO },
-		{ CH_GPIO, BIT(4), 0 },
+		{ CH_GPIO, BIT(4), -EPROTO },
 		{ CH_IPMI, BIT(0), -EPROTO },
-		{ CH_IPMI, BIT(7), 0 },
+		{ CH_IPMI, BIT(7), -EPROTO },
 		{ CH_SPI, BIT(2), -EPROTO },
 		{ CH_SPI, BIT(5), 0 },
 		{ CH_SERIAL, BIT(0), 0 },
@@ -1674,6 +2335,57 @@ static void obmf_test_echo_masks(struct kunit *test)
 			-EPROTO);
 }
 
+/*
+ * A GPIO Get Values and an IPMI Send IPMI Message answered with a command
+ * byte that matches in bits [3:0] only (OBMF-ICP 1.0.0, Tables 19 and 47:
+ * the whole byte is the command)
+ */
+static void obmf_test_echo_whole_byte(struct kunit *test)
+{
+	static const struct echo_vec vecs[] = {
+		{ CH_GPIO, BIT(4), -EPROTO },
+		{ CH_GPIO, GENMASK(7, 4), -EPROTO },
+		{ CH_GPIO, 0, 0 },
+		{ CH_IPMI, BIT(4), -EPROTO },
+		{ CH_IPMI, BIT(7), -EPROTO },
+		{ CH_IPMI, 0, 0 },
+	};
+	struct obmf_fake *f = core_setup(test, 0);
+	struct obmf_channel *ch;
+	struct fake_step s;
+	long perr, pev;
+	size_t rlen;
+	u8 resp[4];
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(vecs); i++) {
+		ch = chan(f, vecs[i].ch);
+		s = (struct fake_step){
+			.how = FAKE_INLINE,
+			.channel = -1,
+			.plen = 3,
+			.payload = { vecs[i].flip, 0xc1, 0xc2 },
+		};
+		fake_push(f, &s);
+		perr = ch_cnt(ch, OBMF_CH_PROTOCOL_ERRORS);
+		pev = ev_cnt(f->core, OBMF_EV_BAD_RESPONSE);
+		rlen = 0;
+		/* Get Values (Table 18) and Send IPMI Message (Table 46) are 0 */
+		KUNIT_EXPECT_EQ_MSG(test,
+				    obmf_ch_request(ch, 0, NULL, 0, resp,
+						    sizeof(resp), &rlen, 0),
+				    vecs[i].ret, "vector %d", i);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    ch_cnt(ch, OBMF_CH_PROTOCOL_ERRORS) - perr,
+				    vecs[i].ret ? 1 : 0, "vector %d", i);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    ev_cnt(f->core, OBMF_EV_BAD_RESPONSE) - pev,
+				    vecs[i].ret ? 1 : 0, "vector %d", i);
+		if (!vecs[i].ret)
+			KUNIT_EXPECT_EQ_MSG(test, rlen, 2, "vector %d", i);
+	}
+}
+
 struct mmio_vec {
 	bool write;
 	size_t plen;
@@ -1681,7 +2393,10 @@ struct mmio_vec {
 	int ret;
 };
 
-/* MMIO responses with and without the head */
+/*
+ * MMIO responses with and without the head; of those taken, the first
+ * without it is reported, and no refused one is
+ */
 static void obmf_test_mmio_forms(struct kunit *test)
 {
 	static const struct mmio_vec vecs[] = {
@@ -1690,6 +2405,7 @@ static void obmf_test_mmio_forms(struct kunit *test)
 		{ false, 4, 0xd1, 0 },
 		{ false, 6, FAKE_SHORT_WRITE, -EPROTO },
 		{ false, 5, FAKE_SHORT_READ, -EPROTO },
+		{ false, 7, FAKE_SHORT_READ, -EPROTO },
 		{ false, 3, FAKE_SHORT_READ, -EPROTO },
 		{ true, 0, 0, 0 },
 		{ true, 2, FAKE_SHORT_WRITE, 0 },
@@ -1726,6 +2442,7 @@ static void obmf_test_mmio_forms(struct kunit *test)
 		if (!ret && !vecs[i].write)
 			KUNIT_EXPECT_MEMEQ(test, resp, "\xd1\xd2\xd3\xd4", 4);
 	}
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MMIO_NO_HEAD), 1);
 }
 
 /* ICP Table 4 and the per-type tables, each status with its errno */
@@ -2152,15 +2869,20 @@ static void obmf_test_late_reply(struct kunit *test)
 }
 
 /*
- * After a reply timeout the next request on the channel is sent once the
- * late reply came, which it does not take, or one default timeout later,
- * whatever the timed-out request waited; a suspend or a fatal stop ends
- * the wait.
+ * After a reply timeout the channel is held, with no timer: the next
+ * request waits up to its own wait for the late reply, which it does not
+ * take; if it comes, the request is sent with its full wait; if not, the
+ * request fails with -EBUSY, nothing sent, counted, one line for the
+ * held period, however many requests and timeouts follow. A reply later
+ * than any wait still answers no later request. A suspend ends a wait
+ * and keeps the hold; a fatal stop ends both.
  */
 static void obmf_test_late_hold(struct kunit *test)
 {
 	struct obmf_fake *f = core_setup(test, 0);
 	struct obmf_channel *ch = chan(f, CH_GPIO);
+	struct test_log *log = test_log_case(test, f->tp.dev);
+	static const char held[] = "channel 2: reply owed, request refused";
 	struct fake_step s = {
 		.how = FAKE_TIMER,
 		.delay_ms = 300,
@@ -2170,24 +2892,25 @@ static void obmf_test_late_hold(struct kunit *test)
 		.payload = { 0x77 },
 	};
 	struct fake_step never = { .how = FAKE_NEVER, .channel = -1 };
+	int first, late, next, i;
 	struct test_call *c;
-	unsigned int sends, from;
-	int first, late, next;
+	unsigned int sends;
 	size_t rlen;
 	u8 resp[8];
 	ktime_t t;
 
+	/* the late reply at 300 ms ends the wait; the request has its own */
 	fake_push(f, &s);
 	t = ktime_get();
 	KUNIT_EXPECT_EQ(test,
 			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
 					&rlen, 50),
 			-ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, ch->slot.held);
 	KUNIT_EXPECT_EQ(test,
 			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
 					&rlen, 0),
 			0);
-	/* the late reply at 300 ms ends the wait */
 	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), t), 800);
 	KUNIT_EXPECT_EQ(test, resp[0], 0xa1);
 	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_LATE), 1);
@@ -2199,101 +2922,110 @@ static void obmf_test_late_hold(struct kunit *test)
 	KUNIT_EXPECT_GT(test, next, late);
 
 	/*
-	 * a 2000 ms request answered at 3500 ms: the next, held one default
-	 * timeout, not 2000 ms, takes that answer as its own
+	 * a 2000 ms request answered at 3500 ms: the next one, of 1000 ms,
+	 * fails -EBUSY at 3000 ms with nothing sent; one after it waits for
+	 * the reply at 3500 ms, does not take it, and gets its own
 	 */
 	s.delay_ms = 3500;
 	fake_push(f, &s);
-	fake_push(f, &never);
-	from = fake_nlog(f);
 	KUNIT_EXPECT_EQ(test,
 			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
 					&rlen, 2000),
 			-ETIMEDOUT);
-	KUNIT_EXPECT_EQ(test,
-			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
-					&rlen, 0),
-			0);
-	KUNIT_EXPECT_EQ(test, resp[0], 0x77);
-	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_LATE), 1);
-	first = fake_find(f, from, FAKE_SEND, CH_GPIO, 0);
-	KUNIT_ASSERT_GE(test, first, 0);
-	late = fake_find(f, first + 1, FAKE_RX, CH_GPIO, -1);
-	next = fake_find(f, first + 1, FAKE_SEND, CH_GPIO, 0);
-	KUNIT_ASSERT_GE(test, late, 0);
-	KUNIT_ASSERT_GE(test, next, 0);
-	KUNIT_EXPECT_LT(test, next, late);
-	KUNIT_EXPECT_GE(test, ktime_ms_delta(f->log[next].t, f->log[first].t),
-			2000 + OBMF_DEFAULT_TIMEOUT_MS - jiffies_to_msecs(2));
-
-	fake_push(f, &never);
-	KUNIT_EXPECT_EQ(test,
-			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
-					&rlen, 50),
-			-ETIMEDOUT);
+	sends = fake_count(f, FAKE_SEND, CH_GPIO, 0);
 	t = ktime_get();
 	KUNIT_EXPECT_EQ(test,
 			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
-					&rlen, 0),
-			0);
+					&rlen, 1000),
+			-EBUSY);
 	KUNIT_EXPECT_GE(test, ktime_ms_delta(ktime_get(), t),
-			OBMF_DEFAULT_TIMEOUT_MS - jiffies_to_msecs(2));
+			1000 - jiffies_to_msecs(2));
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 0), sends);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_HELD_REFUSED), 1);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
+					&rlen, 2000),
+			0);
+	KUNIT_EXPECT_EQ(test, resp[0], 0xa1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_LATE), 2);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 0), sends + 1);
 
-	/* a suspend during the hold ends it at once */
+	/* a reply never comes: the hold stands, a line for the period */
 	fake_push(f, &never);
 	KUNIT_EXPECT_EQ(test,
 			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
 					&rlen, 50),
 			-ETIMEDOUT);
-	sends = f->sends;
-	c = call_start(f, call_request, ch, 0x02, 0);
+	sends = fake_count(f, FAKE_SEND, CH_GPIO, 0);
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_EQ(test,
+				obmf_ch_request(ch, 1, NULL, 0, resp,
+						sizeof(resp), &rlen, 50),
+				-EBUSY);
+	KUNIT_EXPECT_TRUE(test, ch->slot.held);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 0), sends);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_HELD_REFUSED), 5);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_HELD), 2);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, held), 2);
+
+	/* a suspend ends a wait at once and keeps the hold */
+	c = call_start(f, call_request, ch, 0x02, 2000);
 	msleep(100);
 	t = ktime_get();
 	KUNIT_EXPECT_EQ(test, obmf_core_quiesce(f->core), 0);
 	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), t), 500);
 	KUNIT_ASSERT_TRUE(test, call_wait(c));
 	KUNIT_EXPECT_EQ(test, c->ret, -EAGAIN);
-	KUNIT_EXPECT_EQ(test, f->sends, sends);
-	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
-
-	/*
-	 * a timeout while suspending leaves a hold: a request fails at once
-	 * and drops it
-	 */
-	fake_push(f, &never);
-	c = call_start(f, call_request, ch, 0x02, 200);
-	msleep(50);
-	KUNIT_EXPECT_EQ(test, obmf_core_quiesce(f->core), 0);
-	KUNIT_ASSERT_TRUE(test, call_wait(c));
-	KUNIT_EXPECT_EQ(test, c->ret, -ETIMEDOUT);
 	KUNIT_EXPECT_TRUE(test, ch->slot.held);
+	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
+	KUNIT_EXPECT_TRUE(test, ch->slot.held);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 0), sends);
+
+	/* a fatal stop ends the wait and the hold */
+	c = call_start(f, call_request, ch, 0x02, 2000);
+	msleep(100);
 	t = ktime_get();
-	KUNIT_EXPECT_EQ(test,
-			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
-					&rlen, 0),
-			-EAGAIN);
+	obmf_core_fatal(f->core, -EPROTO);
+	KUNIT_ASSERT_TRUE(test, call_wait(c));
+	KUNIT_EXPECT_EQ(test, c->ret, -EIO);
 	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), t), 500);
 	KUNIT_EXPECT_FALSE(test, ch->slot.held);
-	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 0), sends);
+}
+
+/*
+ * A request waiting on a held channel when the interface unbinds ends at
+ * the stop with -ESHUTDOWN, at once, and the hold with it
+ */
+static void obmf_test_hold_unbind(struct kunit *test)
+{
+	struct obmf_fake *f = core_setup(test, 0);
+	struct obmf_channel *ch = chan(f, CH_GPIO);
+	struct fake_step never = { .how = FAKE_NEVER, .channel = -1 };
+	struct test_call *c;
+	size_t rlen;
+	u8 resp[8];
+	ktime_t t;
 
 	fake_push(f, &never);
 	KUNIT_EXPECT_EQ(test,
 			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
 					&rlen, 50),
 			-ETIMEDOUT);
-	sends = f->sends;
-	c = call_start(f, call_request, ch, 0x02, 0);
+	c = call_start(f, call_request, ch, 0x02, 3000);
 	msleep(100);
-	KUNIT_EXPECT_EQ(test, f->sends, sends);
 	t = ktime_get();
-	obmf_core_fatal(f->core, -EPROTO);
+	fake_unbind(f);
 	KUNIT_ASSERT_TRUE(test, call_wait(c));
-	KUNIT_EXPECT_EQ(test, c->ret, -EIO);
-	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), t), 500);
-	KUNIT_EXPECT_EQ(test, f->sends, sends);
+	KUNIT_EXPECT_EQ(test, c->ret, -ESHUTDOWN);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), t), 1000);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 0), 1);
 }
 
-/* replies for another channel, and in either order */
+/*
+ * replies for another channel, and in either order; each timeout holds
+ * the channel until the device's late reply to it
+ */
 static void obmf_test_reply_other_channel(struct kunit *test)
 {
 	struct obmf_fake *f = core_setup(test, 0);
@@ -2317,6 +3049,8 @@ static void obmf_test_reply_other_channel(struct kunit *test)
 			-ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, ch_cnt(gpio, OBMF_CH_TIMEOUTS), 1);
 	KUNIT_EXPECT_EQ(test, ch_cnt(ipmi, OBMF_CH_RX_LATE), 1);
+	fake_inject(f, CH_GPIO, OBMF_HDR_RQRESP, (u8[]){ 0x01, 0x00 }, 2);
+	KUNIT_EXPECT_FALSE(test, gpio->slot.held);
 
 	s.channel = 200;
 	fake_push(f, &s);
@@ -2325,6 +3059,8 @@ static void obmf_test_reply_other_channel(struct kunit *test)
 					&rlen, 30),
 			-ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, if_cnt(f->core, OBMF_IF_RX_NO_CHANNEL), 1);
+	fake_inject(f, CH_GPIO, OBMF_HDR_RQRESP, (u8[]){ 0x01, 0x00 }, 2);
+	KUNIT_EXPECT_FALSE(test, gpio->slot.held);
 
 	/* two channels in flight, answered in reverse order */
 	s = (struct fake_step){ .how = FAKE_NEVER, .channel = -1 };
@@ -2543,49 +3279,71 @@ static void obmf_test_rx_before_publish(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ev_cnt(core, OBMF_EV_BAD_DREQ), 0);
 }
 
-/* a late reply passing echo and length is the next one's */
+/*
+ * A late reply that passes echo and length answers only the request
+ * that timed out: the next request, the reply still owed, fails with
+ * -EBUSY, nothing sent; the late reply ends the hold and is collected
+ * for the request that timed out (obmf_ch_owed()), once; the next
+ * request is sent and gets its own reply.
+ */
 static void obmf_test_late_reply_limit(struct kunit *test)
 {
 	struct obmf_fake *f = core_setup(test, 0);
 	struct obmf_channel *ch = chan(f, CH_GPIO);
 	struct fake_step s = { .how = FAKE_NEVER, .channel = -1 };
+	unsigned int sends;
 	size_t rlen;
 	u8 resp[8];
 
-	fake_push(f, &s);
-	s = (struct fake_step){
-		.how = FAKE_INLINE,
-		.channel = -1,
-		.echo = true,
-		.plen = 1,
-		.payload = { 0x41 },
-	};
 	fake_push(f, &s);
 	KUNIT_EXPECT_EQ(test,
 			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
 					&rlen, 30),
 			-ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test,
+			obmf_ch_owed(ch, 1, resp, sizeof(resp), &rlen, 30),
+			-EINPROGRESS);
+	sends = READ_ONCE(f->sends);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
+					&rlen, 30),
+			-EBUSY);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_HELD_REFUSED), 1);
+	fake_inject(f, CH_GPIO, OBMF_HDR_RQRESP, (u8[]){ 0x01, 0x41 }, 2);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_LATE), 1);
+	KUNIT_EXPECT_FALSE(test, ch->slot.held);
+	memset(resp, 0, sizeof(resp));
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_owed(ch, 1, resp, sizeof(resp), &rlen, 30), 0);
+	KUNIT_EXPECT_EQ(test, rlen, 1);
+	KUNIT_EXPECT_EQ(test, resp[0], 0x41);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_owed(ch, 1, resp, sizeof(resp), &rlen, 30),
+			-ENOENT);
+	KUNIT_EXPECT_EQ(test,
 			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
 					&rlen, 30),
 			0);
-	KUNIT_EXPECT_EQ(test, resp[0], 0x41);
+	KUNIT_EXPECT_EQ(test, resp[0], 0xa1);
 	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_TIMEOUTS), 1);
-	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_LATE), 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_LATE), 1);
 }
 
 /*
- * A suspend ends the hold after a reply timeout, so the next request after
- * the resume is sent at once and takes a late reply passing echo and length.
+ * A suspend keeps the hold after a reply timeout, as the device keeps the
+ * request: a request after the resume, the reply still owed, fails with
+ * -EBUSY once its wait is over, nothing sent; the late reply ends the
+ * hold, and the next request is sent and gets its own reply
  */
 static void obmf_test_late_reply_resume(struct kunit *test)
 {
 	struct obmf_fake *f = core_setup(test, 0);
 	struct obmf_channel *ch = chan(f, CH_GPIO);
 	struct fake_step s = { .how = FAKE_NEVER, .channel = -1 };
+	static const u8 old[] = { 0x01, 0x0d };
 	size_t rlen;
 	u8 resp[8];
-	ktime_t t;
 
 	fake_push(f, &s);
 	s = (struct fake_step){
@@ -2602,17 +3360,121 @@ static void obmf_test_late_reply_resume(struct kunit *test)
 			-ETIMEDOUT);
 	KUNIT_EXPECT_TRUE(test, ch->slot.held);
 	KUNIT_EXPECT_EQ(test, obmf_core_quiesce(f->core), 0);
-	KUNIT_EXPECT_FALSE(test, ch->slot.held);
+	KUNIT_EXPECT_TRUE(test, ch->slot.held);
 	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
-	t = ktime_get();
+	KUNIT_EXPECT_TRUE(test, ch->slot.held);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
+					&rlen, 30),
+			-EBUSY);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 0), 1);
+	fake_inject(f, CH_GPIO, OBMF_HDR_RQRESP, old, sizeof(old));
+	KUNIT_EXPECT_FALSE(test, ch->slot.held);
 	KUNIT_EXPECT_EQ(test,
 			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
 					&rlen, 30),
 			0);
-	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), t), 500);
 	KUNIT_EXPECT_EQ(test, resp[0], 0x41);
 	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_TIMEOUTS), 1);
-	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_LATE), 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_LATE), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_HELD_REFUSED), 1);
+}
+
+/*
+ * A request times out and its channel is held; a suspend and a resume
+ * keep the hold. The next request, sent while the late reply is still
+ * owed, waits for it: the late reply is dropped, the request gets its own
+ * reply, never the old one.
+ */
+static void obmf_test_hold_across_suspend(struct kunit *test)
+{
+	struct obmf_fake *f = core_setup(test, 0);
+	struct obmf_channel *ch = chan(f, CH_GPIO);
+	struct fake_step s = { .how = FAKE_NEVER, .channel = -1 };
+	static const u8 old[] = { 0x01, 0x0d };
+	struct test_call *c;
+	size_t rlen;
+	u8 resp[8];
+
+	fake_push(f, &s);
+	s = (struct fake_step){
+		.how = FAKE_WORK,
+		.delay_ms = 100,
+		.channel = -1,
+		.echo = true,
+		.plen = 1,
+		.payload = { 0x4e },
+	};
+	fake_push(f, &s);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
+					&rlen, 30),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, obmf_core_quiesce(f->core), 0);
+	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
+	c = call_start(f, call_request, ch, 0x01, 1000);
+	msleep(100);
+	/* still held: nothing sent since the timed-out request */
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 0), 1);
+	fake_inject(f, CH_GPIO, OBMF_HDR_RQRESP, old, sizeof(old));
+	KUNIT_ASSERT_TRUE(test, call_wait(c));
+	KUNIT_EXPECT_EQ(test, c->ret, 0);
+	KUNIT_EXPECT_EQ(test, c->resp[0], 0x4e);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 0), 2);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_LATE), 1);
+}
+
+/* The hold wait of the case below, then the resume before the arm */
+static int test_wait_then_resume(struct obmf_core *core, struct obmf_slot *slot,
+				 unsigned int wait_ms)
+{
+	struct kunit *test = kunit_get_current_test();
+	int ret;
+
+	kunit_deactivate_static_stub(test, obmf_slot_wait_late);
+	ret = obmf_slot_wait_late(core, slot, wait_ms);
+	KUNIT_EXPECT_EQ(test, obmf_core_resume(core), 0);
+	return ret;
+}
+
+/*
+ * A request that finds its held channel's core suspended fails -EAGAIN
+ * and does not arm, though the core resumes before it would: nothing is
+ * sent on the held channel, and the late reply then ends the hold
+ * without answering it. The next request gets its own reply.
+ */
+static void obmf_test_hold_resume_race(struct kunit *test)
+{
+	struct obmf_fake *f = core_setup(test, 0);
+	struct obmf_channel *ch = chan(f, CH_GPIO);
+	struct fake_step s = { .how = FAKE_NEVER, .channel = -1 };
+	static const u8 old[] = { 0x01, 0x0d };
+	size_t rlen;
+	u8 resp[8];
+
+	fake_push(f, &s);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
+					&rlen, 30),
+			-ETIMEDOUT);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(ch->slot.held));
+	KUNIT_ASSERT_EQ(test, obmf_core_quiesce(f->core), 0);
+	kunit_activate_static_stub(test, obmf_slot_wait_late,
+				   test_wait_then_resume);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
+					&rlen, 30),
+			-EAGAIN);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->slot.held));
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 0), 1);
+	fake_inject(f, CH_GPIO, OBMF_HDR_RQRESP, old, sizeof(old));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->slot.held));
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
+					&rlen, 0),
+			0);
+	KUNIT_EXPECT_EQ(test, resp[0], 0xa1);
 }
 
 /* a fatal error from atomic context */
@@ -2651,8 +3513,9 @@ static void obmf_test_fatal(struct kunit *test)
 }
 
 /*
- * On unplug a waiting request ends -ENODEV; once stopped every request fails
- * -ENODEV with nothing sent, and a fatal error does not move a stopped core.
+ * On unplug a waiting request ends -ESHUTDOWN; once stopped every new
+ * request fails -ENODEV with nothing sent, and a fatal error does not move
+ * a stopped core.
  */
 static void obmf_test_stopped(struct kunit *test)
 {
@@ -2671,7 +3534,7 @@ static void obmf_test_stopped(struct kunit *test)
 	f->attached = false;
 	fake_unbind(f);
 	KUNIT_ASSERT_TRUE(test, call_wait(c));
-	KUNIT_EXPECT_EQ(test, c->ret, -ENODEV);
+	KUNIT_EXPECT_EQ(test, c->ret, -ESHUTDOWN);
 	KUNIT_EXPECT_EQ(test, f->stop_state, OBMF_STOPPED);
 	KUNIT_EXPECT_EQ(test, f->stop_state_after, OBMF_STOPPED);
 	KUNIT_EXPECT_EQ(test, f->stop_fatals, 0);
@@ -2682,7 +3545,7 @@ static void obmf_test_stopped(struct kunit *test)
 
 /*
  * On unplug every waiting request, one per channel up to the last
- * channel, ends -ENODEV at once, not at its timeout
+ * channel, ends -ESHUTDOWN at once, not at its timeout
  */
 static void obmf_test_unplug_waiters(struct kunit *test)
 {
@@ -2703,12 +3566,151 @@ static void obmf_test_unplug_waiters(struct kunit *test)
 	fake_unbind(f);
 	for (i = 0; i < ARRAY_SIZE(nr); i++) {
 		KUNIT_ASSERT_TRUE(test, call_wait(c[i]));
-		KUNIT_EXPECT_EQ_MSG(test, c[i]->ret, -ENODEV, "channel %d",
+		KUNIT_EXPECT_EQ_MSG(test, c[i]->ret, -ESHUTDOWN, "channel %d",
 				    nr[i]);
 		KUNIT_EXPECT_LT_MSG(test,
 				    ktime_ms_delta(c[i]->end, c[i]->start),
 				    1000, "channel %d", nr[i]);
 	}
+}
+
+/*
+ * On unplug a request waiting for its turn behind the one in flight on
+ * its channel ends -ESHUTDOWN as well: it began before the stop. Nothing
+ * more is sent.
+ */
+static void obmf_test_unplug_queued(struct kunit *test)
+{
+	struct obmf_fake *f = core_setup(test, 0);
+	struct obmf_channel *ch = chan(f, CH_GPIO);
+	struct fake_step s = { .how = FAKE_NEVER, .channel = -1 };
+	struct test_call *first, *second;
+	unsigned int sends;
+
+	fake_push(f, &s);
+	sends = f->sends;
+	first = call_start(f, call_request, ch, 1, 5000);
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + 1));
+	second = call_start(f, call_request, ch, 2, 5000);
+	/*
+	 * Long enough for it to wait on the slot behind the first; if it
+	 * were not yet in the call, it would begin after the stop and the
+	 * row would fail, never pass wrongly
+	 */
+	msleep(100);
+	KUNIT_EXPECT_FALSE(test, completion_done(&second->done));
+	KUNIT_EXPECT_EQ(test, f->sends, sends + 1);
+	f->attached = false;
+	fake_unbind(f);
+	KUNIT_ASSERT_TRUE(test, call_wait(first));
+	KUNIT_ASSERT_TRUE(test, call_wait(second));
+	KUNIT_EXPECT_EQ(test, first->ret, -ESHUTDOWN);
+	KUNIT_EXPECT_EQ(test, second->ret, -ESHUTDOWN);
+	KUNIT_EXPECT_EQ(test, f->sends, sends + 1);
+}
+
+/*
+ * On unplug a request whose transfer is in progress, which the transport's
+ * stop cancels with -ENODEV, ends -ESHUTDOWN
+ */
+static void obmf_test_unplug_sending(struct kunit *test)
+{
+	struct obmf_fake *f = core_setup(test, 0);
+	struct obmf_channel *ch = chan(f, CH_GPIO);
+	struct test_call *c;
+	unsigned int sends;
+
+	WRITE_ONCE(f->send_sleep_chans, BIT(CH_GPIO));
+	WRITE_ONCE(f->send_sleep_ret, -ENODEV);
+	WRITE_ONCE(f->send_sleep_ms, 500);
+	sends = f->sends;
+	c = call_start(f, call_request, ch, 1, 5000);
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + 1));
+	f->attached = false;
+	fake_unbind(f);
+	KUNIT_ASSERT_TRUE(test, call_wait(c));
+	KUNIT_EXPECT_EQ(test, c->ret, -ESHUTDOWN);
+}
+
+/*
+ * A wait for the response a held channel owes ends -ESHUTDOWN at the
+ * unplug, the request lost, at once; after a transport failure it ends
+ * -ECONNRESET
+ */
+static void obmf_test_owed_ended(struct kunit *test, bool unplug)
+{
+	struct obmf_fake *f = core_setup(test, 0);
+	struct obmf_channel *ch = chan(f, CH_GPIO);
+	struct fake_step never = { .how = FAKE_NEVER, .channel = -1 };
+	struct test_call *c;
+	size_t rlen;
+	u8 resp[8];
+
+	fake_push(f, &never);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
+					&rlen, 50),
+			-ETIMEDOUT);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(ch->slot.held));
+	c = call_start(f, call_owed, ch, 1, 3000);
+	msleep(100);
+	KUNIT_EXPECT_FALSE(test, completion_done(&c->done));
+	if (unplug) {
+		f->attached = false;
+		fake_unbind(f);
+	} else {
+		obmf_core_fatal(f->core, -EIO);
+	}
+	KUNIT_ASSERT_TRUE(test, call_wait(c));
+	KUNIT_EXPECT_EQ(test, c->ret, unplug ? -ESHUTDOWN : -ECONNRESET);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(c->end, c->start), 1000);
+}
+
+/*
+ * An owed wait queued on the slot behind a request waiting on the hold:
+ * at the unplug both end -ESHUTDOWN; the owed wait, which began before
+ * the stop, finds the reply still owed and lost
+ */
+static void obmf_test_owed_queued(struct kunit *test)
+{
+	struct obmf_fake *f = core_setup(test, 0);
+	struct obmf_channel *ch = chan(f, CH_GPIO);
+	struct fake_step never = { .how = FAKE_NEVER, .channel = -1 };
+	struct test_call *req, *owed;
+	size_t rlen;
+	u8 resp[8];
+
+	fake_push(f, &never);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 1, NULL, 0, resp, sizeof(resp),
+					&rlen, 50),
+			-ETIMEDOUT);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(ch->slot.held));
+	req = call_start(f, call_request, ch, 2, 3000);
+	msleep(100);
+	/* The request waits on the hold with the slot taken */
+	KUNIT_ASSERT_TRUE(test, mutex_is_locked(&ch->slot.lock));
+	owed = call_start(f, call_owed, ch, 1, 3000);
+	/* As in obmf_test_unplug_queued: a late start can only fail the row */
+	msleep(100);
+	KUNIT_EXPECT_FALSE(test, completion_done(&req->done));
+	KUNIT_EXPECT_FALSE(test, completion_done(&owed->done));
+	f->attached = false;
+	fake_unbind(f);
+	KUNIT_ASSERT_TRUE(test, call_wait(req));
+	KUNIT_ASSERT_TRUE(test, call_wait(owed));
+	KUNIT_EXPECT_EQ(test, req->ret, -ESHUTDOWN);
+	KUNIT_EXPECT_EQ(test, owed->ret, -ESHUTDOWN);
+}
+
+static void obmf_test_owed_unplug(struct kunit *test)
+{
+	obmf_test_owed_ended(test, true);
+}
+
+static void obmf_test_owed_failed(struct kunit *test)
+{
+	obmf_test_owed_ended(test, false);
 }
 
 /*
@@ -2952,8 +3954,8 @@ KUNIT_DEFINE_ACTION_WRAPPER(test_slow_unregister, auxiliary_driver_unregister,
 
 /*
  * A request timing out while a function driver's remove holds the core in
- * UNBINDING stops the core; a request still waiting ends -ENODEV, and the
- * state ends STOPPED
+ * UNBINDING stops the core; a request still waiting ends -ESHUTDOWN, and
+ * the state ends STOPPED
  */
 static void obmf_test_unbind_timeout(struct kunit *test)
 {
@@ -2984,7 +3986,7 @@ static void obmf_test_unbind_timeout(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, call_wait(quick));
 	KUNIT_ASSERT_TRUE(test, call_wait(slow));
 	KUNIT_EXPECT_EQ(test, quick->ret, -ETIMEDOUT);
-	KUNIT_EXPECT_EQ(test, slow->ret, -ENODEV);
+	KUNIT_EXPECT_EQ(test, slow->ret, -ESHUTDOWN);
 	/* Woken by the stop at the timeout, not at the end of remove */
 	KUNIT_EXPECT_LT(test, ktime_ms_delta(slow->end, slow->start), 500);
 	KUNIT_EXPECT_EQ(test, f->stop_state, OBMF_STOPPED);
@@ -2998,7 +4000,7 @@ static void obmf_test_unbind_timeout(struct kunit *test)
 /*
  * A request whose send times out while a function driver's remove holds
  * the core in UNBINDING stops the core as a reply timeout does: a request
- * still waiting ends -ENODEV then, not at the end of remove
+ * still waiting ends -ESHUTDOWN then, not at the end of remove
  */
 static void obmf_test_unbind_send_timeout(struct kunit *test)
 {
@@ -3031,7 +4033,7 @@ static void obmf_test_unbind_send_timeout(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, call_wait(quick));
 	KUNIT_ASSERT_TRUE(test, call_wait(slow));
 	KUNIT_EXPECT_EQ(test, quick->ret, -ETIMEDOUT);
-	KUNIT_EXPECT_EQ(test, slow->ret, -ENODEV);
+	KUNIT_EXPECT_EQ(test, slow->ret, -ESHUTDOWN);
 	KUNIT_EXPECT_LT(test, ktime_ms_delta(slow->end, slow->start), 500);
 	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_STOP, -1, -1), 1);
 }
@@ -3397,6 +4399,8 @@ static struct obmf_fake *ub_setup(struct kunit *test, bool keep,
 	u->f = f;
 	u->keep = keep;
 	test_ub_seen = u;
+	/* The channel the teardown also sends on (io), with its buffers */
+	chan(f, CH_IO);
 	KUNIT_ASSERT_NOT_NULL(test, fdev);
 	KUNIT_ASSERT_NULL(test, fdev->adev.dev.driver);
 	KUNIT_ASSERT_EQ(test, auxiliary_driver_register(&test_ub_driver), 0);
@@ -3425,12 +4429,44 @@ static s64 ub_unbind(struct obmf_fake *f)
 #define UB_REQ_MS (2 * OBMF_DEFAULT_TIMEOUT_MS + 300)
 
 /*
+ * The core unbound while a channel is held for a reply the device never
+ * sends: the first teardown request refused on it stops the core, as a
+ * timeout would, so the next two, made after the stop, fail -ENODEV at
+ * once instead of waiting for the hold each
+ */
+static void obmf_test_core_unbind_held(struct kunit *test)
+{
+	struct test_ub *u;
+	struct obmf_fake *f = ub_setup(test, false, &u);
+	struct obmf_channel *ch = chan(f, CH_I2C);
+	struct test_log *log = test_log_case(test, f->tp.dev);
+	ktime_t t;
+	size_t rlen;
+	u8 resp[8];
+
+	WRITE_ONCE(f->silent_ch, CH_I2C);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 0x01, NULL, 0, resp, sizeof(resp),
+					&rlen, 100),
+			-ETIMEDOUT);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(ch->slot.held));
+	u->nreq = 3;
+	t = ktime_get();
+	fake_unbind(f);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), t),
+			OBMF_DEFAULT_TIMEOUT_MS + 500);
+	KUNIT_EXPECT_EQ(test, u->ret[0], -EBUSY);
+	KUNIT_EXPECT_EQ(test, u->ret[1], -ENODEV);
+	KUNIT_EXPECT_EQ(test, u->ret[2], -ENODEV);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "during unbind"), 1);
+}
+
+/*
  * A function driver unbound while the device has stopped answering, its
- * teardown sending three requests, the first held by an earlier timeout:
- * each is sent and times out on its own, within the hold of the timeout
- * before it and its own wait, and each is reported as any timeout. The
- * core stays live, another channel is answered during and after the
- * unbind, and the next binding's requests are answered.
+ * teardown making three requests on a channel an earlier timeout holds:
+ * none is sent, each fails -EBUSY within its own wait. The core stays
+ * live, another channel is answered during and after the unbind; once
+ * the late reply came, the next binding's requests are answered.
  */
 static void obmf_test_ch_unbind_silent(struct kunit *test)
 {
@@ -3456,14 +4492,14 @@ static void obmf_test_ch_unbind_silent(struct kunit *test)
 	u->io = true;
 	KUNIT_EXPECT_LT(test, ub_unbind(f), 3 * UB_REQ_MS);
 	for (i = 0; i < 3; i++) {
-		KUNIT_EXPECT_EQ_MSG(test, u->ret[i], -ETIMEDOUT, "request %d",
-				    i);
+		KUNIT_EXPECT_EQ_MSG(test, u->ret[i], -EBUSY, "request %d", i);
 		KUNIT_EXPECT_LT_MSG(test, u->ms[i], UB_REQ_MS, "request %d", i);
 	}
 	KUNIT_EXPECT_EQ(test, u->errno_after, 0);
-	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_I2C, 0), sends + 3);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_I2C, 0), sends);
 	KUNIT_EXPECT_EQ(test, u->io_ret, 0);
-	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_NO_RESPONSE), ev + 4);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_NO_RESPONSE), ev + 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_HELD_REFUSED), 3);
 	KUNIT_EXPECT_EQ(test, test_log_wait(test, log, "during unbind", 1, 500),
 			0);
 	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
@@ -3473,8 +4509,10 @@ static void obmf_test_ch_unbind_silent(struct kunit *test)
 					sizeof(resp), &rlen, 0),
 			0);
 
-	/* The next binding: its requests go out and are answered */
+	/* The late reply; the next binding's requests are answered */
 	WRITE_ONCE(f->silent_ch, 0);
+	fake_inject(f, CH_I2C, OBMF_HDR_RQRESP, (u8[]){ 0x01, 0x00 }, 2);
+	KUNIT_EXPECT_FALSE(test, ch->slot.held);
 	KUNIT_ASSERT_EQ(test, device_attach(&fdev->adev.dev), 1);
 	KUNIT_EXPECT_EQ(test, obmf_fdev_errno(fdev), 0);
 	KUNIT_EXPECT_EQ(test,
@@ -3520,9 +4558,9 @@ static void obmf_test_ch_unbind_send_timeout(struct kunit *test)
 }
 
 /*
- * A device that drops one reply during a function driver's unbind and
- * then answers again: the teardown request after the timeout waits the
- * hold, goes out and is answered, as at any time
+ * A device that answers one reply late during a function driver's
+ * unbind: the teardown request after the timeout waits for that reply,
+ * which ends the hold, then goes out and is answered, as at any time
  */
 static void obmf_test_ch_unbind_transient(struct kunit *test)
 {
@@ -3533,7 +4571,13 @@ static void obmf_test_ch_unbind_transient(struct kunit *test)
 	long timeouts = ch_cnt(ch, OBMF_CH_TIMEOUTS);
 	int sends = fake_count(f, FAKE_SEND, CH_I2C, 0);
 
-	fake_push(f, &(struct fake_step){ .how = FAKE_NEVER, .channel = -1 });
+	fake_push(f, &(struct fake_step){
+			     .how = FAKE_WORK,
+			     .delay_ms = OBMF_DEFAULT_TIMEOUT_MS + 300,
+			     .channel = -1,
+			     .echo = true,
+			     .plen = 1,
+		     });
 	u->nreq = 2;
 	KUNIT_EXPECT_LT(test, ub_unbind(f), 2 * UB_REQ_MS);
 	KUNIT_EXPECT_EQ(test, u->ret[0], -ETIMEDOUT);
@@ -3576,6 +4620,8 @@ static void obmf_test_ch_unbind_answer_timeout(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_TX_ANSWERS), tx + 1);
 	KUNIT_EXPECT_EQ(test, dreq_out(ch), 0);
 	sends = fake_count(f, FAKE_SEND, CH_I2C, 0);
+	/* The buffers a next driver's enable allocates */
+	chan(f, CH_I2C);
 	KUNIT_EXPECT_EQ(test,
 			obmf_ch_request(ch, 0x01, NULL, 0, resp, sizeof(resp),
 					&rlen, 0),
@@ -3611,6 +4657,8 @@ static void obmf_test_ch_unbind_answered(struct kunit *test)
 	fake_inject(f, CH_I2C, 0, other, sizeof(other));
 	flush_workqueue(f->core->wq);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(f->answer_ret), 0);
+	/* The buffers a next driver's enable allocates */
+	chan(f, CH_I2C);
 	KUNIT_EXPECT_EQ(test,
 			obmf_ch_request(ch, 0x01, NULL, 0, resp, sizeof(resp),
 					&rlen, 0),
@@ -3646,9 +4694,9 @@ static const int ub_busy_chs[] = { CH_GPIO, CH_IPMI, CH_SPI, CH_SERIAL, CH_IO };
 
 /*
  * The device takes no data, and five other channels send in a loop, each
- * send taking its whole timeout: each request of a channel's unbind
- * still ends within the hold of an earlier timeout plus its own wait, as
- * each send ends within its own timeout, and the other channels go on
+ * send taking its whole timeout: each request of a channel's unbind, on a
+ * channel an earlier timeout holds, fails -EBUSY within its own wait,
+ * nothing sent, and the other channels go on
  */
 static void obmf_test_ch_unbind_busy(struct kunit *test)
 {
@@ -3662,7 +4710,7 @@ static void obmf_test_ch_unbind_busy(struct kunit *test)
 	s64 ms;
 	int i;
 
-	/* A reply timeout first: the unbind's first request waits the hold */
+	/* A reply timeout first: the unbind's requests wait on the hold */
 	WRITE_ONCE(f->silent_ch, CH_I2C);
 	KUNIT_EXPECT_EQ(test,
 			obmf_ch_request(ch, 0x01, NULL, 0, resp, sizeof(resp),
@@ -3675,8 +4723,7 @@ static void obmf_test_ch_unbind_busy(struct kunit *test)
 	ms = ub_unbind(f);
 	KUNIT_EXPECT_LT(test, ms, 3 * UB_REQ_MS);
 	for (i = 0; i < 3; i++) {
-		KUNIT_EXPECT_EQ_MSG(test, u->ret[i], -ETIMEDOUT, "request %d",
-				    i);
+		KUNIT_EXPECT_EQ_MSG(test, u->ret[i], -EBUSY, "request %d", i);
 		KUNIT_EXPECT_LT_MSG(test, u->ms[i], UB_REQ_MS, "request %d", i);
 	}
 	test_busy_end(f, b, n);
@@ -3721,7 +4768,7 @@ static void obmf_test_answer_then_keep(struct kunit *test)
  * Table 22: a serial device request is a command byte and a length, then
  * at least that many bytes. A shorter one is malformed and answered
  * invalid; one with its bytes, or more, is delivered (here: no driver, so
- * the default answer). An answer of the channel's request limit, echo
+ * the default answer). An answer of the channel's answer limit, echo
  * byte included, is sent; one byte more is refused -EMSGSIZE.
  */
 static void obmf_test_dreq_len_bounds(struct kunit *test)
@@ -3736,7 +4783,7 @@ static void obmf_test_dreq_len_bounds(struct kunit *test)
 	struct obmf_channel *gpio = chan(f, CH_GPIO);
 	struct obmf_test_fn *fn;
 	long malformed, dreqs;
-	size_t lim = gpio->info.max_req;
+	size_t lim = gpio->info.max_answer;
 	u8 msg[16], *body;
 
 	KUNIT_ASSERT_NULL(test, ch->fdev->adev.dev.driver);
@@ -3954,6 +5001,462 @@ static void obmf_test_default_answers(struct kunit *test)
 }
 
 /*
+ * A core for the channels @c, created but not bound, so that device
+ * requests reach it before discovery; early_bind() binds it
+ */
+static struct obmf_fake *early_setup(struct kunit *test,
+				     const struct test_chan *c, int n)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+
+	fake_layout(f, c, n);
+	f->core = obmf_core_create(&f->tp);
+	KUNIT_ASSERT_NOT_NULL(test, f->core);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, fake_unbind_action, f),
+			0);
+	return f;
+}
+
+/* The bind of an early_setup() core: discovery's errno or 0 */
+static int early_bind(struct obmf_fake *f)
+{
+	int ret = obmf_core_bind(f->core);
+
+	if (ret)
+		return ret;
+	flush_work(&f->core->bind_work);
+	return f->core->bind_err;
+}
+
+/*
+ * Device requests that come before the channel table are kept, counted
+ * in rx_early, and once the table is published get the answers of a
+ * channel with no driver, one each: a serial write refused with nothing
+ * taken, a GPIO interrupt acknowledged, busy on IPMI and I2C, invalid from
+ * a memory device Producer. One for a channel the table does not list is
+ * dropped, counted in rx_no_channel.
+ */
+static void obmf_test_early_answers(struct kunit *test)
+{
+	static const u8 write[] = { 0x00, 0x02, 0x00, 'o', 'k' };
+	static const u8 notify[] = { FAKE_GPIO_INTERRUPT_NOTIFY, 0x01 };
+	static const u8 other[] = { 0x01, 0x00 };
+	static const int nrs[] = { CH_SERIAL, CH_GPIO, CH_IPMI, CH_I2C,
+				   CH_MEMDEV };
+	struct obmf_fake *f =
+		early_setup(test, core_chans, ARRAY_SIZE(core_chans));
+	struct obmf_core *core = f->core;
+	struct obmf_channel *ch;
+	struct fake_rec *r;
+	int i;
+
+	fake_inject(f, CH_SERIAL, 0, write, sizeof(write));
+	fake_inject(f, CH_GPIO, 0, notify, sizeof(notify));
+	fake_inject(f, CH_IPMI, 0, other, sizeof(other));
+	fake_inject(f, CH_I2C, 0, other, sizeof(other));
+	fake_inject(f, CH_MEMDEV, 0, other, sizeof(other));
+	fake_inject(f, 200, 0, other, sizeof(other));
+	KUNIT_EXPECT_EQ(test, if_cnt(core, OBMF_IF_RX_EARLY), 6);
+	KUNIT_EXPECT_EQ(test, if_cnt(core, OBMF_IF_RX_NO_CHANNEL), 0);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, -1, 1), 0);
+
+	KUNIT_ASSERT_EQ(test, early_bind(f), 0);
+	flush_workqueue(core->wq);
+	for (i = 0; i < ARRAY_SIZE(nrs); i++) {
+		ch = core->chans[nrs[i]];
+		KUNIT_ASSERT_NOT_NULL(test, ch);
+		KUNIT_EXPECT_EQ_MSG(test, fake_count(f, FAKE_SEND, nrs[i], 1),
+				    1, "channel %d", nrs[i]);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    ch_cnt(ch, OBMF_CH_RX_DEVICE_REQUESTS), 1,
+				    "channel %d", nrs[i]);
+		KUNIT_EXPECT_EQ_MSG(test, ch_cnt(ch, OBMF_CH_DEFAULT_ANSWERS),
+				    1, "channel %d", nrs[i]);
+	}
+	r = last_answer(f, CH_SERIAL);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_EQ(test, r->len, OBMF_HDR_LEN + 3);
+	KUNIT_EXPECT_EQ(test, r->msg[4], FAKE_SERIAL_NACK);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(r->msg + 5), 0);
+	r = last_answer(f, CH_GPIO);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_EQ(test, r->len, OBMF_HDR_LEN + 1);
+	KUNIT_EXPECT_EQ(test, r->msg[4], FAKE_GPIO_INTERRUPT_NOTIFY);
+	r = last_answer(f, CH_IPMI);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_BUSY);
+	KUNIT_EXPECT_EQ(test, r->len, OBMF_HDR_LEN + 1);
+	KUNIT_EXPECT_EQ(test, r->msg[4], 0x01);
+	r = last_answer(f, CH_I2C);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_BUSY);
+	KUNIT_EXPECT_EQ(test, r->msg[4], 0x01);
+	r = last_answer(f, CH_MEMDEV);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_INVALID);
+	KUNIT_EXPECT_EQ(test, r->len, OBMF_HDR_LEN);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 200, -1), 0);
+	KUNIT_EXPECT_EQ(test, if_cnt(core, OBMF_IF_RX_NO_CHANNEL), 1);
+	KUNIT_EXPECT_EQ(test, if_cnt(core, OBMF_IF_RX_EARLY), 6);
+}
+
+/*
+ * One device request per channel is kept before the channel table: a
+ * second one is dropped, counted in rx_no_channel, unless the kept one
+ * may need no answer (a GPIO datagram's command, or no payload), which
+ * then gives way. A request with no payload gets the invalid answer where
+ * its type answers every request.
+ */
+static void obmf_test_early_one_per_channel(struct kunit *test)
+{
+	static const u8 write[] = { 0x00, 0x02, 0x00, 'o', 'k' };
+	static const u8 again[] = { 0x00, 0x02, 0x00, 'n', 'o' };
+	static const u8 notify[] = { FAKE_GPIO_INTERRUPT_NOTIFY, 0x01 };
+	static const u8 dgram[] = { FAKE_GPIO_DATAGRAM, 0x01 };
+	static const u8 other[] = { 0x01, 0x00 };
+	struct obmf_fake *f =
+		early_setup(test, core_chans, ARRAY_SIZE(core_chans));
+	struct obmf_core *core = f->core;
+	struct fake_rec *r;
+
+	fake_inject(f, CH_GPIO, 0, dgram, sizeof(dgram));
+	fake_inject(f, CH_GPIO, 0, notify, sizeof(notify));
+	fake_inject(f, CH_GPIO, 0, dgram, sizeof(dgram));
+	fake_inject(f, CH_SERIAL, 0, write, sizeof(write));
+	fake_inject(f, CH_SERIAL, 0, again, sizeof(again));
+	fake_inject(f, CH_IPMI, 0, NULL, 0);
+	fake_inject(f, CH_TPM, 0, NULL, 0);
+	fake_inject(f, CH_TPM, 0, other, sizeof(other));
+	KUNIT_EXPECT_EQ(test, if_cnt(core, OBMF_IF_RX_EARLY), 8);
+	KUNIT_EXPECT_EQ(test, if_cnt(core, OBMF_IF_RX_NO_CHANNEL), 4);
+
+	KUNIT_ASSERT_EQ(test, early_bind(f), 0);
+	flush_workqueue(core->wq);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 1), 1);
+	r = last_answer(f, CH_GPIO);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_EQ(test, r->msg[4], FAKE_GPIO_INTERRUPT_NOTIFY);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_SERIAL, 1), 1);
+	r = last_answer(f, CH_SERIAL);
+	KUNIT_EXPECT_EQ(test, r->msg[4], FAKE_SERIAL_NACK);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(r->msg + 5), 0);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_IPMI, 1), 1);
+	r = last_answer(f, CH_IPMI);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_INVALID);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_TPM, 1), 1);
+	r = last_answer(f, CH_TPM);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_BUSY);
+	KUNIT_EXPECT_EQ(test, if_cnt(core, OBMF_IF_RX_MALFORMED), 1);
+	KUNIT_EXPECT_EQ(test, if_cnt(core, OBMF_IF_RX_NO_CHANNEL), 4);
+}
+
+/*
+ * A GPIO datagram before the channel table gets no answer once it is
+ * published: counted as a request no driver took
+ */
+static void obmf_test_early_datagram(struct kunit *test)
+{
+	static const u8 dgram[] = { FAKE_GPIO_DATAGRAM, 0x01 };
+	struct obmf_fake *f =
+		early_setup(test, core_chans, ARRAY_SIZE(core_chans));
+	struct obmf_channel *ch;
+
+	fake_inject(f, CH_GPIO, 0, dgram, sizeof(dgram));
+	KUNIT_EXPECT_EQ(test, if_cnt(f->core, OBMF_IF_RX_EARLY), 1);
+	KUNIT_ASSERT_EQ(test, early_bind(f), 0);
+	flush_workqueue(f->core->wq);
+	ch = f->core->chans[CH_GPIO];
+	KUNIT_ASSERT_NOT_NULL(test, ch);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 1), 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_DEVICE_REQUESTS), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_DROPPED), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEFAULT_ANSWERS), 0);
+	KUNIT_EXPECT_EQ(test, if_cnt(f->core, OBMF_IF_RX_NO_CHANNEL), 0);
+}
+
+/*
+ * A device request kept before the channel table gets no answer when the
+ * table never comes: the driver unbound before discovery, or discovery
+ * failed, which says so once, and the driver unbound after
+ */
+static void obmf_test_early_unbind(struct kunit *test)
+{
+	static const u8 write[] = { 0x00, 0x02, 0x00, 'o', 'k' };
+	struct obmf_fake *f;
+	long n;
+	int how;
+
+	for (how = 0; how < 2; how++) {
+		f = early_setup(test, core_chans, ARRAY_SIZE(core_chans));
+		fake_inject(f, CH_SERIAL, 0, write, sizeof(write));
+		KUNIT_EXPECT_EQ(test, if_cnt(f->core, OBMF_IF_RX_EARLY), 1);
+		if (how) {
+			f->read_ret = -ENODEV;
+			KUNIT_EXPECT_EQ(test, early_bind(f), -ENODEV);
+			KUNIT_EXPECT_EQ(test, obmf_core_state(f->core),
+					OBMF_FAILED);
+			flush_workqueue(f->core->wq);
+			n = ev_cnt(f->core, OBMF_EV_EARLY_UNANSWERED);
+			KUNIT_EXPECT_EQ(test, n, 1);
+		}
+		fake_unbind(f);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    fake_count(f, FAKE_SEND, CH_SERIAL, -1), 0,
+				    "how %d", how);
+	}
+}
+
+/*
+ * A device request kept before the channel table stays kept across a
+ * suspend that ends discovery, and is answered once the discovery that
+ * the resume runs publishes the table
+ */
+static void obmf_test_early_resume(struct kunit *test)
+{
+	static const u8 write[] = { 0x00, 0x02, 0x00, 'o', 'k' };
+	struct obmf_fake *f =
+		early_setup(test, core_chans, ARRAY_SIZE(core_chans));
+	struct fake_rec *r;
+
+	fake_inject(f, CH_SERIAL, 0, write, sizeof(write));
+	KUNIT_ASSERT_EQ(test, obmf_core_bind(f->core), 0);
+	KUNIT_EXPECT_EQ(test, obmf_core_quiesce(f->core), 0);
+	KUNIT_EXPECT_NE(test, f->core->bind_err, 0);
+	KUNIT_ASSERT_FALSE(test, f->core->table);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_SERIAL, -1), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_EARLY_UNANSWERED), 0);
+
+	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
+	flush_work(&f->core->bind_work);
+	KUNIT_ASSERT_EQ(test, f->core->bind_err, 0);
+	flush_workqueue(f->core->wq);
+	KUNIT_ASSERT_EQ(test, fake_count(f, FAKE_SEND, CH_SERIAL, 1), 1);
+	r = last_answer(f, CH_SERIAL);
+	KUNIT_EXPECT_EQ(test, r->msg[4], FAKE_SERIAL_NACK);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(r->msg + 5), 0);
+	KUNIT_EXPECT_EQ(test, if_cnt(f->core, OBMF_IF_RX_EARLY), 1);
+}
+
+/* The case at the publish edge, its core and what its hooks do */
+struct early_edge {
+	struct obmf_fake *f;
+	struct completion at_publish;
+	struct completion go;
+	bool hold;
+	int early_calls;
+};
+
+static struct early_edge *early_edge_x;
+
+static void early_edge_publish(struct obmf_core *core, bool published)
+{
+	static const u8 write[] = { 0x00, 0x02, 0x00, 'o', 'k' };
+	static const u8 notify[] = { FAKE_GPIO_INTERRUPT_NOTIFY, 0x01 };
+	struct early_edge *x = READ_ONCE(early_edge_x);
+
+	if (!x || core->tp != &x->f->tp)
+		return;
+	if (!published && x->hold) {
+		complete(&x->at_publish);
+		wait_for_completion_timeout(&x->go,
+					    msecs_to_jiffies(FAKE_WAIT_MS));
+	} else if (published && !x->hold) {
+		fake_inject(x->f, CH_SERIAL, 0, write, sizeof(write));
+		fake_inject(x->f, CH_GPIO, 0, notify, sizeof(notify));
+	}
+}
+
+/*
+ * Lets the held bind work publish and sweep, and waits for its end; only
+ * in the case that holds it, on the case's thread: in the other case a
+ * request that found no table would come from the bind work itself,
+ * which cannot wait for its own end
+ */
+static void early_edge_early(struct obmf_core *core)
+{
+	struct early_edge *x = READ_ONCE(early_edge_x);
+
+	if (!x || core->tp != &x->f->tp || !x->hold || x->early_calls++)
+		return;
+	complete(&x->go);
+	flush_work(&core->bind_work);
+}
+
+static void early_edge_off(void *data)
+{
+	WRITE_ONCE(obmf_core_kunit_publish_hook, NULL);
+	WRITE_ONCE(obmf_core_kunit_early_hook, NULL);
+	WRITE_ONCE(early_edge_x, NULL);
+}
+
+static struct early_edge *early_edge_start(struct kunit *test,
+					   struct obmf_fake *f, bool hold)
+{
+	struct early_edge *x = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	x->f = f;
+	x->hold = hold;
+	init_completion(&x->at_publish);
+	init_completion(&x->go);
+	ret = kunit_add_action_or_reset(test, early_edge_off, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	WRITE_ONCE(early_edge_x, x);
+	WRITE_ONCE(obmf_core_kunit_publish_hook, early_edge_publish);
+	WRITE_ONCE(obmf_core_kunit_early_hook, early_edge_early);
+	return x;
+}
+
+/*
+ * Device requests that come between the publish of the channel table and
+ * the answer of the requests kept before it take the normal path: each
+ * gets one answer, the default one, and none is kept
+ */
+static void obmf_test_early_publish_edge(struct kunit *test)
+{
+	struct obmf_fake *f =
+		early_setup(test, core_chans, ARRAY_SIZE(core_chans));
+	struct obmf_core *core = f->core;
+	struct obmf_channel *ch;
+	struct fake_rec *r;
+
+	early_edge_start(test, f, false);
+	KUNIT_ASSERT_EQ(test, early_bind(f), 0);
+	early_edge_off(NULL);
+	flush_workqueue(core->wq);
+	KUNIT_EXPECT_EQ(test, if_cnt(core, OBMF_IF_RX_EARLY), 0);
+	KUNIT_ASSERT_EQ(test, fake_count(f, FAKE_SEND, CH_SERIAL, 1), 1);
+	r = last_answer(f, CH_SERIAL);
+	KUNIT_EXPECT_EQ(test, r->msg[4], FAKE_SERIAL_NACK);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(r->msg + 5), 0);
+	KUNIT_ASSERT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 1), 1);
+	r = last_answer(f, CH_GPIO);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_EQ(test, r->msg[4], FAKE_GPIO_INTERRUPT_NOTIFY);
+	ch = core->chans[CH_SERIAL];
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_DEVICE_REQUESTS), 1);
+}
+
+/*
+ * A device request whose lookup found no channel table, and that is kept
+ * only after the table was published and the kept requests answered,
+ * finds the table at its keep and takes the normal path: one answer, none
+ * kept
+ */
+static void obmf_test_early_lookup_race(struct kunit *test)
+{
+	static const u8 write[] = { 0x00, 0x02, 0x00, 'o', 'k' };
+	struct obmf_fake *f =
+		early_setup(test, core_chans, ARRAY_SIZE(core_chans));
+	struct obmf_core *core = f->core;
+	struct early_edge *x;
+	struct fake_rec *r;
+	unsigned long t;
+
+	x = early_edge_start(test, f, true);
+	KUNIT_ASSERT_EQ(test, obmf_core_bind(core), 0);
+	t = msecs_to_jiffies(FAKE_WAIT_MS);
+	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&x->at_publish, t));
+	KUNIT_ASSERT_FALSE(test, READ_ONCE(core->table));
+	fake_inject(f, CH_SERIAL, 0, write, sizeof(write));
+	early_edge_off(NULL);
+	KUNIT_EXPECT_EQ(test, x->early_calls, 1);
+	KUNIT_ASSERT_EQ(test, core->bind_err, 0);
+	flush_workqueue(core->wq);
+	KUNIT_EXPECT_EQ(test, if_cnt(core, OBMF_IF_RX_EARLY), 0);
+	KUNIT_ASSERT_EQ(test, fake_count(f, FAKE_SEND, CH_SERIAL, 1), 1);
+	r = last_answer(f, CH_SERIAL);
+	KUNIT_EXPECT_EQ(test, r->msg[4], FAKE_SERIAL_NACK);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(r->msg + 5), 0);
+}
+
+/*
+ * A serial write too short for Table 22 that comes before the channel
+ * table is not decoded when kept: it gets the default answer, the NACK of
+ * nothing taken, and only the same write sent again after the publish
+ * gets the invalid answer of the normal path
+ */
+static void obmf_test_early_malformed(struct kunit *test)
+{
+	static const u8 shrt[] = { 0x00, 0x02 };
+	struct obmf_fake *f =
+		early_setup(test, core_chans, ARRAY_SIZE(core_chans));
+	struct obmf_core *core = f->core;
+	struct fake_rec *r;
+
+	fake_inject(f, CH_SERIAL, 0, shrt, sizeof(shrt));
+	KUNIT_ASSERT_EQ(test, early_bind(f), 0);
+	flush_workqueue(core->wq);
+	KUNIT_ASSERT_EQ(test, fake_count(f, FAKE_SEND, CH_SERIAL, 1), 1);
+	r = last_answer(f, CH_SERIAL);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_EQ(test, r->msg[4], FAKE_SERIAL_NACK);
+	KUNIT_EXPECT_EQ(test, if_cnt(core, OBMF_IF_RX_MALFORMED), 0);
+
+	fake_inject(f, CH_SERIAL, 0, shrt, sizeof(shrt));
+	flush_workqueue(core->wq);
+	KUNIT_ASSERT_EQ(test, fake_count(f, FAKE_SEND, CH_SERIAL, 1), 2);
+	r = last_answer(f, CH_SERIAL);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_INVALID);
+	KUNIT_EXPECT_EQ(test, if_cnt(core, OBMF_IF_RX_MALFORMED), 1);
+}
+
+/*
+ * The answer to a request kept before the channel table goes out once
+ * across an attached unbind right after the bind (by the channel's work,
+ * or by the unbind's answers to what is queued), and once across a
+ * suspend and resume right after the bind; which path sends it is not
+ * controlled
+ */
+static void obmf_test_early_owed_edges(struct kunit *test)
+{
+	static const u8 write[] = { 0x00, 0x02, 0x00, 'o', 'k' };
+	struct obmf_fake *f;
+	int n;
+
+	f = early_setup(test, core_chans, ARRAY_SIZE(core_chans));
+	fake_inject(f, CH_SERIAL, 0, write, sizeof(write));
+	KUNIT_ASSERT_EQ(test, early_bind(f), 0);
+	fake_unbind(f);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_SERIAL, 1), 1);
+
+	f = early_setup(test, core_chans, ARRAY_SIZE(core_chans));
+	fake_inject(f, CH_SERIAL, 0, write, sizeof(write));
+	KUNIT_ASSERT_EQ(test, early_bind(f), 0);
+	KUNIT_EXPECT_EQ(test, obmf_core_quiesce(f->core), 0);
+	n = fake_count(f, FAKE_SEND, CH_SERIAL, 1);
+	KUNIT_EXPECT_LE(test, n, 1);
+	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_SERIAL, 1), 1);
+}
+
+/*
+ * An unbind that ends discovery, with a device request kept, answers it
+ * no more and says nothing: the bind work ends without the failed state,
+ * which alone reports the requests left unanswered (the unbind is the
+ * user's own action)
+ */
+static void obmf_test_early_unbind_quiet(struct kunit *test)
+{
+	static const u8 write[] = { 0x00, 0x02, 0x00, 'o', 'k' };
+	struct obmf_fake *f =
+		early_setup(test, core_chans, ARRAY_SIZE(core_chans));
+	struct test_log *log = test_log_case(test, f->tp.dev);
+	int n;
+
+	/* the first read gets the timeout status: discovery waits again */
+	f->status_read = 1;
+	fake_inject(f, CH_SERIAL, 0, write, sizeof(write));
+	KUNIT_ASSERT_EQ(test, obmf_core_bind(f->core), 0);
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, 1));
+	KUNIT_ASSERT_FALSE(test, READ_ONCE(f->core->table));
+	fake_unbind(f);
+	n = test_log_lines(test, log, "device requests not answered");
+	KUNIT_EXPECT_EQ(test, n, 0);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_SERIAL, -1), 0);
+}
+
+/*
  * A kept channel is on from discovery, so the device may send before a
  * driver publishes its ops: the request gets the default answer whatever
  * the channel's role
@@ -3983,6 +5486,92 @@ static void obmf_test_default_answer_roles(struct kunit *test)
 				    ch_cnt(chan(f, i), OBMF_CH_DEFAULT_ANSWERS),
 				    1, "channel %d", i);
 	}
+}
+
+/* Memory device channels: role 0, role 1 (the host produces it), role 2 */
+static const struct test_chan memdev_chans[] = {
+	{ OBMF_TYPE_MEMDEV, OBMF_ROLE_PRODUCER, "md-0", 516 },
+	{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "md-1", 516 },
+	{ OBMF_TYPE_MEMDEV, OBMF_ROLE_SYMMETRIC, "md-2", 516 },
+};
+
+/* A memory device Read (OBMF-ICP 1.0.0, 5.12.1, Table 61) */
+static size_t memdev_read_req(u8 *p, u8 cmd, u32 addr, u16 size)
+{
+	p[0] = cmd;
+	put_unaligned_le32(addr, p + 1);
+	put_unaligned_le16(size, p + 5);
+	return 7;
+}
+
+/*
+ * A memory device request shorter than Command, Address and Data Size
+ * (Table 61) cannot be decoded: it is answered invalid with no payload,
+ * as the producer answers every request (Table 59), counted as malformed
+ * and as a default answer. One byte longer it is queued.
+ */
+static void obmf_test_memdev_short_invalid(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct obmf_channel *ch;
+	struct fake_rec *r;
+	u8 req[8];
+
+	fake_layout(f, memdev_chans, ARRAY_SIZE(memdev_chans));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	ch = chan(f, 2);
+	memdev_read_req(req, OBMF_MEMDEV_READ, 0, 4);
+	fake_inject(f, 2, 0, req, 6);
+	flush_workqueue(f->core->wq);
+	r = last_answer(f, 2);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_INVALID);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(r->msg + 2), 0);
+	KUNIT_EXPECT_EQ(test, if_cnt(f->core, OBMF_IF_RX_MALFORMED), 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_BAD_DREQ), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEFAULT_ANSWERS), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_TX_ANSWERS), 1);
+
+	fake_inject(f, 2, 0, req, 7);
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, if_cnt(f->core, OBMF_IF_RX_MALFORMED), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEFAULT_ANSWERS), 2);
+	r = last_answer(f, 2);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_BUSY);
+}
+
+/*
+ * A memory device read with no driver bound gets the default answer with
+ * no payload: busy (Table 4: "Channel not ready / busy") on a channel the
+ * device consumes or shares, invalid on one it produces, whose Producer
+ * never requests (Table 59)
+ */
+static void obmf_test_memdev_unbound_busy(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct fake_rec *r;
+	u8 req[7];
+	int i;
+
+	fake_layout(f, memdev_chans, ARRAY_SIZE(memdev_chans));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	memdev_read_req(req, OBMF_MEMDEV_READ, 0x10, 16);
+	for (i = 1; i <= ARRAY_SIZE(memdev_chans); i++)
+		fake_inject(f, i, 0, req, sizeof(req));
+	flush_workqueue(f->core->wq);
+	for (i = 1; i <= ARRAY_SIZE(memdev_chans); i++) {
+		r = last_answer(f, i);
+		KUNIT_EXPECT_EQ_MSG(test, r->msg[1],
+				    OBMF_HDR_RQRESP |
+					    (i == 1 ? OBMF_STATUS_INVALID :
+						      OBMF_STATUS_BUSY),
+				    "channel %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le16(r->msg + 2), 0,
+				    "channel %d", i);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    ch_cnt(chan(f, i), OBMF_CH_DEFAULT_ANSWERS),
+				    1, "channel %d", i);
+	}
+	KUNIT_EXPECT_EQ(test, if_cnt(f->core, OBMF_IF_RX_MALFORMED), 0);
 }
 
 /*
@@ -4054,8 +5643,8 @@ static void obmf_test_default_answer_gpio(struct kunit *test)
 
 /*
  * A serial write whose count runs past its data, or an empty IPMI request,
- * is malformed and answered invalid with no body but IPMI's echo, so the
- * device does not send it again; an empty GPIO request gets no answer,
+ * is malformed and answered invalid with no body but IPMI's echo, which
+ * does not ask for it again; an empty GPIO request gets no answer,
  * and a well-formed write after them still gets the NACK
  */
 static void obmf_test_dreq_malformed(struct kunit *test)
@@ -4129,8 +5718,10 @@ static void obmf_test_dreq_unanswered(struct kunit *test)
 
 /*
  * obmf_respond() on a request due no answer fails -EINVAL, and once the
- * transport has stopped -ENODEV; obmf_dreq_drop() counts the request
- * dropped. Each ends the request and sends nothing.
+ * transport has stopped -ENODEV; each ends the request and sends nothing.
+ * obmf_dreq_drop() counts a request due no answer dropped and sends
+ * nothing; one due an answer gets the default answer, once, and is not
+ * counted dropped.
  */
 static void obmf_test_respond_edges(struct kunit *test)
 {
@@ -4138,6 +5729,7 @@ static void obmf_test_respond_edges(struct kunit *test)
 	struct obmf_fake *f = core_setup(test, 0);
 	struct obmf_channel *ch = chan(f, CH_GPIO);
 	struct obmf_test_fn *fn = test_fn_publish(f, ch);
+	struct fake_rec *r;
 	u8 msg[16];
 
 	fn->keep = true;
@@ -4153,13 +5745,28 @@ static void obmf_test_respond_edges(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dreq_out(ch), 0);
 
 	fn->kept = NULL;
+	fake_inject(f, CH_GPIO, 0, dgram, sizeof(dgram));
+	flush_workqueue(f->core->wq);
+	KUNIT_ASSERT_NOT_NULL(test, fn->kept);
+	obmf_dreq_drop(&fn->fdev, fn->kept);
+	KUNIT_EXPECT_EQ(test, dreq_out(ch), 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_DROPPED), 1);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 1), 0);
+
+	fn->kept = NULL;
 	fake_rx(f, msg, gpio_notify(msg, CH_GPIO));
 	flush_workqueue(f->core->wq);
 	KUNIT_ASSERT_NOT_NULL(test, fn->kept);
 	KUNIT_EXPECT_EQ(test, dreq_out(ch), 1);
 	obmf_dreq_drop(&fn->fdev, fn->kept);
+	flush_workqueue(f->core->wq);
 	KUNIT_EXPECT_EQ(test, dreq_out(ch), 0);
 	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_DROPPED), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEFAULT_ANSWERS), 1);
+	KUNIT_ASSERT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 1), 1);
+	r = last_answer(f, CH_GPIO);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_EQ(test, r->msg[4], FAKE_GPIO_INTERRUPT_NOTIFY);
 
 	fn->kept = NULL;
 	fake_rx(f, msg, gpio_notify(msg, CH_GPIO));
@@ -4169,7 +5776,47 @@ static void obmf_test_respond_edges(struct kunit *test)
 	fake_unbind(f);
 	KUNIT_EXPECT_EQ(test, f->stop_respond_ret, -ENODEV);
 	KUNIT_EXPECT_EQ(test, f->stop_out, 0);
-	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 1), 0);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_GPIO, 1), 1);
+}
+
+/* One memory device the device consumes, for the core's own cases */
+static const struct test_chan md_consumer_chan[] = {
+	{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "img", 516 },
+};
+
+/*
+ * A read the driver of a memory device the device consumes keeps, then
+ * drops: answered busy (Table 4), with no payload, once; nothing is
+ * counted dropped, so the device's one outstanding request ends
+ */
+static void obmf_test_drop_answers(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct obmf_test_fn *fn;
+	struct obmf_channel *ch;
+	struct fake_rec *r;
+	u8 req[7];
+
+	fake_layout(f, md_consumer_chan, ARRAY_SIZE(md_consumer_chan));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	ch = chan(f, 1);
+	fn = test_fn_publish(f, ch);
+	fn->keep = true;
+	fake_inject(f, 1, 0, req, memdev_read_req(req, OBMF_MEMDEV_READ, 0, 8));
+	flush_workqueue(f->core->wq);
+	KUNIT_ASSERT_NOT_NULL(test, fn->kept);
+	KUNIT_EXPECT_TRUE(test, fn->kept->answer_due);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), 0);
+	obmf_dreq_drop(&fn->fdev, fn->kept);
+	KUNIT_EXPECT_EQ(test, dreq_out(ch), 0);
+	KUNIT_ASSERT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), 1);
+	r = last_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_BUSY);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(r->msg + 2), 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_DROPPED), 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEFAULT_ANSWERS), 1);
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), 1);
 }
 
 /*
@@ -4187,10 +5834,643 @@ static void obmf_test_stop_default_answer(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->stop_dreq_errors, 0);
 }
 
+/*
+ * A software unbind with device requests read and not yet answered: the
+ * transport stops reading, then each request gets its answer, the
+ * default one, before the transport stops; none is left for the device
+ * to wait on past the binding
+ */
+static void obmf_test_unbind_answers_queued(struct kunit *test)
+{
+	struct obmf_fake *f = core_setup(test, 0);
+	int i, last = -1, stop_rx, stop;
+	unsigned int sends;
+
+	chan(f, CH_IPMI);
+	WRITE_ONCE(f->send_sleep_chans, BIT(CH_IPMI));
+	WRITE_ONCE(f->send_sleep_ms, 200);
+	sends = READ_ONCE(f->sends);
+	for (i = 0; i < 3; i++)
+		fake_inject(f, CH_IPMI, 0, (u8[]){ 0x01, i }, 2);
+	/* the first answer is on its way, the other two queued */
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + 1));
+	fake_unbind(f);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_IPMI, 1), 3);
+	KUNIT_EXPECT_EQ(test, answers_with(f, CH_IPMI, OBMF_STATUS_BUSY), 3);
+	while ((i = fake_find(f, last + 1, FAKE_SEND, CH_IPMI, 1)) >= 0)
+		last = i;
+	stop_rx = fake_find(f, 0, FAKE_STOP_RX, -1, -1);
+	stop = fake_find(f, 0, FAKE_STOP, -1, -1);
+	KUNIT_EXPECT_GE(test, stop_rx, 0);
+	KUNIT_EXPECT_LT(test, stop_rx, stop);
+	KUNIT_EXPECT_LT(test, last, stop);
+}
+
+/* The message layer's channels */
+static struct obmf_fake *reset_setup(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+
+	fake_layout(f, core_chans, ARRAY_SIZE(core_chans));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	return f;
+}
+
+/* A driver with a channel_reset operation, published on channel @nr */
+static struct obmf_test_fn *reset_fn(struct obmf_fake *f, int nr)
+{
+	struct obmf_channel *ch = chan(f, nr);
+	struct obmf_test_fn *fn;
+
+	fn = kunit_kzalloc(f->test, sizeof(*fn), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(f->test, fn);
+	init_completion(&fn->entered);
+	init_completion(&fn->release);
+	fn->fdev.ch = ch;
+	fn->fdev.info = &ch->info;
+	ch->bound = true;
+	guard(mutex)(&ch->dispatch_lock);
+	ch->ops = &test_fn_reset_ops;
+	ch->publisher = &fn->fdev;
+	return fn;
+}
+
+/* A device request on channel @nr, delivered to its driver */
+static void reset_dreq(struct obmf_fake *f, int nr, u8 cmd)
+{
+	fake_inject(f, nr, 0, &cmd, 1);
+	flush_work(&chan(f, nr)->work);
+}
+
+/* A kept request on @fn's channel answered while every answer fails */
+static int reset_fail_answer(struct obmf_fake *f, struct obmf_test_fn *fn,
+			     int nr, int err)
+{
+	int ret;
+
+	fn->keep = true;
+	reset_dreq(f, nr, 0x31);
+	WRITE_ONCE(f->answer_ret, err);
+	ret = obmf_respond(&fn->fdev, fn->kept, OBMF_STATUS_SUCCESS, NULL, 0);
+	WRITE_ONCE(f->answer_ret, 0);
+	flush_workqueue(f->core->wq);
+	return ret;
+}
+
+/*
+ * As reset_fail_answer(), with the request @req of @len bytes, for a
+ * channel whose requests need more than a command byte
+ */
+static int reset_fail_req(struct obmf_fake *f, struct obmf_test_fn *fn, int nr,
+			  const u8 *req, size_t len, int err)
+{
+	int ret;
+
+	fn->keep = true;
+	fn->kept = NULL;
+	fake_inject(f, nr, 0, req, len);
+	flush_work(&chan(f, nr)->work);
+	KUNIT_ASSERT_NOT_NULL(f->test, fn->kept);
+	WRITE_ONCE(f->answer_ret, err);
+	ret = obmf_respond(&fn->fdev, fn->kept, OBMF_STATUS_SUCCESS, NULL, 0);
+	WRITE_ONCE(f->answer_ret, 0);
+	flush_workqueue(f->core->wq);
+	return ret;
+}
+
+/*
+ * An answer the core cannot send on a channel that is not a memory
+ * device's, here an IPMI and a serial channel whose drivers have a
+ * channel_reset operation: each is reported and counted as an answer not
+ * sent, and nothing is reset: no channel reset, no channel 0 write, no
+ * call of the operation, no request dropped. The core stays live and the next
+ * request on the channel is delivered and answered.
+ */
+static void obmf_test_answer_lost_no_reset(struct kunit *test)
+{
+	static const u8 write[] = { 0x00, 0x02, 0x00, 'o', 'k' };
+	static const int nr[] = { CH_IPMI, CH_SERIAL };
+	struct obmf_fake *f = reset_setup(test);
+	struct obmf_test_fn *a = reset_fn(f, CH_IPMI);
+	struct obmf_test_fn *b = reset_fn(f, CH_SERIAL);
+	struct test_log *log = test_log_case(test, f->tp.dev);
+	int ch0 = fake_count(f, FAKE_SEND, 0, 0);
+	unsigned int sends;
+	int i;
+
+	memset(&chop, 0, sizeof(chop));
+	KUNIT_EXPECT_EQ(test, reset_fail_answer(f, a, CH_IPMI, -EIO), -EIO);
+	KUNIT_EXPECT_EQ(test,
+			reset_fail_req(f, b, CH_SERIAL, write, sizeof(write),
+				       -EPIPE),
+			-EPIPE);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_ANSWER_NOT_SENT), 2);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "answer not sent"), 2);
+	/* no "channel N: reset: ..." or "channel N: reset failed" */
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, ": reset"), 0);
+	for (i = 0; i < ARRAY_SIZE(nr); i++) {
+		struct obmf_channel *ch = chan(f, nr[i]);
+
+		KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_TX_ERRORS), 1);
+		KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 0);
+		KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DISCARDED), 0);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->reset_due));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->reset_drop));
+	}
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 0);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 0, 0), ch0);
+	KUNIT_EXPECT_EQ(test, chop.calls, 0);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+
+	/* the next request on the channel is delivered and answered */
+	a->keep = false;
+	sends = fake_count(f, FAKE_SEND, CH_IPMI, 1);
+	reset_dreq(f, CH_IPMI, 0x32);
+	KUNIT_EXPECT_EQ(test, atomic_read(&a->calls), 2);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_IPMI, 1), sends + 1);
+	fake_unbind(f);
+}
+
+/*
+ * A default answer that cannot be sent on a memory device channel of
+ * each role, no driver bound. The reset clears CHANNEL_ENABLE, which the
+ * host switches only on a channel the device consumes: on role 0 and
+ * role 2 the answer is reported and counted and nothing is reset, no
+ * channel 0 message and CHANNEL_CONTROL as it was; on role 1, switched
+ * on first, the channel is reset alone by one write, CHANNEL_RESET with
+ * CHANNEL_ENABLE clear, which clears the record of the switch.
+ */
+static void obmf_test_md_role_reset(struct kunit *test)
+{
+	static const int nr[] = { 1, 3, 2 };
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct obmf_channel *ch;
+	u8 req[7], ctl, now;
+	int i, ch0, w;
+
+	fake_layout(f, memdev_chans, ARRAY_SIZE(memdev_chans));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	WRITE_ONCE(f->chreset_nr, 2);
+	memdev_read_req(req, OBMF_MEMDEV_READ, 0x10, 16);
+	for (i = 0; i < ARRAY_SIZE(nr); i++) {
+		ch = chan(f, nr[i]);
+		KUNIT_ASSERT_EQ(test, ch->info.role, nr[i] - 1);
+		if (nr[i] == 2) {
+			KUNIT_ASSERT_EQ(test, obmf_ch_enable(ch, true), 0);
+			KUNIT_ASSERT_TRUE(test, READ_ONCE(ch->may_be_on));
+		}
+		scoped_guard(spinlock_irqsave, &f->lock)
+			ctl = f->mem[fake_ch_off(f, nr[i]) + FAKE_CH_CONTROL];
+		ch0 = fake_count(f, FAKE_SEND, 0, 0);
+		w = ch0_writes(f);
+		WRITE_ONCE(f->answer_once, true);
+		WRITE_ONCE(f->answer_ret, -EIO);
+		fake_inject(f, nr[i], 0, req, sizeof(req));
+		flush_workqueue(f->core->wq);
+		flush_work(&ch->reset_work);
+		KUNIT_EXPECT_EQ_MSG(test, ch_cnt(ch, OBMF_CH_DEFAULT_ANSWERS),
+				    1, "channel %d", nr[i]);
+		KUNIT_EXPECT_EQ_MSG(test, ch_cnt(ch, OBMF_CH_TX_ERRORS), 1,
+				    "channel %d", nr[i]);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->reset_due));
+		if (nr[i] == 2) {
+			KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 1);
+			KUNIT_EXPECT_EQ(test, f->chresets, 1);
+			KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1);
+			KUNIT_EXPECT_EQ(test, ch0_write_byte(f, w),
+					OBMF_CH_CONTROL_RESET);
+			scoped_guard(spinlock_irqsave, &f->lock)
+				now = f->mem[fake_ch_off(f, 2) +
+					     FAKE_CH_CONTROL];
+			KUNIT_EXPECT_EQ(test, now, 0);
+			KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->may_be_on));
+			continue;
+		}
+		KUNIT_EXPECT_EQ_MSG(test, ch_cnt(ch, OBMF_CH_RESETS), 0,
+				    "channel %d", nr[i]);
+		KUNIT_EXPECT_EQ_MSG(test, fake_count(f, FAKE_SEND, 0, 0), ch0,
+				    "channel %d", nr[i]);
+		scoped_guard(spinlock_irqsave, &f->lock)
+			now = f->mem[fake_ch_off(f, nr[i]) + FAKE_CH_CONTROL];
+		KUNIT_EXPECT_EQ_MSG(test, now, ctl, "channel %d", nr[i]);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->reset_drop));
+	}
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_ANSWER_NOT_SENT), 3);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET), 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 0);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+}
+
+/*
+ * A driver with a channel_reset operation writes the reset of its memory
+ * device channel (DEVICE_ROLE 1) itself: the core calls it from the
+ * channel reset, without dispatch_lock, and writes no CHANNEL_CONTROL of
+ * its own; the driver's write keeps CHANNEL_ENABLE set and the record of
+ * the switch on (in Errata 1 (3 Dec 2026) the write is CHANNEL_RESET alone, and
+ * the record follows the device's CHANNEL_ENABLED after the reset: off,
+ * as this driver does not switch the channel on again), and the reset is
+ * counted. The helper refuses a call
+ * from outside that operation, nothing sent. A failed operation fails
+ * the reset, reported, nothing written.
+ */
+static void obmf_test_md_ch_reset_op(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct obmf_channel *ch;
+	struct obmf_test_fn *fn;
+	int ch0, w, ret = 0;
+	u8 req[7], ctl;
+	bool sent = true;
+
+	fake_layout(f, memdev_chans, ARRAY_SIZE(memdev_chans));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	ch = chan(f, 2);
+	fn = reset_fn(f, 2);
+	memset(&chop, 0, sizeof(chop));
+	chop.on = true;
+	WRITE_ONCE(f->chreset_nr, 2);
+	memdev_read_req(req, OBMF_MEMDEV_READ, 0x10, 16);
+
+	ch0 = fake_count(f, FAKE_SEND, 0, 0);
+	obmf_test_warns(test)
+	{
+		ret = obmf_fdev_reset(&fn->fdev, true, &sent);
+	}
+	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+	KUNIT_EXPECT_FALSE(test, sent);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 0, 0), ch0);
+
+	w = ch0_writes(f);
+	reset_fail_req(f, fn, 2, req, sizeof(req), -EIO);
+	flush_work(&ch->reset_work);
+	KUNIT_EXPECT_EQ(test, chop.calls, 1);
+	KUNIT_EXPECT_TRUE(test, chop.in_work);
+	KUNIT_EXPECT_FALSE(test, chop.dispatch_held);
+	KUNIT_EXPECT_EQ(test, f->chresets, 1);
+	/* the driver's write alone, RESET with ENABLE in the 1.0.0 layout */
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1);
+	KUNIT_EXPECT_EQ(test, ch0_write_byte(f, w), FAKE_RESET_ON);
+	scoped_guard(spinlock_irqsave, &f->lock)
+		ctl = f->mem[fake_ch_off(f, 2) + FAKE_CH_CONTROL];
+	KUNIT_EXPECT_EQ(test, ctl, FAKE_CTL_TAKEN);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ch->may_be_on), !FAKE_RESWITCH);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 1);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->reset_drop));
+
+	chop.err = -EIO;
+	w = ch0_writes(f);
+	reset_fail_req(f, fn, 2, req, sizeof(req), -EIO);
+	flush_work(&ch->reset_work);
+	KUNIT_EXPECT_EQ(test, chop.calls, 2);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 1);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->reset_drop));
+	fake_unbind(f);
+}
+
+/* A driver's publish and switch on against the core's own channel reset */
+static struct {
+	struct completion at_write, go, published;
+	struct work_struct publish;
+	struct obmf_test_fn *fn;
+	int on_ret;
+} chpub;
+
+static void chpub_core_hook(struct obmf_channel *ch)
+{
+	complete(&chpub.at_write);
+	wait_for_completion_timeout(&chpub.go, msecs_to_jiffies(FAKE_WAIT_MS));
+}
+
+/* What a probe does: publish the operations, then switch the channel on */
+static void chpub_work(struct work_struct *work)
+{
+	struct obmf_test_fn *fn = chpub.fn;
+	struct obmf_channel *ch = fn->fdev.ch;
+
+	scoped_guard(mutex, &ch->dispatch_lock) {
+		ch->ops = &test_fn_reset_ops;
+		ch->publisher = &fn->fdev;
+	}
+	chpub.on_ret = obmf_fdev_switch(&fn->fdev, true);
+	complete(&chpub.published);
+}
+
+static void chpub_off(void *data)
+{
+	WRITE_ONCE(obmf_core_kunit_ch_reset_core_hook, NULL);
+	complete(&chpub.go);
+	flush_work(&chpub.publish);
+}
+
+/*
+ * A memory device channel (DEVICE_ROLE 1) reset with no driver
+ * published: the core writes CHANNEL_RESET itself, CHANNEL_ENABLE clear.
+ * A driver that publishes while that write is about to go out, then
+ * switches the channel on, waits for it: the device sees the reset, then
+ * the switch on, and the channel ends on, the record of the switch set,
+ * the driver's channel_reset not called.
+ */
+static void obmf_test_md_ch_reset_publish(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	unsigned long wait = msecs_to_jiffies(FAKE_WAIT_MS);
+	struct obmf_channel *ch;
+	struct obmf_test_fn *fn;
+	u8 req[7], ctl;
+	bool early, done;
+	int w;
+
+	fake_layout(f, memdev_chans, ARRAY_SIZE(memdev_chans));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	ch = chan(f, 2);
+	fn = kunit_kzalloc(test, sizeof(*fn), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fn);
+	init_completion(&fn->entered);
+	init_completion(&fn->release);
+	fn->fdev.ch = ch;
+	fn->fdev.info = &ch->info;
+	ch->bound = true;
+	memset(&chop, 0, sizeof(chop));
+	chop.on = true;
+	chpub.fn = fn;
+	chpub.on_ret = -EINVAL;
+	init_completion(&chpub.at_write);
+	init_completion(&chpub.go);
+	init_completion(&chpub.published);
+	INIT_WORK(&chpub.publish, chpub_work);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, chpub_off, NULL),
+			0);
+	WRITE_ONCE(f->chreset_nr, 2);
+	WRITE_ONCE(obmf_core_kunit_ch_reset_core_hook, chpub_core_hook);
+	w = ch0_writes(f);
+	/* the default answer to a read, its send failing */
+	WRITE_ONCE(f->answer_once, true);
+	WRITE_ONCE(f->answer_ret, -EIO);
+	fake_inject(f, 2, 0, req,
+		    memdev_read_req(req, OBMF_MEMDEV_READ, 0x10, 16));
+	KUNIT_ASSERT_TRUE(test,
+			  wait_for_completion_timeout(&chpub.at_write, wait));
+	queue_work(system_unbound_wq, &chpub.publish);
+	early = wait_for_completion_timeout(&chpub.published,
+					    msecs_to_jiffies(300));
+	complete(&chpub.go);
+	/* One complete(): a publish within the 300 ms took it */
+	done = early || wait_for_completion_timeout(&chpub.published, wait);
+	KUNIT_ASSERT_TRUE(test, done);
+	flush_work(&ch->reset_work);
+	WRITE_ONCE(obmf_core_kunit_ch_reset_core_hook, NULL);
+	KUNIT_EXPECT_FALSE(test, early);
+	KUNIT_EXPECT_EQ(test, chpub.on_ret, 0);
+	KUNIT_EXPECT_EQ(test, chop.calls, 0);
+	KUNIT_EXPECT_EQ(test, f->chresets, 1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 2);
+	KUNIT_EXPECT_EQ(test, ch0_write_byte(f, w), OBMF_CH_CONTROL_RESET);
+	KUNIT_EXPECT_EQ(test, ch0_write_byte(f, w + 1), FAKE_SW_ON);
+	scoped_guard(spinlock_irqsave, &f->lock)
+		ctl = f->mem[fake_ch_off(f, 2) + FAKE_CH_CONTROL];
+	KUNIT_EXPECT_EQ(test, ctl, FAKE_CTL_TAKEN);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->may_be_on));
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 1);
+	fake_unbind(f);
+}
+
+/* The driver of the case below: enabled, then published when told */
+static struct {
+	struct completion enabled, start;
+	struct work_struct reg;
+	int reg_ret;
+} chprobe;
+
+static const struct obmf_fdev_ops chprobe_ops = {
+	.channel_reset = test_fn_channel_reset,
+};
+
+static int chprobe_probe(struct auxiliary_device *adev,
+			 const struct auxiliary_device_id *id)
+{
+	struct obmf_fdev *fdev = to_obmf_fdev(adev);
+	int ret;
+
+	ret = devm_obmf_enable(fdev);
+	complete(&chprobe.enabled);
+	if (ret)
+		return ret;
+	wait_for_completion_timeout(&chprobe.start,
+				    msecs_to_jiffies(FAKE_WAIT_MS));
+	ret = devm_obmf_publish(fdev, &chprobe_ops);
+	if (!ret)
+		chpub.on_ret = obmf_fdev_switch(fdev, true);
+	complete(&chpub.published);
+	return ret;
+}
+
+static const struct auxiliary_device_id chprobe_ids[] = {
+	{ .name = "obmf.test-memdev_host" },
+	{}
+};
+
+static struct auxiliary_driver chprobe_driver = {
+	.name = "test-chprobe",
+	.probe = chprobe_probe,
+	.id_table = chprobe_ids,
+};
+
+static void chprobe_reg_work(struct work_struct *work)
+{
+	chprobe.reg_ret = auxiliary_driver_register(&chprobe_driver);
+}
+
+static void chprobe_off(void *data)
+{
+	WRITE_ONCE(obmf_core_kunit_ch_reset_core_hook, NULL);
+	complete(&chprobe.start);
+	complete(&chpub.go);
+	flush_work(&chprobe.reg);
+	if (!chprobe.reg_ret)
+		auxiliary_driver_unregister(&chprobe_driver);
+}
+
+/*
+ * The same through a driver's probe: devm_obmf_publish() called while
+ * the core's own reset write is about to go out waits for that write,
+ * so the driver's switch on reaches the device after the reset, and the
+ * channel ends on with the driver's operations in place
+ */
+static void obmf_test_md_ch_reset_probe(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	unsigned long wait = msecs_to_jiffies(FAKE_WAIT_MS);
+	struct obmf_channel *ch;
+	u8 req[7], ctl;
+	bool early, done;
+	int w;
+
+	fake_layout(f, memdev_chans, ARRAY_SIZE(memdev_chans));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	ch = f->core->chans[2];
+	KUNIT_ASSERT_NOT_NULL(test, ch);
+	KUNIT_ASSERT_NOT_NULL(test, ch->fdev);
+	KUNIT_ASSERT_NULL(test, ch->fdev->adev.dev.driver);
+	/* found on, so a publish that came first would switch it off */
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(ch->may_be_on));
+	memset(&chop, 0, sizeof(chop));
+	chpub.on_ret = -EINVAL;
+	chprobe.reg_ret = -EINVAL;
+	init_completion(&chpub.at_write);
+	init_completion(&chpub.go);
+	init_completion(&chpub.published);
+	init_completion(&chprobe.enabled);
+	init_completion(&chprobe.start);
+	INIT_WORK(&chprobe.reg, chprobe_reg_work);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, chprobe_off, NULL), 0);
+	queue_work(system_unbound_wq, &chprobe.reg);
+	KUNIT_ASSERT_TRUE(test,
+			  wait_for_completion_timeout(&chprobe.enabled, wait));
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(ch->bound));
+	WRITE_ONCE(f->chreset_nr, 2);
+	WRITE_ONCE(obmf_core_kunit_ch_reset_core_hook, chpub_core_hook);
+	w = ch0_writes(f);
+	/* the default answer to a read, its send failing */
+	WRITE_ONCE(f->answer_once, true);
+	WRITE_ONCE(f->answer_ret, -EIO);
+	fake_inject(f, 2, 0, req,
+		    memdev_read_req(req, OBMF_MEMDEV_READ, 0x10, 16));
+	KUNIT_ASSERT_TRUE(test,
+			  wait_for_completion_timeout(&chpub.at_write, wait));
+	complete(&chprobe.start);
+	early = wait_for_completion_timeout(&chpub.published,
+					    msecs_to_jiffies(300));
+	complete(&chpub.go);
+	done = early || wait_for_completion_timeout(&chpub.published, wait);
+	KUNIT_ASSERT_TRUE(test, done);
+	flush_work(&chprobe.reg);
+	flush_work(&ch->reset_work);
+	WRITE_ONCE(obmf_core_kunit_ch_reset_core_hook, NULL);
+	KUNIT_EXPECT_FALSE(test, early);
+	KUNIT_EXPECT_EQ(test, chprobe.reg_ret, 0);
+	KUNIT_EXPECT_PTR_EQ(test, ch->fdev->adev.dev.driver,
+			    &chprobe_driver.driver);
+	KUNIT_EXPECT_EQ(test, chpub.on_ret, 0);
+	KUNIT_EXPECT_EQ(test, chop.calls, 0);
+	KUNIT_EXPECT_EQ(test, f->chresets, 1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 2);
+	KUNIT_EXPECT_EQ(test, ch0_write_byte(f, w), OBMF_CH_CONTROL_RESET);
+	KUNIT_EXPECT_EQ(test, ch0_write_byte(f, w + 1), FAKE_SW_ON);
+	scoped_guard(spinlock_irqsave, &f->lock)
+		ctl = f->mem[fake_ch_off(f, 2) + FAKE_CH_CONTROL];
+	KUNIT_EXPECT_EQ(test, ctl, FAKE_CTL_TAKEN);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->may_be_on));
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 1);
+	scoped_guard(mutex, &ch->dispatch_lock) {
+		KUNIT_EXPECT_PTR_EQ(test, ch->ops, &chprobe_ops);
+		KUNIT_EXPECT_PTR_EQ(test, ch->publisher, ch->fdev);
+	}
+}
+
+/*
+ * The test-only hooks of the channel reset's start and of the unbind's
+ * check: the reset waits until the unbind has checked, and the unbind
+ * then lets it run before it goes on
+ */
+static struct completion test_gone_in, test_gone_go;
+static struct obmf_channel *test_gone_ch;
+
+static void test_gone_reset_hook(struct obmf_core *core)
+{
+	complete(&test_gone_in);
+	wait_for_completion_timeout(&test_gone_go,
+				    msecs_to_jiffies(FAKE_WAIT_MS));
+}
+
+static void test_gone_unbind_hook(struct obmf_core *core)
+{
+	complete(&test_gone_go);
+	if (test_gone_ch)
+		flush_work(&test_gone_ch->reset_work);
+}
+
+static void test_gone_hooks_off(void *data)
+{
+	WRITE_ONCE(obmf_core_kunit_ch_reset_start_hook, NULL);
+	WRITE_ONCE(obmf_core_kunit_unbind_hook, NULL);
+	test_gone_ch = NULL;
+}
+
+static void test_gone_hooks(struct kunit *test, struct obmf_channel *ch)
+{
+	int ret;
+
+	init_completion(&test_gone_in);
+	init_completion(&test_gone_go);
+	test_gone_ch = ch;
+	WRITE_ONCE(obmf_core_kunit_ch_reset_start_hook, test_gone_reset_hook);
+	WRITE_ONCE(obmf_core_kunit_unbind_hook, test_gone_unbind_hook);
+	ret = kunit_add_action_or_reset(test, test_gone_hooks_off, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+}
+
+static bool reset_mark(struct obmf_channel *ch, bool failed)
+{
+	guard(spinlock_irqsave)(&ch->dreq_lock);
+	return obmf_ch_mark_reset(ch, failed);
+}
+
+/*
+ * Failed channel resets on channels 1 and 65, whose marks lie in different
+ * words of the core's bitmap: obmf/state reads needs_reset while either is
+ * marked, in each order of their ends, and live once neither is; a mark
+ * set or cleared again changes nothing and is not counted.
+ */
+static void obmf_test_reset_failed_words(struct kunit *test)
+{
+	static const u8 nr[] = { 1, 65 };
+	struct obmf_core *core = kunit_kzalloc(test, sizeof(*core), GFP_KERNEL);
+	struct obmf_channel *ch[ARRAY_SIZE(nr)];
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, core);
+	core->ch0 = kunit_kzalloc(test, sizeof(*core->ch0), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, core->ch0);
+	core->state = OBMF_LIVE;
+	core->added = true;
+	KUNIT_ASSERT_NE(test, BIT_WORD(nr[0]), BIT_WORD(nr[1]));
+	for (i = 0; i < ARRAY_SIZE(nr); i++) {
+		ch[i] = kunit_kzalloc(test, sizeof(*ch[i]), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, ch[i]);
+		ch[i]->core = core;
+		ch[i]->info.number = nr[i];
+		spin_lock_init(&ch[i]->dreq_lock);
+	}
+
+	KUNIT_EXPECT_TRUE(test, reset_mark(ch[0], true));
+	KUNIT_EXPECT_EQ(test, obmf_core_intf_state(core),
+			OBMF_INTF_NEEDS_RESET);
+	KUNIT_EXPECT_TRUE(test, reset_mark(ch[1], true));
+	KUNIT_EXPECT_FALSE(test, reset_mark(ch[1], true));
+	KUNIT_EXPECT_EQ(test, atomic_read(&core->nr_reset_failed), 2);
+	/* Channel 1 ends first; then it fails again and 65 ends */
+	KUNIT_EXPECT_TRUE(test, reset_mark(ch[0], false));
+	KUNIT_EXPECT_FALSE(test, reset_mark(ch[0], false));
+	KUNIT_EXPECT_EQ(test, obmf_core_intf_state(core),
+			OBMF_INTF_NEEDS_RESET);
+	KUNIT_EXPECT_TRUE(test, reset_mark(ch[0], true));
+	KUNIT_EXPECT_TRUE(test, reset_mark(ch[1], false));
+	KUNIT_EXPECT_EQ(test, obmf_core_intf_state(core),
+			OBMF_INTF_NEEDS_RESET);
+	KUNIT_EXPECT_TRUE(test, reset_mark(ch[0], false));
+	KUNIT_EXPECT_EQ(test, atomic_read(&core->nr_reset_failed), 0);
+	KUNIT_EXPECT_EQ(test, obmf_core_intf_state(core), OBMF_INTF_LIVE);
+}
+
 static struct kunit_case obmf_core_cases[] = {
 	KUNIT_CASE(obmf_test_request_encode),
 	KUNIT_CASE(obmf_test_request_lengths),
+	KUNIT_CASE(obmf_test_reply_longer),
 	KUNIT_CASE(obmf_test_echo_masks),
+	KUNIT_CASE(obmf_test_echo_whole_byte),
 	KUNIT_CASE(obmf_test_mmio_forms),
 	KUNIT_CASE(obmf_test_status_errno),
 	KUNIT_CASE(obmf_test_status_types),
@@ -4203,17 +6483,35 @@ static struct kunit_case obmf_core_cases[] = {
 	KUNIT_CASE(obmf_test_first_reply_wins),
 	KUNIT_CASE(obmf_test_late_reply),
 	KUNIT_CASE_SLOW(obmf_test_late_hold),
-	KUNIT_CASE(obmf_test_reply_other_channel),
+	KUNIT_CASE(obmf_test_hold_unbind),
+	KUNIT_CASE_SLOW(obmf_test_reply_other_channel),
 	KUNIT_CASE(obmf_test_reply_at_expiry),
 	KUNIT_CASE(obmf_test_stale_completion),
 	KUNIT_CASE(obmf_test_send_errors),
 	KUNIT_CASE(obmf_test_rx_malformed),
 	KUNIT_CASE(obmf_test_rx_before_publish),
+	KUNIT_CASE(obmf_test_early_answers),
+	KUNIT_CASE(obmf_test_early_one_per_channel),
+	KUNIT_CASE(obmf_test_early_datagram),
+	KUNIT_CASE(obmf_test_early_unbind),
+	KUNIT_CASE(obmf_test_early_resume),
+	KUNIT_CASE(obmf_test_early_publish_edge),
+	KUNIT_CASE(obmf_test_early_lookup_race),
+	KUNIT_CASE(obmf_test_early_malformed),
+	KUNIT_CASE(obmf_test_early_owed_edges),
+	KUNIT_CASE_SLOW(obmf_test_early_unbind_quiet),
 	KUNIT_CASE(obmf_test_late_reply_limit),
 	KUNIT_CASE(obmf_test_late_reply_resume),
+	KUNIT_CASE(obmf_test_hold_across_suspend),
+	KUNIT_CASE(obmf_test_hold_resume_race),
 	KUNIT_CASE(obmf_test_fatal),
 	KUNIT_CASE(obmf_test_stopped),
 	KUNIT_CASE(obmf_test_unplug_waiters),
+	KUNIT_CASE(obmf_test_unplug_queued),
+	KUNIT_CASE(obmf_test_unplug_sending),
+	KUNIT_CASE(obmf_test_owed_unplug),
+	KUNIT_CASE(obmf_test_owed_failed),
+	KUNIT_CASE(obmf_test_owed_queued),
 	KUNIT_CASE(obmf_test_quiesce_armed_reply),
 	KUNIT_CASE(obmf_test_quiesce_armed_timeout),
 	KUNIT_CASE(obmf_test_quiesce_new_request),
@@ -4228,13 +6526,23 @@ static struct kunit_case obmf_core_cases[] = {
 	KUNIT_CASE(obmf_test_dreq_max_depth),
 	KUNIT_CASE(obmf_test_default_answers),
 	KUNIT_CASE(obmf_test_default_answer_roles),
+	KUNIT_CASE(obmf_test_memdev_short_invalid),
+	KUNIT_CASE(obmf_test_memdev_unbound_busy),
 	KUNIT_CASE(obmf_test_default_answer_gpio),
 	KUNIT_CASE(obmf_test_dreq_malformed),
 	KUNIT_CASE(obmf_test_dreq_unanswered),
 	KUNIT_CASE(obmf_test_respond_edges),
+	KUNIT_CASE(obmf_test_drop_answers),
 	KUNIT_CASE(obmf_test_stop_default_answer),
+	KUNIT_CASE(obmf_test_unbind_answers_queued),
+	KUNIT_CASE(obmf_test_answer_lost_no_reset),
+	KUNIT_CASE(obmf_test_md_role_reset),
+	KUNIT_CASE(obmf_test_md_ch_reset_op),
+	KUNIT_CASE(obmf_test_md_ch_reset_publish),
+	KUNIT_CASE(obmf_test_md_ch_reset_probe),
 	KUNIT_CASE(obmf_test_unbind_kept),
 	KUNIT_CASE_SLOW(obmf_test_ch_unbind_silent),
+	KUNIT_CASE_SLOW(obmf_test_core_unbind_held),
 	KUNIT_CASE(obmf_test_ch_unbind_send_timeout),
 	KUNIT_CASE_SLOW(obmf_test_ch_unbind_transient),
 	KUNIT_CASE(obmf_test_ch_unbind_answer_timeout),
@@ -4245,6 +6553,7 @@ static struct kunit_case obmf_core_cases[] = {
 	KUNIT_CASE(obmf_test_dreq_len_bounds),
 	KUNIT_CASE(obmf_test_pm_failed),
 	KUNIT_CASE(obmf_test_pm_unbinding),
+	KUNIT_CASE(obmf_test_reset_failed_words),
 	{}
 };
 
@@ -4328,7 +6637,8 @@ static void disc_check(struct kunit *test, struct obmf_fake *f)
 	KUNIT_EXPECT_EQ(test, ch->info.type, OBMF_TYPE_I2C_CONTROLLER);
 	KUNIT_EXPECT_STREQ(test, ch->info.name, "i2c-0");
 	KUNIT_EXPECT_EQ(test, ch->info.max_req,
-			min_t(size_t, 72, f->tp.max_tx_msg) - OBMF_HDR_LEN);
+			min_t(size_t, 72 - FAKE_LIMIT_HDR,
+			      f->tp.max_tx_msg - OBMF_HDR_LEN));
 	ch = chan(f, 2);
 	KUNIT_EXPECT_EQ(test, ch->info.type, OBMF_TYPE_SERIAL);
 	KUNIT_EXPECT_STREQ(test, ch->info.name, "uart\xc3\xa9");
@@ -4339,25 +6649,30 @@ static void disc_check(struct kunit *test, struct obmf_fake *f)
 	KUNIT_EXPECT_STREQ(test, ch->info.name, "");
 	KUNIT_EXPECT_NULL(test, core->chans[4]);
 
-	/* reads cut to channel 0's chunk, at increasing addresses */
+	/*
+	 * reads cut to channel 0's chunk, which the caller checks; the 100
+	 * configuration bytes take two
+	 */
 	cfg = fake_ch_off(f, 2) + FAKE_CH_HDR_LEN;
 	i = -1;
 	while ((i = fake_find(f, i + 1, FAKE_SEND, 0, 0)) >= 0) {
 		r = &f->log[i];
+		if ((r->msg[OBMF_HDR_LEN] & 7) != FAKE_SHORT_READ)
+			continue;
 		KUNIT_EXPECT_LE(test, get_unaligned_le16(r->msg + 10),
 				core->ch0_chunk);
 		if (get_unaligned_le32(r->msg + 6) == cfg)
 			KUNIT_EXPECT_EQ(test, get_unaligned_le16(r->msg + 10),
-					64);
-		if (get_unaligned_le32(r->msg + 6) == cfg + 64)
+					core->ch0_chunk);
+		if (get_unaligned_le32(r->msg + 6) == cfg + core->ch0_chunk)
 			KUNIT_EXPECT_EQ(test, get_unaligned_le16(r->msg + 10),
-					36);
+					100 - core->ch0_chunk);
 	}
 }
 
 /*
- * Discovery, in both forms of the channel 0 short read response and on the
- * smallest link (4 + 64)
+ * Discovery, in both forms of the channel 0 short read response, the
+ * second on the smallest link that carries a 64-byte payload (4 + 64)
  */
 static void obmf_test_discover(struct kunit *test)
 {
@@ -4365,8 +6680,10 @@ static void obmf_test_discover(struct kunit *test)
 
 	f = fake_create(test, FAKE_MAX_MSG, 0);
 	fake_layout(f, disc_chans, ARRAY_SIZE(disc_chans));
+	f->head = false;
 	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
 	disc_check(test, f);
+	KUNIT_EXPECT_EQ(test, f->core->ch0_chunk, 62);
 	KUNIT_EXPECT_EQ(test, f->hdr_reads, 2);
 	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_PROTOCOL_ERRORS), 0);
 
@@ -4375,8 +6692,48 @@ static void obmf_test_discover(struct kunit *test)
 	f->head = true;
 	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
 	disc_check(test, f);
-	KUNIT_EXPECT_EQ(test, f->core->ch0_chunk, 64);
+	KUNIT_EXPECT_EQ(test, f->core->ch0_chunk, 62);
 	KUNIT_EXPECT_EQ(test, f->core->mmio_form, OBMF_MMIO_FORM_HEAD);
+}
+
+/*
+ * A device that takes channel 0 reads of a 64-byte response payload, the
+ * MMIO head included, and no response over its read transfer size: each
+ * read asks at most 62 bytes, and at most the transfer size less the
+ * header and the head, so none is refused; on a transfer size of 64, 58.
+ * Each limit reports on its own.
+ */
+static void obmf_test_ch0_read_least(struct kunit *test)
+{
+	static const struct {
+		size_t max_msg;
+		size_t chunk;
+	} v[] = {
+		{ FAKE_MAX_MSG, 62 },
+		{ OBMF_HDR_LEN + 64, 62 },
+		{ 64, 58 },
+	};
+	struct obmf_fake *f;
+	long errs;
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(v); i++) {
+		f = fake_create(test, v[i].max_msg, 0);
+		fake_layout(f, disc_chans, ARRAY_SIZE(disc_chans));
+		f->head = true;
+		f->ch0_least = true;
+		ret = fake_bind(f);
+		KUNIT_EXPECT_EQ_MSG(test, f->ch0_refused, 0, "limit %zu",
+				    v[i].max_msg);
+		KUNIT_EXPECT_EQ_MSG(test, ret, 0, "limit %zu", v[i].max_msg);
+		if (ret)
+			continue;
+		KUNIT_EXPECT_EQ_MSG(test, f->core->ch0_chunk, v[i].chunk,
+				    "limit %zu", v[i].max_msg);
+		errs = ch_cnt(f->core->ch0, OBMF_CH_PROTOCOL_ERRORS);
+		KUNIT_EXPECT_EQ_MSG(test, errs, 0, "limit %zu", v[i].max_msg);
+		disc_check(test, f);
+	}
 }
 
 /*
@@ -4386,9 +6743,10 @@ static void obmf_test_discover(struct kunit *test)
 static void obmf_test_ch_regs(struct kunit *test)
 {
 	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	u8 status, specific, control;
 	struct obmf_fdev *fdev;
-	u8 status, specific;
 	struct fake_rec *r;
+	unsigned int n;
 	u8 *h;
 	int i;
 
@@ -4398,29 +6756,117 @@ static void obmf_test_ch_regs(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, fdev);
 	h = f->mem + fake_ch_off(f, 1);
 
-	h[OBMF_CH_REG_STATUS] = 0x81;
-	h[OBMF_CH_REG_SPECIFIC_STATUS] = 0x42;
+	h[FAKE_CH_STATUS] = 0x81;
+	h[FAKE_CH_SPEC_STATUS] = 0x42;
 	KUNIT_EXPECT_EQ(test, obmf_ch_status_read(fdev, &status, &specific), 0);
 	KUNIT_EXPECT_EQ(test, status, 0x81);
 	KUNIT_EXPECT_EQ(test, specific, 0x42);
 
-	h[OBMF_CH_REG_SPECIFIC_CONTROL] = 0xa5;
+	h[FAKE_CH_SPEC_CONTROL] = 0xa5;
 	KUNIT_EXPECT_EQ(test, obmf_ch_control_update(fdev, 0x0f, 0x03), 0);
-	KUNIT_EXPECT_EQ(test, h[OBMF_CH_REG_SPECIFIC_CONTROL], 0xa3);
+	KUNIT_EXPECT_EQ(test, h[FAKE_CH_SPEC_CONTROL], 0xa3);
 	i = send_index(f, 0);
 	KUNIT_ASSERT_GE(test, i, 0);
 	r = &f->log[i];
 	KUNIT_EXPECT_EQ(test, r->len, OBMF_HDR_LEN + 7);
 	KUNIT_EXPECT_EQ(test, r->msg[4], FAKE_SHORT_WRITE);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(r->msg + 6),
-			fake_ch_off(f, 1) + OBMF_CH_REG_SPECIFIC_CONTROL);
+			fake_ch_off(f, 1) + FAKE_CH_SPEC_CONTROL);
 	KUNIT_EXPECT_EQ(test, r->msg[10], 0xa3);
 
 	/* A mask of 0 changes nothing and sends nothing */
 	i = READ_ONCE(f->sends);
 	KUNIT_EXPECT_EQ(test, obmf_ch_control_update(fdev, 0, 0xff), 0);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), i);
-	KUNIT_EXPECT_EQ(test, h[OBMF_CH_REG_SPECIFIC_CONTROL], 0xa3);
+	KUNIT_EXPECT_EQ(test, h[FAKE_CH_SPEC_CONTROL], 0xa3);
+
+	/* The two type-specific bytes, in one read of both */
+	h[FAKE_CH_SPEC_STATUS] = 0x5a;
+	h[FAKE_CH_SPEC_CONTROL] = 0x96;
+	n = READ_ONCE(f->sends);
+	KUNIT_EXPECT_EQ(test, obmf_ch_specific_read(fdev, &specific, &control),
+			0);
+	KUNIT_EXPECT_EQ(test, specific, 0x5a);
+	KUNIT_EXPECT_EQ(test, control, 0x96);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), n + 1);
+	r = &f->log[send_index(f, 0)];
+	KUNIT_EXPECT_EQ(test, r->msg[4], FAKE_SHORT_READ);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(r->msg + 6),
+			fake_ch_off(f, 1) + FAKE_CH_SPEC_STATUS);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(r->msg + 10), 2);
+}
+
+/*
+ * obmf_request_status() gives the status of the device's answer, also
+ * where another event gives the same errno, and 0 when nothing answered
+ * the request: no answer in time, a refusal on the channel held for that
+ * answer, a request over the channel's limit
+ */
+static void obmf_test_request_status(struct kunit *test)
+{
+	static const struct {
+		u8 status;
+		int ret;
+	} rows[] = {
+		{ OBMF_STATUS_SUCCESS, 0 },
+		{ OBMF_STATUS_I2C_TIMEOUT, -ETIME },
+		{ OBMF_STATUS_I2C_BUS_BUSY, -EBUSY },
+		{ OBMF_STATUS_TIMEOUT, -ETIME },
+		{ OBMF_STATUS_BUSY, -EBUSY },
+		{ OBMF_STATUS_I2C_NACK, -ENXIO },
+	};
+	struct obmf_fake *f = core_setup(test, 0);
+	struct obmf_channel *ch = chan(f, CH_I2C);
+	struct fake_step s = {
+		.how = FAKE_INLINE,
+		.channel = -1,
+		.echo = true,
+	};
+	struct obmf_fdev *fdev = ch->fdev;
+	u8 *big, resp[8], st;
+	size_t rlen;
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, fdev);
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		s.status = rows[i].status;
+		fake_push(f, &s);
+		st = 0xff;
+		KUNIT_EXPECT_EQ_MSG(test,
+				    obmf_request_status(fdev, 0x01, NULL, 0,
+							resp, sizeof(resp),
+							&rlen, 0, &st),
+				    rows[i].ret, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, st, rows[i].status, "row %d", i);
+	}
+
+	/* After an answer of 0x43: no answer, then the held channel's refusal */
+	WRITE_ONCE(f->silent_ch, CH_I2C);
+	st = 0xff;
+	KUNIT_EXPECT_EQ(test,
+			obmf_request_status(fdev, 0x01, NULL, 0, resp,
+					    sizeof(resp), &rlen, 100, &st),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, st, 0);
+	st = 0xff;
+	KUNIT_EXPECT_EQ(test,
+			obmf_request_status(fdev, 0x01, NULL, 0, resp,
+					    sizeof(resp), &rlen, 100, &st),
+			-EBUSY);
+	KUNIT_EXPECT_EQ(test, st, 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_HELD_REFUSED), 1);
+	WRITE_ONCE(f->silent_ch, 0);
+	fake_inject(f, CH_I2C, OBMF_HDR_RQRESP, (u8[]){ 0x01, 0x00 }, 2);
+	KUNIT_EXPECT_FALSE(test, ch->slot.held);
+
+	big = kunit_kzalloc(test, ch->info.max_req, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, big);
+	st = 0xff;
+	KUNIT_EXPECT_EQ(test,
+			obmf_request_status(fdev, 0x01, big, ch->info.max_req,
+					    resp, sizeof(resp), &rlen, 0, &st),
+			-EMSGSIZE);
+	KUNIT_EXPECT_EQ(test, st, 0);
 }
 
 /*
@@ -4497,10 +6943,12 @@ static void obmf_test_discover_names(struct kunit *test)
 
 /*
  * A channel whose header gives another number, lies over channel 0's header,
- * overlaps a channel found before it, or has limits below a message header
- * and its type's head is absent; a zero offset is skipped; the other
- * channels bind. Expected, from i2c-obmf: "channel limits 4/4 too small"
- * for i2c-8, which is kept and refused by its driver.
+ * overlaps a channel found before it, or has limits below its type's head,
+ * plus the 4-byte message header in the 1.0.0 layout, is absent; a zero
+ * offset is skipped; the other channels bind, each channel at that minimum
+ * binding with its type's head as its request limit. Expected, from
+ * i2c-obmf: "channel limits 4/4 too small" for i2c-8, which is kept and
+ * refused by its driver.
  */
 static void obmf_test_discover_checks(struct kunit *test)
 {
@@ -4510,16 +6958,17 @@ static void obmf_test_discover_checks(struct kunit *test)
 		{ OBMF_TYPE_GPIO, OBMF_ROLE_PRODUCER, "host", 516, 0, 64 },
 		{ OBMF_TYPE_GPIO, OBMF_ROLE_PRODUCER, "overlap", 516 },
 		{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "uart-6",
-		  OBMF_HDR_LEN + 2 },
+		  FAKE_LIMIT_HDR + 2 },
 		{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "uart-7",
-		  OBMF_HDR_LEN + 3 },
+		  FAKE_LIMIT_HDR + 3 },
 		{ OBMF_TYPE_I2C_CONTROLLER, OBMF_ROLE_PRODUCER, "i2c-7",
-		  OBMF_HDR_LEN + 3 },
+		  FAKE_LIMIT_HDR + 3 },
 		{ OBMF_TYPE_I2C_CONTROLLER, OBMF_ROLE_PRODUCER, "i2c-8",
-		  OBMF_HDR_LEN + 4 },
-		{ OBMF_TYPE_GPIO, OBMF_ROLE_PRODUCER, "gpio-4", OBMF_HDR_LEN },
+		  FAKE_LIMIT_HDR + 4 },
+		{ OBMF_TYPE_GPIO, OBMF_ROLE_PRODUCER, "gpio-4",
+		  FAKE_LIMIT_HDR },
 		{ OBMF_TYPE_GPIO, OBMF_ROLE_PRODUCER, "gpio-5",
-		  OBMF_HDR_LEN + 1 },
+		  FAKE_LIMIT_HDR + 1 },
 		{ OBMF_TYPE_GPIO, OBMF_ROLE_PRODUCER, "zero", 516 },
 		{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "resp-6", 516 },
 		{ OBMF_TYPE_GPIO, OBMF_ROLE_PRODUCER, "last", 516 },
@@ -4527,6 +6976,13 @@ static void obmf_test_discover_checks(struct kunit *test)
 	static const bool bound[] = { false, false, true, false, false,
 				      true,  false, true, false, true,
 				      false, false, true };
+	/*
+	 * The request limit of each bound channel, in both layouts: 516 less
+	 * a 4-byte message header, the link's cut (FAKE_MAX_MSG), or the
+	 * type's head
+	 */
+	static const size_t max_req[] = { 0, 0, 512, 0, 0, 3,  0,
+					  4, 0, 1,   0, 0, 512 };
 	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
 	u8 *m = f->mem;
 	u32 off;
@@ -4534,7 +6990,7 @@ static void obmf_test_discover_checks(struct kunit *test)
 
 	fake_layout(f, c, ARRAY_SIZE(c));
 	m[fake_ch_off(f, 1) + 1] = 9;
-	/* Over the reserved bytes and the offsets table, numbered 2 */
+	/* Over channel 0's registers before the table, numbered 2 */
 	m[0x2b] = 2;
 	put_unaligned_le32(0x2a, m + FAKE_CH0_OFFSETS + 4);
 	/* Channel 4's header inside channel 3's configuration */
@@ -4542,7 +6998,8 @@ static void obmf_test_discover_checks(struct kunit *test)
 	memcpy(m + off, m + fake_ch_off(f, 4), FAKE_CH_HDR_LEN);
 	put_unaligned_le32(off, m + FAKE_CH0_OFFSETS + 4 * 3);
 	put_unaligned_le32(0, m + FAKE_CH0_OFFSETS + 4 * 10);
-	put_unaligned_le16(OBMF_HDR_LEN + 2, m + fake_ch_off(f, 12) + 0x19);
+	put_unaligned_le16(FAKE_LIMIT_HDR + 2,
+			   m + fake_ch_off(f, 12) + FAKE_CH_MAX_RESP);
 
 	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
 	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
@@ -4553,15 +7010,16 @@ static void obmf_test_discover_checks(struct kunit *test)
 			continue;
 		}
 		KUNIT_EXPECT_STREQ(test, chan(f, i + 1)->info.name, c[i].name);
-		KUNIT_EXPECT_EQ(test, chan(f, i + 1)->info.max_req,
-				c[i].limit - OBMF_HDR_LEN);
+		KUNIT_EXPECT_EQ_MSG(test, chan(f, i + 1)->info.max_req,
+				    max_req[i], "channel %d", i + 1);
 	}
 }
 
 /*
- * A channel whose header is at 0xffffffe0, so its 64 bytes of
- * configuration would run past the 32-bit space; the other channels bind.
- * Expected: "channel 2: bad layout at 0xffffffe0, ignored".
+ * A channel whose header ends at the top of the 32-bit space (at
+ * 0xffffffe0 before Errata 1, 0xffffffdc in it), so its 64 bytes of
+ * configuration would run past it; the other channels bind. Expected:
+ * "channel 2: bad layout at <that offset>, ignored".
  */
 static void obmf_test_discover_wrap(struct kunit *test)
 {
@@ -4571,7 +7029,7 @@ static void obmf_test_discover_wrap(struct kunit *test)
 		{ OBMF_TYPE_GPIO, OBMF_ROLE_PRODUCER, "high", 516 },
 	};
 	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
-	const u32 off = 0xffffffe0;
+	const u32 off = 0U - FAKE_CH_HDR_LEN;
 	u8 *m = f->mem;
 
 	fake_layout(f, c, ARRAY_SIZE(c));
@@ -4588,11 +7046,13 @@ static void obmf_test_discover_wrap(struct kunit *test)
 }
 
 /*
- * A channel with CHANNEL_ENABLE or CONFIGURATION_VALID clear, or both, is
- * left out after its header is read, before its configuration; the other
- * channels bind. Expected: the warnings "channel 2: not enabled, ignored",
- * "channel 3: configuration not valid, ignored" and "channel 4: not
- * enabled, configuration not valid, ignored".
+ * A channel the device produces or shares (role 0 or 2) with
+ * CHANNEL_ENABLE or CONFIGURATION_VALID clear, or both, is left out after
+ * its header is read, before its configuration; the other channels bind.
+ * Expected: the warnings "channel 2: not enabled, ignored", "channel 3:
+ * configuration not valid, ignored", "channel 4: not enabled,
+ * configuration not valid, ignored" and "channel 6: not enabled,
+ * ignored".
  */
 static void obmf_test_discover_unusable(struct kunit *test)
 {
@@ -4606,14 +7066,18 @@ static void obmf_test_discover_unusable(struct kunit *test)
 		{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "both", 516,
 		  FAKE_OFF_ENABLE | FAKE_OFF_VALID, 64 },
 		{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "uart", 516, 0, 64 },
+		{ OBMF_TYPE_SERIAL, OBMF_ROLE_SYMMETRIC, "sym-off", 516,
+		  FAKE_OFF_ENABLE, 64 },
 	};
+	static const int out[] = { 2, 3, 4, 6 };
 	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
 	u32 off;
-	int i;
+	int k, i;
 
 	fake_layout(f, c, ARRAY_SIZE(c));
 	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
-	for (i = 2; i <= 4; i++) {
+	for (k = 0; k < ARRAY_SIZE(out); k++) {
+		i = out[k];
 		off = fake_ch_off(f, i);
 		KUNIT_EXPECT_NULL_MSG(test, f->core->chans[i], "channel %d", i);
 		KUNIT_EXPECT_EQ_MSG(test, disc_reads_at(f, off), 1,
@@ -4625,6 +7089,133 @@ static void obmf_test_discover_unusable(struct kunit *test)
 	KUNIT_EXPECT_NOT_NULL(test, chan(f, 1)->fdev);
 	KUNIT_EXPECT_NOT_NULL(test, chan(f, 5)->fdev);
 	KUNIT_EXPECT_EQ(test, chan(f, 5)->info.config_len, 64);
+}
+
+/*
+ * A channel the device consumes (role 1) found off with a valid
+ * configuration is kept, with its configuration and a function device,
+ * since the host switches it on; with CONFIGURATION_VALID clear it is
+ * left out as any other. One of a type no driver of the host serves as
+ * its producer is never switched on, so found off it is left out.
+ * Expected: the warnings "channel 2: configuration not valid, ignored",
+ * "channel 3: not enabled, ignored" and "channel 4: not enabled,
+ * ignored".
+ */
+static void obmf_test_discover_consumer_disabled_kept(struct kunit *test)
+{
+	static const struct test_chan c[] = {
+		{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "md-off", 516,
+		  FAKE_OFF_ENABLE, 16 },
+		{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "md-invalid", 516,
+		  FAKE_OFF_ENABLE | FAKE_OFF_VALID, 16 },
+		{ OBMF_TYPE_GPIO, OBMF_ROLE_CONSUMER, "gpio-off", 516,
+		  FAKE_OFF_ENABLE, 16 },
+		{ OBMF_TYPE_I2C_CONTROLLER, OBMF_ROLE_CONSUMER, "i2c-off", 516,
+		  FAKE_OFF_ENABLE, 2 },
+	};
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct obmf_channel *ch;
+	u32 cfg;
+	int i;
+
+	fake_layout(f, c, ARRAY_SIZE(c));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	ch = chan(f, 1);
+	KUNIT_EXPECT_EQ(test, ch->control & OBMF_CH_CONTROL_ENABLE, 0);
+	KUNIT_EXPECT_EQ(test, ch->info.config_len, 16);
+	cfg = fake_ch_off(f, 1) + FAKE_CH_HDR_LEN;
+	KUNIT_EXPECT_EQ(test, disc_reads_at(f, cfg), 1);
+	KUNIT_EXPECT_NOT_NULL(test, ch->fdev);
+	for (i = 2; i <= 4; i++) {
+		KUNIT_EXPECT_NULL_MSG(test, f->core->chans[i], "channel %d", i);
+		cfg = fake_ch_off(f, i) + FAKE_CH_HDR_LEN;
+		KUNIT_EXPECT_EQ_MSG(test, disc_reads_at(f, cfg), 0,
+				    "channel %d", i);
+	}
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 0);
+}
+
+/*
+ * The enable discovery takes. In the 1.0.0 layout CHANNEL_ENABLE. In
+ * Errata 1 (3 Dec 2026), Issue 7, CHANNEL_ENABLED: a channel the device
+ * switches is kept on CHANNEL_ENABLED with nothing in CHANNEL_CONTROL, and left
+ * out with CHANNEL_ENABLE pending but CHANNEL_ENABLED clear; a memory
+ * device channel the device consumes whose RUNTIME_CONFIG_SUPPORTED is 0
+ * is the device's to switch: kept with CHANNEL_ENABLED, marked so,
+ * counted and warned once, and left out without it; with
+ * RUNTIME_CONFIG_SUPPORTED 1 it is the host's, kept found off. Nothing
+ * is written.
+ */
+static void obmf_test_discover_enabled(struct kunit *test)
+{
+	static const struct test_chan c[] = {
+		{ OBMF_TYPE_I2C_CONTROLLER, OBMF_ROLE_PRODUCER, "i2c", 516, 0,
+		  2 },
+		{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "latch", 516,
+		  FAKE_OFF_ENABLE, 64 },
+		{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "md-dev-on", 516,
+		  FAKE_OFF_RUNTIME, 16 },
+		{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "md-dev-off", 516,
+		  FAKE_OFF_RUNTIME | FAKE_OFF_ENABLE, 16 },
+		{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "md-host-off", 516,
+		  FAKE_OFF_ENABLE, 16 },
+	};
+	const bool v100 = IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct test_log *log = test_log_case(test, f->tp.dev);
+	struct obmf_channel *ch;
+	int n;
+	u8 *h;
+
+	fake_layout(f, c, ARRAY_SIZE(c));
+	/* a switch on another party wrote and did not apply */
+	if (!v100)
+		f->mem[fake_ch_off(f, 2) + FAKE_CH_CONTROL] =
+			OBMF_CH_CONTROL_ENABLE;
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+
+	ch = chan(f, 1);
+	h = f->mem + fake_ch_off(f, 1);
+	KUNIT_EXPECT_NOT_NULL(test, ch->fdev);
+	KUNIT_EXPECT_EQ(test, h[FAKE_CH_CONTROL], FAKE_CTL_TAKEN);
+	if (!v100)
+		KUNIT_EXPECT_TRUE(test, get_unaligned_le16(h + FAKE_CH_STATUS) &
+						OBMF_CH_STATUS_ENABLED);
+	KUNIT_EXPECT_NULL(test, f->core->chans[2]);
+	n = test_log_lines(test, log, "channel 2: not enabled, ignored");
+	KUNIT_EXPECT_EQ(test, n, 1);
+
+	ch = chan(f, 3);
+	KUNIT_EXPECT_NOT_NULL(test, ch->fdev);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ch->dev_switched), !v100);
+	KUNIT_EXPECT_EQ(test, obmf_ch_host_switched(ch), v100);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->may_be_on));
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEVICE_SWITCHED),
+			v100 ? 0 : 1);
+	n = test_log_lines(test, log,
+			   "channel 3: runtime configuration not available");
+	KUNIT_EXPECT_EQ(test, n, v100 ? 0 : 1);
+	n = test_log_lines(test, log, "runtime configuration not available");
+	KUNIT_EXPECT_EQ(test, n, v100 ? 0 : 1);
+
+	if (v100) {
+		KUNIT_EXPECT_NOT_NULL(test, f->core->chans[4]);
+	} else {
+		KUNIT_EXPECT_NULL(test, f->core->chans[4]);
+		n = test_log_lines(test, log,
+				   "channel 4: not enabled, ignored");
+		KUNIT_EXPECT_EQ(test, n, 1);
+	}
+
+	ch = chan(f, 5);
+	KUNIT_EXPECT_NOT_NULL(test, ch->fdev);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->dev_switched));
+	KUNIT_EXPECT_TRUE(test, obmf_ch_host_switched(ch));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->may_be_on));
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEVICE_SWITCHED), 0);
+
+	KUNIT_EXPECT_EQ(test, f->core->bind_warns, v100 ? 1 : 3);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 0);
 }
 
 /*
@@ -4755,19 +7346,130 @@ static void obmf_test_discover_enodev(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&f->releases), 1);
 }
 
-/* a read timing out in the first pass only */
-static void obmf_test_discover_timeout_once(struct kunit *test)
+/*
+ * No reset at bind: an answer a binding before this one left on the
+ * device, sent after the start, is read and dropped before discovery's
+ * first read, counted late, and discovery reads as on a clean device.
+ * The first read goes out a response wait at least after the start.
+ */
+static void obmf_test_probe_drain(struct kunit *test)
 {
 	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	int start, send;
 
 	fake_layout(f, disc_chans, ARRAY_SIZE(disc_chans));
-	f->drop_read = 2;
+	f->stray_ms = 300;
+	f->ch0_delay_ms = 600;
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_RX_LATE), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_PROTOCOL_ERRORS), 0);
+	KUNIT_EXPECT_EQ(test, f->hdr_reads, 2);
+	start = fake_find(f, 0, FAKE_START, -1, -1);
+	send = fake_find(f, 0, FAKE_SEND, -1, -1);
+	KUNIT_ASSERT_GE(test, start, 0);
+	KUNIT_ASSERT_GT(test, send, start);
+	KUNIT_EXPECT_GE(test, ktime_ms_delta(f->log[send].t, f->log[start].t),
+			OBMF_DEFAULT_TIMEOUT_MS - jiffies_to_msecs(1));
+}
+
+/*
+ * A second stray answer, after the first response wait, makes the bind
+ * drain on: the first read goes out a response wait at least after the
+ * last stray, and both are dropped, counted late.
+ */
+static void obmf_test_probe_drain_quiet(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	int start, send;
+
+	fake_layout(f, disc_chans, ARRAY_SIZE(disc_chans));
+	f->stray_ms = 300;
+	f->stray2_ms = OBMF_DEFAULT_TIMEOUT_MS + 300;
+	f->ch0_delay_ms = 600;
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_RX_LATE), 2);
+	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_PROTOCOL_ERRORS), 0);
+	KUNIT_EXPECT_EQ(test, f->hdr_reads, 2);
+	start = fake_find(f, 0, FAKE_START, -1, -1);
+	send = fake_find(f, 0, FAKE_SEND, -1, -1);
+	KUNIT_ASSERT_GE(test, start, 0);
+	KUNIT_ASSERT_GT(test, send, start);
+	KUNIT_EXPECT_GE(test, ktime_ms_delta(f->log[send].t, f->log[start].t),
+			f->stray2_ms + OBMF_DEFAULT_TIMEOUT_MS -
+				jiffies_to_msecs(1));
+}
+
+/*
+ * A device request before the channel table makes the bind drain on as
+ * a stray answer does: the first read goes out a response wait at least
+ * after it. The request is kept, counted in rx_early, and answered once
+ * the table is published.
+ */
+static void obmf_test_probe_drain_early(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct fake_rec *r;
+	int start, send;
+
+	fake_layout(f, disc_chans, ARRAY_SIZE(disc_chans));
+	f->stray_dreq_ms = 300;
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, if_cnt(f->core, OBMF_IF_RX_EARLY), 1);
+	KUNIT_EXPECT_EQ(test, if_cnt(f->core, OBMF_IF_RX_NO_CHANNEL), 0);
+	start = fake_find(f, 0, FAKE_START, -1, -1);
+	send = fake_find(f, 0, FAKE_SEND, -1, -1);
+	KUNIT_ASSERT_GE(test, start, 0);
+	KUNIT_ASSERT_GT(test, send, start);
+	KUNIT_EXPECT_GE(test, ktime_ms_delta(f->log[send].t, f->log[start].t),
+			2 * OBMF_DEFAULT_TIMEOUT_MS - jiffies_to_msecs(1));
+	KUNIT_ASSERT_EQ(test, fake_count(f, FAKE_SEND, 2, 1), 1);
+	r = last_answer(f, 2);
+	KUNIT_EXPECT_EQ(test, r->msg[4], FAKE_SERIAL_NACK);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(r->msg + 5), 0);
+}
+
+/*
+ * A read with no answer in the first pass holds channel 0: the bind
+ * waits one more response wait, the late answer ends the hold, and
+ * discovery runs once more, which binds; one line tells it. With no
+ * answer by then the bind fails, logged once, the interface given up,
+ * and nothing more is read.
+ */
+static void obmf_test_discover_timeout_once(struct kunit *test)
+{
+	static const char retry[] = "discovery: late response, retrying";
+	static const char failed[] = "discovery failed" FAKE_LAYOUT
+				     ": -ETIMEDOUT";
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct test_log *log = test_log_case(test, f->tp.dev);
+
+	fake_layout(f, disc_chans, ARRAY_SIZE(disc_chans));
+	f->late_read = 2;
+	f->late_ms = OBMF_DEFAULT_TIMEOUT_MS + OBMF_DEFAULT_TIMEOUT_MS / 2;
 	KUNIT_EXPECT_EQ(test, fake_bind(f), 0);
+	/* The first pass's, then the retry's two: at its start and its end */
 	KUNIT_EXPECT_EQ(test, f->hdr_reads, 3);
 	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_TIMEOUTS), 1);
-	KUNIT_EXPECT_GE(test, disc_gap(f, 0, 1),
-			2 * OBMF_DEFAULT_TIMEOUT_MS - 50);
+	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_RX_LATE), 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, retry), 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "discovery failed"), 0);
 	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+	KUNIT_EXPECT_EQ(test, atomic_read(&f->releases), 0);
+	fake_unbind(f);
+
+	f = fake_create(test, FAKE_MAX_MSG, 0);
+	log = test_log_start(test, f->tp.dev);
+	fake_layout(f, disc_chans, ARRAY_SIZE(disc_chans));
+	f->drop_read = 2;
+	KUNIT_EXPECT_EQ(test, fake_bind(f), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_FAILED);
+	KUNIT_EXPECT_EQ(test, f->hdr_reads, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&f->releases), 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, failed), 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, retry), 0);
 }
 
 /*
@@ -4789,12 +7491,15 @@ static void obmf_test_discover_status_once(struct kunit *test)
 
 /*
  * A device that never answers: probe returns before the first wait could
- * end, then three passes time out and leave the core failed
+ * end, then the first read times out, the bind waits one more response
+ * wait for its late answer, and the core fails after that one read, the
+ * interface given up.
  */
 static void obmf_test_discover_timeout_always(struct kunit *test)
 {
 	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
 	ktime_t t;
+	int send;
 
 	fake_layout(f, disc_chans, ARRAY_SIZE(disc_chans));
 	f->drop_hdr = true;
@@ -4803,11 +7508,77 @@ static void obmf_test_discover_timeout_always(struct kunit *test)
 	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), t),
 			OBMF_DEFAULT_TIMEOUT_MS / 2);
 	flush_work(&f->core->bind_work);
+	/* The read's response wait, then the wait for its late answer */
+	send = fake_find(f, 0, FAKE_SEND, -1, -1);
+	KUNIT_ASSERT_GE(test, send, 0);
+	KUNIT_EXPECT_GE(test, ktime_ms_delta(ktime_get(), f->log[send].t),
+			2 * OBMF_DEFAULT_TIMEOUT_MS - jiffies_to_msecs(1));
 	KUNIT_EXPECT_EQ(test, f->core->bind_err, -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_FAILED);
-	KUNIT_EXPECT_EQ(test, f->hdr_reads, 3);
-	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_TIMEOUTS), 3);
+	KUNIT_EXPECT_EQ(test, f->hdr_reads, 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_TIMEOUTS), 1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&f->releases), 1);
+}
+
+/*
+ * An unbind, a suspend or a transport failure while the bind waits for
+ * the late answer to a read that got none ends the wait at once: not
+ * taken for the late answer, no discovery failure logged, nothing read
+ * again; only the transport failure gives the interface up
+ */
+static void obmf_test_discover_late_ends(struct kunit *test)
+{
+	static const char late[] = "discovery: late response";
+	static const char failed[] = "discovery failed";
+	struct obmf_fake *f;
+	struct test_log *log = NULL;
+	ktime_t t;
+	long n;
+	int how;
+
+	for (how = 0; how < 3; how++) {
+		f = fake_create(test, FAKE_MAX_MSG, 0);
+		if (!log)
+			log = test_log_case(test, f->tp.dev);
+		else
+			log = test_log_start(test, f->tp.dev);
+		fake_layout(f, disc_chans, ARRAY_SIZE(disc_chans));
+		f->drop_read = 2;
+		KUNIT_ASSERT_EQ(test, fake_probe(f), 0);
+		KUNIT_ASSERT_EQ(test,
+				read_poll_timeout(ch_cnt, n, n >= 1, 10000,
+						  FAKE_WAIT_MS * 1000, false,
+						  f->core->ch0,
+						  OBMF_CH_TIMEOUTS),
+				0);
+		msleep(OBMF_DEFAULT_TIMEOUT_MS / 10);
+		t = ktime_get();
+		if (how == 2) {
+			obmf_core_fatal(f->core, -EIO);
+			flush_work(&f->core->bind_work);
+			KUNIT_EXPECT_EQ(test, obmf_core_state(f->core),
+					OBMF_FAILED);
+			KUNIT_EXPECT_EQ(test, f->core->bind_err, -ETIMEDOUT);
+			n = if_cnt(f->core, OBMF_IF_FATAL_ERRORS);
+			KUNIT_EXPECT_EQ(test, n, 1);
+		} else if (how) {
+			KUNIT_EXPECT_EQ(test, obmf_core_quiesce(f->core), 0);
+			KUNIT_EXPECT_EQ(test, obmf_core_state(f->core),
+					OBMF_QUIESCED);
+			KUNIT_EXPECT_EQ(test, f->core->bind_err, -ETIMEDOUT);
+		} else {
+			fake_unbind(f);
+		}
+		KUNIT_EXPECT_LT_MSG(test, ktime_ms_delta(ktime_get(), t),
+				    OBMF_DEFAULT_TIMEOUT_MS / 2, "how %d", how);
+		KUNIT_EXPECT_EQ_MSG(test, test_log_lines(test, log, late), 0,
+				    "how %d", how);
+		KUNIT_EXPECT_EQ_MSG(test, test_log_lines(test, log, failed), 0,
+				    "how %d", how);
+		KUNIT_EXPECT_EQ_MSG(test, f->reads, 2, "how %d", how);
+		KUNIT_EXPECT_EQ_MSG(test, atomic_read(&f->releases),
+				    how == 2 ? 1 : 0, "how %d", how);
+	}
 }
 
 /*
@@ -5102,6 +7873,97 @@ static void obmf_test_discover_header_changes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->core->device_id, 0x5679);
 }
 
+/*
+ * The CONFIG_STATUS and CONFIG_CONTROL bits, and the bits of the first and
+ * the last byte of VENDOR_CONFIGURATION_OFFSET, the second channel 0 read
+ * of a discovery pass finds set
+ */
+static u16 disc_st_set, disc_ctl_set;
+static u8 disc_vc_first, disc_vc_last;
+
+static void disc_ch0_change(struct obmf_fake *f, bool write, u32 addr, u8 val)
+{
+	u8 *st = f->mem + OBMF_CH0_CONFIG_STATUS;
+	u8 *ctl = f->mem + OBMF_CH0_CONFIG_CONTROL;
+
+	if (write || addr)
+		return;
+	guard(spinlock_irqsave)(&f->lock);
+	if (f->hdr_reads != 1)
+		return;
+	if (OBMF_CH0_CONFIG_STATUS_LEN == 2)
+		put_unaligned_le16(get_unaligned_le16(st) | disc_st_set, st);
+	else
+		*st |= disc_st_set;
+	if (OBMF_CH0_CONFIG_CONTROL_LEN == 2)
+		put_unaligned_le16(get_unaligned_le16(ctl) | disc_ctl_set, ctl);
+	f->mem[OBMF_CH0_VENDOR_CONFIG] |= disc_vc_first;
+	f->mem[OBMF_CH0_TABLE - 1] |= disc_vc_last;
+}
+
+/*
+ * Channel 0 changing between the two reads of a pass. In Errata 1 (3 Dec 2026),
+ * Issue 6, Table 64, CONFIG_CONTROL holds another party's options and
+ * CONFIG_STATUS bits follow its apply and commit: a change there keeps
+ * the pass, but one of MANUF_CONFIG_LOCK_SUPPORTED or MANUF_CONFIG_LOCKED,
+ * which the host keeps, runs it again, and the second pass's values are
+ * kept. In the 1.0.0 layout any change of CONFIG_STATUS runs it again;
+ * it has no CONFIG_CONTROL. In both a change of
+ * VENDOR_CONFIGURATION_OFFSET, its first byte or its last, runs it again.
+ */
+static void obmf_test_discover_ch0_settled(struct kunit *test)
+{
+	static const struct {
+		u16 st, ctl;
+		bool again;
+		u8 vc_first, vc_last;
+	} rows[] = {
+		{ OBMF_CH0_STATUS_RUNTIME_APPLIED, 0, false },
+		{ OBMF_CH0_STATUS_RUNTIME_SUPPORTED |
+			  OBMF_CH0_STATUS_MANUF_VALID |
+			  OBMF_CH0_STATUS_CONFIG_VALID | OBMF_CH0_STATUS_LOCKED,
+		  0, false },
+		{ 0, OBMF_CH0_CONTROL_PERSIST_ON_APPLY, false },
+		{ 0, 0x001f, false },
+		{ OBMF_CH0_STATUS_MANUF_LOCKED, 0, true },
+		{ OBMF_CH0_STATUS_LOCK_SUPPORTED, 0, true },
+		{ 0, 0, true, 0x01, 0 },
+		{ 0, 0, true, 0, 0x80 },
+	};
+	const bool v100 = IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+	struct obmf_fake *f;
+	bool again;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		/* the 1.0.0 layout has no CONFIG_CONTROL */
+		if (v100 && rows[i].ctl)
+			continue;
+		f = fake_create(test, FAKE_MAX_MSG, 0);
+		fake_layout(f, disc_chans, ARRAY_SIZE(disc_chans));
+		disc_st_set = rows[i].st;
+		disc_ctl_set = rows[i].ctl;
+		disc_vc_first = rows[i].vc_first;
+		disc_vc_last = rows[i].vc_last;
+		f->ch0_hook = disc_ch0_change;
+		KUNIT_ASSERT_EQ_MSG(test, fake_bind(f), 0, "row %d", i);
+		f->ch0_hook = NULL;
+		again = rows[i].again || v100;
+		KUNIT_EXPECT_EQ_MSG(test, f->hdr_reads, again ? 4 : 2, "row %d",
+				    i);
+		KUNIT_EXPECT_NOT_NULL_MSG(test, f->core->chans[1], "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, f->core->lock_supported,
+				    !v100 && (rows[i].st &
+					      OBMF_CH0_STATUS_LOCK_SUPPORTED),
+				    "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, f->core->manuf_locked,
+				    !v100 && (rows[i].st &
+					      OBMF_CH0_STATUS_MANUF_LOCKED),
+				    "row %d", i);
+		fake_unbind(f);
+	}
+}
+
 /* a stale reply of another length, once and always */
 static void obmf_test_discover_stale_reply(struct kunit *test)
 {
@@ -5133,6 +7995,7 @@ static void obmf_test_discover_budget(struct kunit *test)
 		{ OBMF_TYPE_GPIO, OBMF_ROLE_PRODUCER, "gpio", 516, 0, 3072 },
 	};
 	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct test_log *log = test_log_case(test, f->tp.dev);
 	ktime_t t;
 
 	fake_layout(f, slow, ARRAY_SIZE(slow));
@@ -5144,6 +8007,29 @@ static void obmf_test_discover_budget(struct kunit *test)
 	KUNIT_EXPECT_GE(test, ktime_ms_delta(ktime_get(), t), 30000);
 	KUNIT_EXPECT_EQ(test, f->hdr_reads, 2);
 	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_TIMEOUTS), 0);
+	/* the bind's own line, with the layout word */
+	KUNIT_EXPECT_EQ(test,
+			test_log_lines(test, log,
+				       "discovery failed" FAKE_LAYOUT
+				       ": -ETIMEDOUT"),
+			1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "discovery failed"), 1);
+}
+
+/*
+ * The bind line of device @name after its start, "OBMF-ICP 1.0 device
+ * '<name>'" and the layout word, which the case checks; all of @buf if
+ * the start differs
+ */
+static const char *info_tail(struct kunit *test, const char *buf,
+			     const char *name)
+{
+	char head[OBMF_INFO_LEN];
+	int n = scnprintf(head, sizeof(head), "OBMF-ICP 1.0 device '%s'%s",
+			  name, FAKE_LAYOUT);
+
+	KUNIT_EXPECT_EQ(test, strncmp(buf, head, n), 0);
+	return strncmp(buf, head, n) ? buf : buf + n;
 }
 
 /*
@@ -5155,6 +8041,11 @@ static void obmf_test_discover_budget(struct kunit *test)
  */
 static void obmf_test_info_line(struct kunit *test)
 {
+	/* the line after the device name and the layout word */
+	static const char *const tails[] = {
+		": I2C ch1 'i2c-0', serial ch2 'uart\xc3\xa9', GPIO ch3 ''",
+		": GPIO ch1 'gpio', serial ch2 '', type 0xf8 ch3 'oem' (no driver)",
+	};
 	static const struct test_chan kit[] = {
 		{ OBMF_TYPE_I2C_CONTROLLER, OBMF_ROLE_PRODUCER, "I2C", 516, 0,
 		  2 },
@@ -5173,14 +8064,15 @@ static void obmf_test_info_line(struct kunit *test)
 		{ 0xf8, OBMF_ROLE_PRODUCER, "oem", 516 },
 	};
 	char buf[OBMF_INFO_LEN];
+	const char *tail;
 	struct obmf_fake *f;
 
 	f = fake_create(test, FAKE_MAX_MSG, 0);
 	fake_layout(f, disc_chans, ARRAY_SIZE(disc_chans));
 	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
 	obmf_core_info(f->core, buf);
-	KUNIT_EXPECT_STREQ(test, buf,
-			   "OBMF-ICP 1.0 device 'obmf-test': I2C ch1 'i2c-0', serial ch2 'uart\xc3\xa9', GPIO ch3 ''");
+	tail = info_tail(test, buf, "obmf-test");
+	KUNIT_EXPECT_STREQ(test, tail, tails[0]);
 
 	/* I2C on channel 1 and a UART on channel 2 */
 	f = fake_create(test, FAKE_MAX_MSG, 0);
@@ -5189,14 +8081,16 @@ static void obmf_test_info_line(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
 	obmf_core_info(f->core, buf);
 	KUNIT_EXPECT_STREQ(test, buf,
-			   "OBMF-ICP 1.0 device 'OpenSMA': I2C ch1 'I2C', serial ch2 'UART'");
+			   "OBMF-ICP 1.0 device 'OpenSMA'" FAKE_LAYOUT
+			   ": I2C ch1 'I2C', serial ch2 'UART'");
 
 	f = fake_create(test, FAKE_MAX_MSG, 0);
 	fake_layout(f, gap, ARRAY_SIZE(gap));
 	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
 	obmf_core_info(f->core, buf);
 	KUNIT_EXPECT_STREQ(test, buf,
-			   "OBMF-ICP 1.0 device 'obmf-test': I2C ch1 'I2C', serial ch3 'UART'");
+			   "OBMF-ICP 1.0 device 'obmf-test'" FAKE_LAYOUT
+			   ": I2C ch1 'I2C', serial ch3 'UART'");
 
 	f = fake_create(test, FAKE_MAX_MSG, 0);
 	fake_layout(f, bare, 1);
@@ -5204,15 +8098,16 @@ static void obmf_test_info_line(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
 	obmf_core_info(f->core, buf);
 	KUNIT_EXPECT_STREQ(test, buf,
-			   "OBMF-ICP 1.12 device 'obmf-test': GPIO ch1 'gpio'");
+			   "OBMF-ICP 1.12 device 'obmf-test'" FAKE_LAYOUT
+			   ": GPIO ch1 'gpio'");
 
 	f = fake_create(test, FAKE_MAX_MSG, 0);
 	fake_layout(f, bare, ARRAY_SIZE(bare));
 	memset(f->mem + 6, 0, 32);
 	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
 	obmf_core_info(f->core, buf);
-	KUNIT_EXPECT_STREQ(test, buf,
-			   "OBMF-ICP 1.0 device '': GPIO ch1 'gpio', serial ch2 '', type 0xf8 ch3 'oem' (no driver)");
+	tail = info_tail(test, buf, "");
+	KUNIT_EXPECT_STREQ(test, tail, tails[1]);
 }
 
 /*
@@ -5225,25 +8120,35 @@ static void obmf_test_gpio_quirks(struct kunit *test)
 {
 	static const struct test_chan c[] = {
 		{ OBMF_TYPE_GPIO, OBMF_ROLE_PRODUCER, "big", 516 },
-		{ OBMF_TYPE_GPIO, OBMF_ROLE_PRODUCER, "small",
-		  OBMF_HDR_LEN + 4 },
+		{ OBMF_TYPE_GPIO, OBMF_ROLE_PRODUCER, "small", 8 },
+		/* one byte short of a line's 3 in either layout */
 		{ OBMF_TYPE_GPIO, OBMF_ROLE_PRODUCER, "none",
-		  OBMF_HDR_LEN + 2 },
+		  FAKE_LIMIT_HDR + 2 },
 		{ OBMF_TYPE_GPIO, OBMF_ROLE_PRODUCER, "resp", 516 },
 		{ OBMF_TYPE_GPIO, OBMF_ROLE_PRODUCER, "req", 516 },
 		{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "uart", 516 },
 	};
-	static const u16 want[][2] = {
+	/*
+	 * the 1.0.0 limits read as counting the 4-byte message header (the
+	 * 1.0.0 text does not say), Errata 1's do not count it
+	 */
+	static const u16 want_100[][2] = {
 		{ 255, 255 }, { 1, 1 }, { 0, 0 },
 		{ 3, 255 },   { 2, 2 }, { 0, 0 },
 	};
+	static const u16 want_e1[][2] = {
+		{ 255, 255 }, { 3, 3 }, { 0, 0 },
+		{ 5, 255 },   { 4, 4 }, { 0, 0 },
+	};
+	const u16(*want)[2] =
+		IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0) ? want_100 : want_e1;
 	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
 	const struct obmf_channel_quirks *q;
 	int i;
 
 	fake_layout(f, c, ARRAY_SIZE(c));
-	put_unaligned_le16(OBMF_HDR_LEN + 7, f->mem + fake_ch_off(f, 4) + 0x19);
-	put_unaligned_le16(OBMF_HDR_LEN + 5, f->mem + fake_ch_off(f, 5) + 0x17);
+	put_unaligned_le16(11, f->mem + fake_ch_off(f, 4) + FAKE_CH_MAX_RESP);
+	put_unaligned_le16(9, f->mem + fake_ch_off(f, 5) + FAKE_CH_MAX_REQ);
 	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
 	for (i = 0; i < ARRAY_SIZE(c); i++) {
 		q = &chan(f, i + 1)->info.quirks;
@@ -5254,40 +8159,47 @@ static void obmf_test_gpio_quirks(struct kunit *test)
 	}
 }
 
-#define INFO_DEV(name) "OBMF-ICP 1.0 device '" name "'"
 #define INFO_CH(sep, n) sep "serial ch" #n " 'abcdefghijklmnop'"
 
 /*
  * Twenty channels: the line lists those that fit and counts the others. A
- * device name of 2 bytes leaves room for the seventh channel to the last
- * byte; one of 3 bytes does not
+ * device name that leaves room for the sixth channel to the last byte,
+ * whatever the layout word's length, then one a byte longer, which does
+ * not
  */
 static void obmf_test_info_many(struct kunit *test)
 {
-	static const char *const want[] = {
-		INFO_DEV("ab") INFO_CH(": ", 1) INFO_CH(", ", 2)
-			INFO_CH(", ", 3) INFO_CH(", ", 4) INFO_CH(", ", 5)
-			INFO_CH(", ", 6) INFO_CH(", ", 7) " and 13 more",
-		INFO_DEV("abc") INFO_CH(": ", 1) INFO_CH(", ", 2)
-			INFO_CH(", ", 3) INFO_CH(", ", 4) INFO_CH(", ", 5)
-			INFO_CH(", ", 6) " and 14 more",
-	};
+	static const char abc[] = "abcdefghijklmnopqrstuvwxyz012345";
+	/* the line's room: OBMF_INFO_LEN less " and 255 more" and a NUL */
+	const size_t room = OBMF_INFO_LEN - sizeof(" and 255 more") - 1;
+	const size_t chs = 6 * strlen(INFO_CH(", ", 1));
+	const size_t name = room - chs - strlen(INFO_DEV(""));
 	struct test_chan c[20];
-	char buf[OBMF_INFO_LEN];
+	char buf[OBMF_INFO_LEN], want[OBMF_INFO_LEN + 64];
 	struct obmf_fake *f;
-	int i, k, n = 0;
+	int i, k, len, n = 0;
 
+	KUNIT_ASSERT_LT(test, name, 31);
 	for (i = 0; i < ARRAY_SIZE(c); i++)
 		c[i] = (struct test_chan){ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER,
 					   "abcdefghijklmnop", 516 };
-	for (k = 0; k < ARRAY_SIZE(want); k++) {
+	for (k = 0; k < 2; k++) {
 		f = fake_create(test, FAKE_MAX_MSG, 0);
 		fake_layout(f, c, ARRAY_SIZE(c));
 		memset(f->mem + 6, 0, 32);
-		memcpy(f->mem + 6, "abc", 2 + k);
+		memcpy(f->mem + 6, abc, name + k);
 		KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
 		obmf_core_info(f->core, buf);
-		KUNIT_EXPECT_STREQ(test, buf, want[k]);
+		len = scnprintf(want, sizeof(want),
+				"OBMF-ICP 1.0 device '%.*s'%s", (int)(name + k),
+				abc, FAKE_LAYOUT);
+		for (i = 1; i <= 6 - k; i++)
+			len += scnprintf(want + len, sizeof(want) - len,
+					 "%s serial ch%d 'abcdefghijklmnop'",
+					 i == 1 ? ":" : ",", i);
+		scnprintf(want + len, sizeof(want) - len, " and %d more",
+			  14 + k);
+		KUNIT_EXPECT_STREQ(test, buf, want);
 	}
 	for (i = 1; i < OBMF_NR_CHANNELS; i++)
 		n += !!f->core->chans[i];
@@ -5300,6 +8212,11 @@ static void obmf_test_info_many(struct kunit *test)
  */
 static void obmf_test_info_kinds(struct kunit *test)
 {
+	/* the line after the device name and the layout word */
+	static const char *const tails[] = {
+		": type 0x00 ch1 '' (no driver), MMIO ch2 '' (no driver), I2C-target ch3 '' (no driver), I3C ch4 '' (no driver), IPMI ch5 '' (no driver), SPI ch6 '', IO ch7 '' (no driver)",
+		": memory ch1 '' (no driver), TPM ch2 '' (no driver), RTC ch3 '' (no driver), type 0x0d ch4 '' (no driver)",
+	};
 	static const struct test_chan one[] = {
 		{ OBMF_TYPE_CONFIG, OBMF_ROLE_PRODUCER, NULL, 516 },
 		{ OBMF_TYPE_MMIO, OBMF_ROLE_PRODUCER, NULL, 516 },
@@ -5316,6 +8233,7 @@ static void obmf_test_info_kinds(struct kunit *test)
 		{ OBMF_TYPE_RTC + 1, OBMF_ROLE_PRODUCER, NULL, 516 },
 	};
 	char buf[OBMF_INFO_LEN];
+	const char *tail;
 	struct obmf_fake *f;
 
 	f = fake_create(test, FAKE_MAX_MSG, 0);
@@ -5323,26 +8241,446 @@ static void obmf_test_info_kinds(struct kunit *test)
 	memset(f->mem + 6, 0, 32);
 	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
 	obmf_core_info(f->core, buf);
-	KUNIT_EXPECT_STREQ(test, buf,
-			   "OBMF-ICP 1.0 device '': type 0x00 ch1 '' (no driver), MMIO ch2 '' (no driver), I2C-target ch3 '' (no driver), I3C ch4 '' (no driver), IPMI ch5 '' (no driver), SPI ch6 '', IO ch7 '' (no driver)");
+	tail = info_tail(test, buf, "");
+	KUNIT_EXPECT_STREQ(test, tail, tails[0]);
 
 	f = fake_create(test, FAKE_MAX_MSG, 0);
 	fake_layout(f, two, ARRAY_SIZE(two));
 	memset(f->mem + 6, 0, 32);
 	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
 	obmf_core_info(f->core, buf);
-	KUNIT_EXPECT_STREQ(test, buf,
-			   "OBMF-ICP 1.0 device '': memory ch1 '' (no driver), TPM ch2 '' (no driver), RTC ch3 '' (no driver), type 0x0d ch4 '' (no driver)");
+	tail = info_tail(test, buf, "");
+	KUNIT_EXPECT_STREQ(test, tail, tails[1]);
+}
+
+/*
+ * The two register layouts as the texts give them, typed from the tables
+ * and never taken from <linux/usb/obmf.h>, for the rows that check the
+ * driver's layout: OBMF-ICP 1.0.0, 5.15, Tables 64, 65 and 77, and
+ * OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026), Issue 6 (Table 64), Issue 7 (Table 65)
+ * and Issue 2 (Table 77)
+ */
+struct lay_lit {
+	const char *word;
+	/* a field that is not there: 0 bytes where the next begins */
+	u8 ch0_reserved, ch0_reserved_len;
+	u8 config_status, config_status_len;
+	u8 config_control, config_control_len;
+	u8 vendor, table;
+	u8 ch_reserved, ch_reserved_len;
+	u8 status, status_len, control, control_len;
+	u8 spec_status, spec_control, max_req, max_resp;
+	u8 reserved, reserved_len, config_size, hdr_len;
+	/* the bytes a payload limit counts beyond the payload */
+	u8 limit_hdr;
+	/* a GPIO configuration entry, Table 77 */
+	u8 gpio_align, gpio_align_len, gpio_bias_strength, gpio_drive_strength;
+	u8 gpio_slew_rate, gpio_debounce, gpio_reserved, gpio_reserved_len;
+};
+
+static const struct lay_lit lay_v100 = {
+	.word = "1.0.0",
+	/* Table 64: "0x27 CONFIG_STATUS 1B", "0x28 VENDOR_CONFIGURATION_OFFSET 4B" */
+	.ch0_reserved = 0x27,
+	.ch0_reserved_len = 0,
+	.config_status = 0x27,
+	.config_status_len = 1,
+	/* no reserved byte before CONFIG_STATUS, no CONFIG_CONTROL */
+	.config_control = 0x28,
+	.config_control_len = 0,
+	.vendor = 0x28,
+	/* Table 64: "0x2C ... Nth CHANNEL_OFFSET" at 0x2C + 4 * (N - 1) */
+	.table = 0x2c,
+	/* Table 65: CHANNEL_STATUS 0x13 to CONFIGURATION_DATA 0x20 */
+	.ch_reserved = 0x13,
+	.ch_reserved_len = 0,
+	.status = 0x13,
+	.status_len = 1,
+	.control = 0x14,
+	.control_len = 1,
+	.spec_status = 0x15,
+	.spec_control = 0x16,
+	.max_req = 0x17,
+	.max_resp = 0x19,
+	.reserved = 0x1b,
+	.reserved_len = 1,
+	.config_size = 0x1c,
+	.hdr_len = 0x20,
+	/* not stated by the text: the reading the 1.0.0 build keeps */
+	.limit_hdr = 4,
+	/* Table 77: "0x27 GPIO_BIAS_PULL_STRENGTH 2B" ... "0x2F RESERVED 3B" */
+	.gpio_align = 0x27,
+	.gpio_align_len = 0,
+	.gpio_bias_strength = 0x27,
+	.gpio_drive_strength = 0x29,
+	.gpio_slew_rate = 0x2b,
+	.gpio_debounce = 0x2d,
+	.gpio_reserved = 0x2f,
+	.gpio_reserved_len = 3,
+};
+
+static const struct lay_lit lay_e1 = {
+	.word = "errata1",
+	/* Issue 6: "0x27 RESERVED 1B", "0x28 CONFIG_STATUS 2B" */
+	.ch0_reserved = 0x27,
+	.ch0_reserved_len = 1,
+	.config_status = 0x28,
+	.config_status_len = 2,
+	/* Issue 6: "0x2A CONFIG_CONTROL 2B" */
+	.config_control = 0x2a,
+	.config_control_len = 2,
+	/* Issue 6: "0x2C VENDOR_CONFIGURATION_OFFSET 4B", "0x30 CHANNEL_OFFSET" */
+	.vendor = 0x2c,
+	.table = 0x30,
+	/* Issue 7: "0x13 RESERVED 1B", "0x14 CHANNEL_STATUS 2B" */
+	.ch_reserved = 0x13,
+	.ch_reserved_len = 1,
+	.status = 0x14,
+	.status_len = 2,
+	/* Issue 7: "0x16 CHANNEL_CONTROL 2B" */
+	.control = 0x16,
+	.control_len = 2,
+	/* Issue 7: 0x18, 0x19, "0x1A MAX_REQUEST_PAYLOAD_SIZE", 0x1C */
+	.spec_status = 0x18,
+	.spec_control = 0x19,
+	.max_req = 0x1a,
+	.max_resp = 0x1c,
+	/* Issue 7: "0x1E RESERVED 2B", "0x20 CONFIG_SIZE", "0x24 CONFIGURATION_DATA" */
+	.reserved = 0x1e,
+	.reserved_len = 2,
+	.config_size = 0x20,
+	.hdr_len = 0x24,
+	/* Issue 7: "The 4-byte OBMF-ICP Message header (Table 3) is not included" */
+	.limit_hdr = 0,
+	/* Issue 2: "0x27 RESERVED 1B", "0x28 GPIO_BIAS_PULL_STRENGTH 2B" ... */
+	.gpio_align = 0x27,
+	.gpio_align_len = 1,
+	.gpio_bias_strength = 0x28,
+	.gpio_drive_strength = 0x2a,
+	.gpio_slew_rate = 0x2c,
+	.gpio_debounce = 0x2e,
+	/* Issue 2: "0x30 RESERVED 2B" */
+	.gpio_reserved = 0x30,
+	.gpio_reserved_len = 2,
+};
+
+/* The layout this build is for, and the other one */
+static const struct lay_lit *lay_built(void)
+{
+	return IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0) ? &lay_v100 : &lay_e1;
+}
+
+static const struct lay_lit *lay_other(void)
+{
+	return IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0) ? &lay_e1 : &lay_v100;
+}
+
+/* One channel of a layout image; @nr 0 leaves its table entry 0 */
+struct lay_ch {
+	u8 nr;
+	u8 type;
+	u8 role;
+	u8 status;
+	u8 control;
+	u16 max_req;
+	u16 max_resp;
+	const u8 *config;
+	u32 config_len;
+};
+
+/* Channel @nr's header offset, from @l's table */
+static u32 lay_off(struct obmf_fake *f, const struct lay_lit *l, int nr)
+{
+	return get_unaligned_le32(f->mem + l->table + 4 * (nr - 1));
+}
+
+/*
+ * Channel 0 with a table of @n entries and the headers of @c at @l's
+ * offsets: from @first, or right after the table, 4-byte aligned, when
+ * @first is 0 (the image the gadget function f_obmf builds). Device
+ * "sl", version 1.0.
+ */
+static void lay_image(struct obmf_fake *f, const struct lay_lit *l, int n,
+		      const struct lay_ch *c, int nc, u32 first)
+{
+	u32 off = first ?: ALIGN(l->table + 4 * n, 4);
+	u8 *m = f->mem, *h;
+	int i;
+
+	f->lay = true;
+	f->lay_table = l->table;
+	f->lay_status = l->status;
+	f->lay_control = l->control;
+	memset(m, 0, f->mem_len);
+	m[1] = 0x01;
+	memcpy(m + 6, "sl", 2);
+	m[0x26] = n;
+	for (i = 0; i < nc; i++) {
+		if (!c[i].nr)
+			continue;
+		KUNIT_ASSERT_LE(f->test, off + l->hdr_len + c[i].config_len,
+				f->mem_len);
+		put_unaligned_le32(off, m + l->table + 4 * (c[i].nr - 1));
+		h = m + off;
+		h[0] = c[i].type;
+		h[1] = c[i].nr;
+		memcpy(h + 2, "sl-ch", 5);
+		h[0x12] = c[i].role;
+		h[l->status] = c[i].status;
+		h[l->control] = c[i].control;
+		/*
+		 * Errata 1 (3 Dec 2026), Issue 7: the runtime configuration
+		 * available, as the gadget function f_obmf reports it, and a
+		 * channel given on with CHANNEL_ENABLE reads CHANNEL_ENABLED
+		 */
+		if (l->status_len == 2)
+			h[l->status + 1] =
+				(OBMF_CH_STATUS_RUNTIME_SUPPORTED |
+				 (c[i].control & OBMF_CH_CONTROL_ENABLE ?
+					  OBMF_CH_STATUS_ENABLED :
+					  0)) >>
+				8;
+		put_unaligned_le16(c[i].max_req, h + l->max_req);
+		put_unaligned_le16(c[i].max_resp, h + l->max_resp);
+		put_unaligned_le32(c[i].config_len, h + l->config_size);
+		if (c[i].config_len)
+			memcpy(h + l->hdr_len, c[i].config, c[i].config_len);
+		off += ALIGN(l->hdr_len + c[i].config_len, 4);
+	}
+}
+
+/* HEALTH_STATUS 1 (OK) and CONFIGURATION_VALID, in either layout */
+#define LAY_OK (0x01 | BIT(5))
+
+/*
+ * Each register name of the build's layout has the place and the width
+ * the text gives it; the suite's layout line names the build, for the
+ * scorer of the run
+ */
+static void obmf_test_layout_names(struct kunit *test)
+{
+	const struct lay_lit *l = lay_built();
+
+	kunit_info(test, "obmf layout: %s table %#x control %#x\n", l->word,
+		   OBMF_CH0_TABLE, OBMF_CH_CONTROL);
+	KUNIT_EXPECT_EQ(test, sizeof(struct obmf_ch0_prefix), l->ch0_reserved);
+	KUNIT_EXPECT_EQ(test, OBMF_CH0_RESERVED_LEN, l->ch0_reserved_len);
+	KUNIT_EXPECT_EQ(test, OBMF_CH0_CONFIG_STATUS, l->config_status);
+	KUNIT_EXPECT_EQ(test, OBMF_CH0_CONFIG_STATUS_LEN, l->config_status_len);
+	KUNIT_EXPECT_EQ(test, OBMF_CH0_CONFIG_CONTROL, l->config_control);
+	KUNIT_EXPECT_EQ(test, OBMF_CH0_CONFIG_CONTROL_LEN,
+			l->config_control_len);
+	KUNIT_EXPECT_EQ(test, OBMF_CH0_VENDOR_CONFIG, l->vendor);
+	KUNIT_EXPECT_EQ(test, OBMF_CH0_TABLE, l->table);
+	KUNIT_EXPECT_EQ(test, sizeof(struct obmf_ch_prefix), l->ch_reserved);
+	KUNIT_EXPECT_EQ(test, OBMF_CH_PREFIX_RESERVED_LEN, l->ch_reserved_len);
+	KUNIT_EXPECT_EQ(test, OBMF_CH_STATUS, l->status);
+	KUNIT_EXPECT_EQ(test, OBMF_CH_STATUS_LEN, l->status_len);
+	KUNIT_EXPECT_EQ(test, OBMF_CH_CONTROL, l->control);
+	KUNIT_EXPECT_EQ(test, OBMF_CH_CONTROL_LEN, l->control_len);
+	KUNIT_EXPECT_EQ(test, OBMF_CH_SPECIFIC_STATUS, l->spec_status);
+	KUNIT_EXPECT_EQ(test, OBMF_CH_SPECIFIC_CONTROL, l->spec_control);
+	KUNIT_EXPECT_EQ(test, OBMF_CH_MAX_REQUEST, l->max_req);
+	KUNIT_EXPECT_EQ(test, OBMF_CH_MAX_RESPONSE, l->max_resp);
+	KUNIT_EXPECT_EQ(test, OBMF_CH_RESERVED, l->reserved);
+	KUNIT_EXPECT_EQ(test, OBMF_CH_RESERVED_LEN, l->reserved_len);
+	KUNIT_EXPECT_EQ(test, OBMF_CH_CONFIG_SIZE, l->config_size);
+	KUNIT_EXPECT_EQ(test, OBMF_CH_HDR_LEN, l->hdr_len);
+	KUNIT_EXPECT_EQ(test, OBMF_LIMIT_HDR, l->limit_hdr);
+}
+
+/*
+ * A GPIO configuration entry of the build's layout has each field where
+ * the text puts it; those before GPIO_BIAS_PULL_STRENGTH do not move
+ */
+static void obmf_test_layout_gpio(struct kunit *test)
+{
+	const struct lay_lit *l = lay_built();
+	const struct obmf_gpio_cfg_entry *e = NULL;
+
+	KUNIT_EXPECT_EQ(test, offsetof(typeof(*e), line.name), 0x02);
+	KUNIT_EXPECT_EQ(test, offsetof(typeof(*e), line.direction), 0x22);
+	KUNIT_EXPECT_EQ(test, offsetof(typeof(*e), line.default_output), 0x23);
+	KUNIT_EXPECT_EQ(test, offsetof(typeof(*e), line.drive), 0x24);
+	KUNIT_EXPECT_EQ(test, offsetof(typeof(*e), line.persist), 0x25);
+	KUNIT_EXPECT_EQ(test, offsetof(typeof(*e), line.bias), 0x26);
+	KUNIT_EXPECT_EQ(test, offsetof(typeof(*e), line.bias) + 1,
+			l->gpio_align);
+	KUNIT_EXPECT_EQ(test, OBMF_GPIO_ALIGN_LEN, l->gpio_align_len);
+	KUNIT_EXPECT_EQ(test, offsetof(typeof(*e), line.bias_strength),
+			l->gpio_bias_strength);
+	KUNIT_EXPECT_EQ(test, offsetof(typeof(*e), line.drive_strength),
+			l->gpio_drive_strength);
+	KUNIT_EXPECT_EQ(test, offsetof(typeof(*e), line.slew_rate),
+			l->gpio_slew_rate);
+	KUNIT_EXPECT_EQ(test, offsetof(typeof(*e), line.debounce),
+			l->gpio_debounce);
+	KUNIT_EXPECT_EQ(test, offsetof(typeof(*e), reserved), l->gpio_reserved);
+	KUNIT_EXPECT_EQ(test, sizeof(e->reserved), l->gpio_reserved_len);
+	/* Table 76: "entry i starts at 0x02 + 0x32*i" */
+	KUNIT_EXPECT_EQ(test, sizeof(*e), 0x32);
+}
+
+/* The channel 0 reads of @len bytes at @addr */
+static int lay_reads(struct obmf_fake *f, u32 addr, u16 len)
+{
+	struct fake_rec *r;
+	int i = -1, n = 0;
+
+	while ((i = fake_find(f, i + 1, FAKE_SEND, 0, 0)) >= 0) {
+		r = &f->log[i];
+		n += r->msg[4] == FAKE_SHORT_READ &&
+		     get_unaligned_le32(r->msg + 6) == addr &&
+		     get_unaligned_le16(r->msg + 10) == len;
+	}
+	return n;
+}
+
+/* Channel 0 write @k (from 0): its address and its data, @len bytes */
+static const u8 *lay_write(struct obmf_fake *f, int k, u32 *addr, size_t *len)
+{
+	struct fake_rec *r;
+	int i = -1;
+
+	while ((i = fake_find(f, i + 1, FAKE_SEND, 0, 0)) >= 0) {
+		r = &f->log[i];
+		if (r->msg[4] != FAKE_SHORT_WRITE || k--)
+			continue;
+		*addr = get_unaligned_le32(r->msg + 6);
+		*len = r->len - OBMF_HDR_LEN - 6;
+		return r->msg + 10;
+	}
+	KUNIT_FAIL(f->test, "no channel 0 write");
+	*addr = 0;
+	*len = 0;
+	return NULL;
+}
+
+/* I2C configuration, Table 79: 100 kHz, bus recovery */
+static const u8 lay_i2c_cfg[] = { 0x00, 0x01 };
+
+/*
+ * The payload limits read at the text's offsets, under the build's rule:
+ * a request of the request limit less the bytes it counts beyond the
+ * payload goes out, one byte more does not; a limit of the type's head
+ * and those bytes binds, one byte less ignores the channel, either way.
+ * The receive buffer holds the response limit and those bytes.
+ */
+static void obmf_test_layout_limits(struct kunit *test)
+{
+	const struct lay_lit *l = lay_built();
+	/* the least payload of a type with no head of its own: one byte */
+	const u16 least = 1 + l->limit_hdr;
+	const struct lay_ch c[] = {
+		{ 1, OBMF_TYPE_IPMI, OBMF_ROLE_PRODUCER, LAY_OK, 0x01, 0x40,
+		  0x48 },
+		{ 2, OBMF_TYPE_IPMI, OBMF_ROLE_PRODUCER, LAY_OK, 0x01, least,
+		  least },
+		{ 3, OBMF_TYPE_IPMI, OBMF_ROLE_PRODUCER, LAY_OK, 0x01,
+		  least - 1, least },
+		{ 4, OBMF_TYPE_IPMI, OBMF_ROLE_PRODUCER, LAY_OK, 0x01, least,
+		  least - 1 },
+	};
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	const size_t max = 0x40 - l->limit_hdr;
+	u8 req[0x40] = {}, resp[16];
+	struct obmf_channel *ch;
+	size_t rlen;
+	int n;
+
+	KUNIT_ASSERT_GE(test, least, 1);
+	lay_image(f, l, ARRAY_SIZE(c), c, ARRAY_SIZE(c), 0);
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	ch = chan(f, 1);
+	KUNIT_EXPECT_EQ(test, ch->info.max_req, max);
+	KUNIT_EXPECT_EQ(test, ch->info.max_resp, 0x48 - l->limit_hdr);
+	KUNIT_EXPECT_EQ(test, ch->rx_cap, 0x48 + l->limit_hdr);
+	/* the command byte and max - 2, max - 1, max bytes of data */
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 0x01, req, max - 2, resp,
+					sizeof(resp), &rlen, 0),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 0x01, req, max - 1, resp,
+					sizeof(resp), &rlen, 0),
+			0);
+	n = READ_ONCE(f->sends);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 0x01, req, max, resp, sizeof(resp),
+					&rlen, 0),
+			-EMSGSIZE);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), n);
+	KUNIT_EXPECT_NOT_NULL(test, f->core->chans[2]);
+	KUNIT_EXPECT_NULL(test, f->core->chans[3]);
+	KUNIT_EXPECT_NULL(test, f->core->chans[4]);
+}
+
+/* The build's layout in the bind line, after the device name */
+static void obmf_test_layout_bind_line(struct kunit *test)
+{
+	const struct lay_lit *l = lay_built();
+	const struct lay_ch c = { 1,
+				  OBMF_TYPE_I2C_CONTROLLER,
+				  OBMF_ROLE_PRODUCER,
+				  LAY_OK,
+				  0x01,
+				  0x40,
+				  0x48,
+				  lay_i2c_cfg,
+				  sizeof(lay_i2c_cfg) };
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	char buf[OBMF_INFO_LEN], want[OBMF_INFO_LEN];
+
+	lay_image(f, l, 1, &c, 1, 0);
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	obmf_core_info(f->core, buf);
+	snprintf(want, sizeof(want),
+		 "OBMF-ICP 1.0 device 'sl' (layout %s): I2C ch1 'sl-ch'",
+		 l->word);
+	KUNIT_EXPECT_STREQ(test, buf, want);
+}
+
+/*
+ * The build's layout in the line of a failed discovery: channel 1's
+ * header offset lies past the device's space, which refuses the read
+ */
+static void obmf_test_layout_failed_line(struct kunit *test)
+{
+	const struct lay_lit *l = lay_built();
+	const struct lay_ch c = { 1,
+				  OBMF_TYPE_I2C_CONTROLLER,
+				  OBMF_ROLE_PRODUCER,
+				  LAY_OK,
+				  0x01,
+				  0x40,
+				  0x48,
+				  lay_i2c_cfg,
+				  sizeof(lay_i2c_cfg) };
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct test_log *log = test_log_case(test, f->tp.dev);
+	char want[64];
+
+	lay_image(f, l, 1, &c, 1, 0);
+	put_unaligned_le32(f->mem_len, f->mem + l->table);
+	KUNIT_EXPECT_EQ(test, fake_bind(f), -EIO);
+	snprintf(want, sizeof(want), "discovery failed (layout %s): -EIO",
+		 l->word);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, want), 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "discovery failed"), 1);
 }
 
 static struct kunit_case obmf_ctrl_cases[] = {
 	KUNIT_CASE(obmf_test_discover),
+	KUNIT_CASE(obmf_test_ch0_read_least),
 	KUNIT_CASE(obmf_test_ch_regs),
+	KUNIT_CASE(obmf_test_request_status),
 	KUNIT_CASE(obmf_test_discover_version),
 	KUNIT_CASE(obmf_test_discover_names),
 	KUNIT_CASE(obmf_test_discover_checks),
 	KUNIT_CASE(obmf_test_discover_wrap),
 	KUNIT_CASE(obmf_test_discover_unusable),
+	KUNIT_CASE(obmf_test_discover_consumer_disabled_kept),
+	KUNIT_CASE(obmf_test_discover_enabled),
 	KUNIT_CASE(obmf_test_discover_fatal),
 	KUNIT_CASE(obmf_test_discover_sizes),
 	KUNIT_CASE(obmf_test_gpio_quirks),
@@ -5350,10 +8688,15 @@ static struct kunit_case obmf_ctrl_cases[] = {
 	KUNIT_CASE(obmf_test_info_line),
 	KUNIT_CASE(obmf_test_info_many),
 	KUNIT_CASE(obmf_test_info_kinds),
+	KUNIT_CASE_SLOW(obmf_test_probe_drain),
+	KUNIT_CASE_SLOW(obmf_test_probe_drain_quiet),
+	KUNIT_CASE_SLOW(obmf_test_probe_drain_early),
 	KUNIT_CASE_SLOW(obmf_test_discover_timeout_once),
 	KUNIT_CASE(obmf_test_discover_status_once),
 	KUNIT_CASE_SLOW(obmf_test_discover_timeout_always),
+	KUNIT_CASE_SLOW(obmf_test_discover_late_ends),
 	KUNIT_CASE_SLOW(obmf_test_discover_header_changes),
+	KUNIT_CASE_SLOW(obmf_test_discover_ch0_settled),
 	KUNIT_CASE_SLOW(obmf_test_discover_stale_reply),
 	KUNIT_CASE_SLOW(obmf_test_discover_budget),
 	KUNIT_CASE(obmf_test_discover_unbind),
@@ -5363,6 +8706,11 @@ static struct kunit_case obmf_ctrl_cases[] = {
 	KUNIT_CASE(obmf_test_discover_fail_unbind),
 	KUNIT_CASE(obmf_test_discover_fail_rebind),
 	KUNIT_CASE(obmf_test_discover_suspend_fail),
+	KUNIT_CASE(obmf_test_layout_names),
+	KUNIT_CASE(obmf_test_layout_gpio),
+	KUNIT_CASE(obmf_test_layout_limits),
+	KUNIT_CASE(obmf_test_layout_bind_line),
+	KUNIT_CASE(obmf_test_layout_failed_line),
 	{}
 };
 
@@ -5388,16 +8736,18 @@ static bool dbg_has(struct dentry *dir, const char *name)
 static void obmf_test_debugfs(struct kunit *test)
 {
 	static const char *const if_files[] = {
-		"rx_messages",	 "tx_messages",	  "rx_malformed",
-		"rx_no_channel", "rx_urb_errors", "tx_urb_errors",
-		"stalls",	 "fatal_errors",
+		"rx_messages",	 "tx_messages", "rx_malformed",
+		"rx_no_channel", "rx_early",	"rx_urb_errors",
+		"tx_urb_errors", "stalls",	"fatal_errors",
 	};
 	static const char *const ch_files[] = {
 		"tx_requests",	   "rx_responses",	 "rx_late",
 		"timeouts",	   "status_errors",	 "protocol_errors",
 		"tx_errors",	   "rx_device_requests", "tx_answers",
 		"default_answers", "rx_dropped",	 "rx_replaced",
-		"dreq_max_depth",
+		"dreq_max_depth",  "reset_discarded",	 "held_refused",
+		"channel_resets",  "reset_dropped",	 "switch_deferred",
+		"device_switched", "own_reset_pending",	 "own_apply_pending",
 	};
 	static const char *const ev_files[] = {
 		"transport_failed",
@@ -5405,6 +8755,7 @@ static void obmf_test_debugfs(struct kunit *test)
 		"out_stalled",
 		"in_clear_halt_failed",
 		"out_clear_halt_failed",
+		"in_overflow",
 		"no_response",
 		"device_error",
 		"bad_response",
@@ -5416,10 +8767,25 @@ static void obmf_test_debugfs(struct kunit *test)
 		"answer_not_sent",
 		"channel_health",
 		"device_request_queue_full",
+		"device_request_too_large",
+		"channel_held",
+		"channel_reset",
+		"channel_reset_failed",
+		"mmio_no_head",
+		"early_unanswered",
 		"tx_dropped",
 		"gpio_set_failed",
 		"gpio_irq_config_failed",
 		"gpio_irq_unused",
+		"memdev_refused",
+		"memdev_not_ready",
+		"switch_failed",
+		"memdev_no_image",
+		"i2c_scl_held",
+		"i2c_device_recovers",
+		"i2c_recovered",
+		"i2c_recovery_failed",
+		"i2c_recovery_no_result",
 	};
 	static const char *const ch_dirs[] = { "ch0", "ch1", "ch2", "ch3" };
 	struct test_chan c[ARRAY_SIZE(disc_chans) + 1];
@@ -5556,18 +8922,8 @@ static struct auxiliary_driver test_devres_driver = {
 	.id_table = test_slow_ids,
 };
 
-/* The channel 0 writes sent */
-static int ch0_writes(struct obmf_fake *f)
-{
-	int i = -1, n = 0;
-
-	while ((i = fake_find(f, i + 1, FAKE_SEND, 0, 0)) >= 0)
-		n += f->log[i].msg[4] == FAKE_SHORT_WRITE;
-	return n;
-}
-
 /*
- * C-15, C-14: a function driver's devres runs in reverse at unbind:
+ * A function driver's devres runs in reverse at unbind:
  * unpublish, then a request the driver booked, answered while the core
  * is UNBINDING, then the transport stops. Neither bind nor unbind writes
  * through channel 0, so no channel is switched on or off. The helpers
@@ -5619,6 +8975,853 @@ static void obmf_test_devres_order(struct kunit *test)
 	KUNIT_EXPECT_GE(test, req, 0);
 	KUNIT_EXPECT_GT(test, stop, req);
 	KUNIT_EXPECT_EQ(test, ch0_writes(f), 0);
+}
+
+/* Bytes of the send buffer, the reply buffer and the reserve of @ch */
+static size_t ch_buf_bytes(struct obmf_channel *ch)
+{
+	size_t n = 0;
+	int i;
+
+	scoped_guard(mutex, &ch->slot.lock) {
+		if (ch->tx_buf)
+			n += ch->tx_cap;
+		if (ch->slot.buf)
+			n += ch->slot.cap;
+	}
+	guard(spinlock_irqsave)(&ch->dreq_lock);
+	for (i = 0; i < OBMF_DREQ_RESERVE; i++)
+		if (ch->reserve[i])
+			n += ch->reserve[i]->cap;
+	return n;
+}
+
+/* The channels but channel 0 that hold buffers, and their bytes */
+static int fake_bufs_held(struct obmf_fake *f, size_t *bytes)
+{
+	size_t b;
+	int i, n = 0;
+
+	*bytes = 0;
+	for (i = 1; i < OBMF_NR_CHANNELS; i++) {
+		if (!f->core->chans[i])
+			continue;
+		b = ch_buf_bytes(f->core->chans[i]);
+		n += !!b;
+		*bytes += b;
+	}
+	return n;
+}
+
+static int test_lazy_probe(struct auxiliary_device *adev,
+			   const struct auxiliary_device_id *id)
+{
+	struct obmf_fdev *fdev = container_of(adev, struct obmf_fdev, adev);
+	int ret;
+
+	ret = devm_obmf_enable(fdev);
+	if (ret)
+		return ret;
+	return devm_obmf_publish(fdev, NULL);
+}
+
+static struct auxiliary_driver test_lazy_driver = {
+	.name = "test-lazy",
+	.probe = test_lazy_probe,
+	.id_table = test_slow_ids,
+};
+
+/* 48 channels of 4 KiB payloads: one I2C, then IPMI, which no driver serves */
+#define LAZY_NR 48
+#define LAZY_LIMIT (OBMF_HDR_LEN + SZ_4K)
+
+static struct obmf_fake *lazy_setup(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, LAZY_LIMIT, 0);
+	struct test_chan *c;
+	int i;
+
+	c = kunit_kcalloc(test, LAZY_NR, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	c[0] = (struct test_chan){ OBMF_TYPE_I2C_CONTROLLER, OBMF_ROLE_PRODUCER,
+				   "i2c", LAZY_LIMIT };
+	for (i = 1; i < LAZY_NR; i++)
+		c[i] = (struct test_chan){ OBMF_TYPE_IPMI, OBMF_ROLE_PRODUCER,
+					   "ipmi", LAZY_LIMIT };
+	f->lazy = true;
+	fake_layout(f, c, LAZY_NR);
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	KUNIT_ASSERT_NOT_NULL(test, f->core->chans[LAZY_NR]);
+	return f;
+}
+
+/*
+ * Lazy channel buffers: a device of many channels with 4 KiB payloads
+ * takes no channel buffers at bind; a function driver's enable allocates
+ * its channel's send buffer, reply buffer and three records, and its
+ * unbind frees them.
+ * Channel 0 has its own from the start.
+ */
+static void obmf_test_lazy_bufs_on_enable(struct kunit *test)
+{
+	struct obmf_fake *f = lazy_setup(test);
+	struct obmf_channel *ch = chan(f, 1);
+	size_t bytes, one;
+
+	KUNIT_EXPECT_EQ(test, fake_bufs_held(f, &bytes), 0);
+	KUNIT_EXPECT_EQ(test, bytes, 0);
+	KUNIT_EXPECT_GT(test, ch_buf_bytes(f->core->ch0), 0);
+	KUNIT_EXPECT_FALSE(test, ch->has_bufs);
+	KUNIT_EXPECT_EQ(test, ch->rx_cap, LAZY_LIMIT);
+	KUNIT_EXPECT_EQ(test, ch->dreq_cap, LAZY_LIMIT);
+
+	KUNIT_ASSERT_EQ(test, auxiliary_driver_register(&test_lazy_driver), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, test_slow_unregister,
+						  &test_lazy_driver),
+			0);
+	KUNIT_ASSERT_NOT_NULL(test, ch->fdev->adev.dev.driver);
+	one = ch->tx_cap + ch->rx_cap + OBMF_DREQ_RESERVE * ch->dreq_cap;
+	KUNIT_EXPECT_EQ(test, ch->tx_cap, OBMF_HDR_LEN + ch->info.max_req);
+	KUNIT_EXPECT_EQ(test, fake_bufs_held(f, &bytes), 1);
+	KUNIT_EXPECT_EQ(test, bytes, one);
+	KUNIT_EXPECT_EQ(test, ch_buf_bytes(ch), one);
+	KUNIT_EXPECT_TRUE(test, ch->has_bufs);
+
+	auxiliary_driver_unregister(&test_lazy_driver);
+	kunit_remove_action(test, test_slow_unregister, &test_lazy_driver);
+	KUNIT_EXPECT_EQ(test, fake_bufs_held(f, &bytes), 0);
+	KUNIT_EXPECT_EQ(test, bytes, 0);
+	KUNIT_EXPECT_FALSE(test, ch->has_bufs);
+	KUNIT_EXPECT_EQ(test, obmf_ch_request(ch, 1, NULL, 0, NULL, 0, NULL, 0),
+			-ENODEV);
+}
+
+/*
+ * Device requests on channels no driver enabled are answered from
+ * their command bytes, each its own, with no channel buffer: a GPIO
+ * interrupt acknowledged, a reserved command invalid, a consumer's
+ * command busy, a datagram dropped; a serial write refused with nothing
+ * accepted; a memory device read busy where the device consumes, invalid
+ * where it produces. No record is left.
+ */
+static void obmf_test_lazy_unbound_dreq(struct kunit *test)
+{
+	static const struct test_chan c[] = {
+		{ OBMF_TYPE_GPIO, OBMF_ROLE_CONSUMER, "gpio", 516 },
+		{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "uart", 516 },
+		{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "md-c", 516 },
+		{ OBMF_TYPE_MEMDEV, OBMF_ROLE_PRODUCER, "md-p", 516 },
+	};
+	static const struct {
+		u8 cmd, status;
+	} gpio[] = {
+		{ FAKE_GPIO_INTERRUPT_NOTIFY, OBMF_STATUS_SUCCESS },
+		{ 0x06, OBMF_STATUS_INVALID },
+		{ 0x01, OBMF_STATUS_BUSY },
+	};
+	static const u8 write[] = { 0x00, 2, 0, 'a', 'b' };
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct fake_rec *r;
+	size_t bytes;
+	u8 req[7];
+	int i, k;
+
+	f->lazy = true;
+	fake_layout(f, c, ARRAY_SIZE(c));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	for (i = 0; i < ARRAY_SIZE(gpio); i++) {
+		fake_inject(f, 1, 0, (u8[]){ gpio[i].cmd, 0x01 }, 2);
+		if (!i)
+			fake_inject(f, 1, 0,
+				    (const u8[]){ FAKE_GPIO_DATAGRAM, 0x01 },
+				    2);
+	}
+	fake_inject(f, 2, 0, write, sizeof(write));
+	memdev_read_req(req, OBMF_MEMDEV_READ, 0x10, 16);
+	fake_inject(f, 3, 0, req, sizeof(req));
+	fake_inject(f, 4, 0, req, sizeof(req));
+	flush_workqueue(f->core->wq);
+
+	k = -1;
+	for (i = 0; i < ARRAY_SIZE(gpio); i++) {
+		k = fake_find(f, k + 1, FAKE_SEND, 1, 1);
+		KUNIT_ASSERT_GE_MSG(test, k, 0, "answer %d", i);
+		r = &f->log[k];
+		KUNIT_EXPECT_EQ_MSG(test, r->msg[1],
+				    OBMF_HDR_RQRESP | gpio[i].status,
+				    "answer %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, r->msg[4], gpio[i].cmd, "answer %d",
+				    i);
+	}
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), ARRAY_SIZE(gpio));
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RX_DROPPED), 1);
+	r = last_answer(f, 2);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_EQ(test, r->len, OBMF_HDR_LEN + 3);
+	KUNIT_EXPECT_EQ(test, r->msg[OBMF_HDR_LEN], 0x01);
+	r = last_answer(f, 3);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_BUSY);
+	r = last_answer(f, 4);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_INVALID);
+
+	for (i = 1; i <= ARRAY_SIZE(c); i++) {
+		KUNIT_EXPECT_EQ_MSG(test, chan(f, i)->queued, 0, "channel %d",
+				    i);
+		KUNIT_EXPECT_EQ_MSG(test, chan(f, i)->used, 0, "channel %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, chan(f, i)->owed, 0, "channel %d", i);
+	}
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_DEFAULT_ANSWERS),
+			ARRAY_SIZE(gpio));
+	KUNIT_EXPECT_EQ(test, fake_bufs_held(f, &bytes), 0);
+	KUNIT_EXPECT_EQ(test, if_cnt(f->core, OBMF_IF_RX_MALFORMED), 0);
+}
+
+static int test_lazy_nomem(struct obmf_channel *ch)
+{
+	return -ENOMEM;
+}
+
+/*
+ * An enable that finds no memory for the buffers fails the
+ * driver's probe with -ENOMEM and leaves the channel unbound and without
+ * buffers; its device requests still get the default answer
+ */
+static void obmf_test_lazy_enable_nomem(struct kunit *test)
+{
+	struct obmf_fake *f = lazy_setup(test);
+	struct obmf_channel *ch = chan(f, 1);
+	struct fake_rec *r;
+	size_t bytes;
+
+	kunit_activate_static_stub(test, obmf_ch_bufs_alloc, test_lazy_nomem);
+	KUNIT_ASSERT_EQ(test, auxiliary_driver_register(&test_lazy_driver), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, test_slow_unregister,
+						  &test_lazy_driver),
+			0);
+	kunit_deactivate_static_stub(test, obmf_ch_bufs_alloc);
+	KUNIT_EXPECT_NULL(test, ch->fdev->adev.dev.driver);
+	KUNIT_EXPECT_FALSE(test, ch->bound);
+	KUNIT_EXPECT_EQ(test, fake_bufs_held(f, &bytes), 0);
+
+	/* An I2C request no driver takes is answered busy */
+	fake_inject(f, 1, 0, (const u8[]){ 0x01, 0x00 }, 2);
+	flush_workqueue(f->core->wq);
+	r = last_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_BUSY);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEFAULT_ANSWERS), 1);
+}
+
+static bool dreq_queue_empty(struct obmf_channel *ch)
+{
+	guard(spinlock_irqsave)(&ch->dreq_lock);
+	return list_empty(&ch->queue);
+}
+
+/*
+ * Device requests that came before the enable keep no payload and
+ * are never handed to the driver enabled after them, even when they are
+ * delivered after its publish: one taken by the work and waiting for
+ * the delivery lock, one still queued. Both get the default answer.
+ */
+static void obmf_test_lazy_bare_after_enable(struct kunit *test)
+{
+	static const struct test_chan c[] = {
+		{ OBMF_TYPE_I2C_CONTROLLER, OBMF_ROLE_PRODUCER, "i2c", 516 },
+	};
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct obmf_test_fn *fn = &f->fn;
+	struct obmf_channel *ch;
+	struct fake_rec *r;
+	bool empty;
+	int ret;
+
+	f->lazy = true;
+	fake_layout(f, c, ARRAY_SIZE(c));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	ch = chan(f, 1);
+
+	mutex_lock(&ch->dispatch_lock);
+	fake_inject(f, 1, 0, (const u8[]){ 0x01, 0x00 }, 2);
+	ret = read_poll_timeout(dreq_queue_empty, empty, empty, 1000,
+				FAKE_WAIT_MS * USEC_PER_MSEC, false, ch);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	fake_inject(f, 1, 0, (const u8[]){ 0x02, 0x00 }, 2);
+	/* What test_fn_publish() sets, the delivery lock already held */
+	KUNIT_EXPECT_EQ(test, obmf_ch_bufs_alloc(ch), 0);
+	fn->fdev.ch = ch;
+	fn->fdev.info = &ch->info;
+	ch->ops = &test_fn_ops;
+	ch->publisher = &fn->fdev;
+	mutex_unlock(&ch->dispatch_lock);
+	flush_workqueue(f->core->wq);
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&fn->calls), 0);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), 2);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEFAULT_ANSWERS), 2);
+	r = last_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_BUSY);
+	KUNIT_EXPECT_EQ(test, dreq_out(ch), 0);
+}
+
+#define BIG_LIMIT (OBMF_HDR_LEN + SZ_8K)
+
+/*
+ * A device that declares 8 KiB messages gets channel limits of
+ * OBMF_MAX_MSG. A device request above its channel's limit is refused
+ * from its command byte, Request size not supported, or Unsupported
+ * transaction size on a memory device, bound or not, and reported; one
+ * at the limit reaches the driver.
+ */
+static void obmf_test_lazy_dreq_too_large(struct kunit *test)
+{
+	static const struct test_chan c[] = {
+		{ OBMF_TYPE_IPMI, OBMF_ROLE_PRODUCER, "ipmi", BIG_LIMIT },
+		{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "md-c", BIG_LIMIT },
+	};
+	struct obmf_fake *f = fake_create(test, BIG_LIMIT, 0);
+	struct obmf_channel *ch, *md;
+	struct obmf_test_fn *fn;
+	struct fake_rec *r;
+	size_t len;
+	u8 *msg;
+	int k;
+
+	msg = kunit_kzalloc(test, OBMF_HDR_LEN + OBMF_MAX_MSG + 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msg);
+	fake_layout(f, c, ARRAY_SIZE(c));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	ch = chan(f, 1);
+	md = f->core->chans[2];
+	KUNIT_ASSERT_NOT_NULL(test, md);
+	KUNIT_EXPECT_EQ(test, ch->info.max_req, OBMF_MAX_PAYLOAD);
+	KUNIT_EXPECT_EQ(test, ch->info.max_resp, OBMF_MAX_PAYLOAD);
+	KUNIT_EXPECT_EQ(test, ch->info.max_answer, OBMF_MAX_PAYLOAD);
+	KUNIT_EXPECT_EQ(test, ch->rx_cap, OBMF_MAX_MSG);
+	KUNIT_EXPECT_EQ(test, md->rx_cap, OBMF_MAX_MSG);
+	KUNIT_EXPECT_EQ(test, ch->dreq_cap, OBMF_MAX_MSG);
+	KUNIT_EXPECT_EQ(test, md->dreq_cap, OBMF_MAX_MSG);
+	fn = test_fn_publish(f, ch);
+
+	/* IPMI: one byte over the limit, then at the limit */
+	len = OBMF_HDR_LEN + OBMF_MAX_MSG + 1;
+	msg[0] = 1;
+	put_unaligned_le16(OBMF_MAX_MSG + 1, msg + 2);
+	msg[OBMF_HDR_LEN] = 0x01;
+	fake_rx(f, msg, len);
+	put_unaligned_le16(OBMF_MAX_MSG, msg + 2);
+	fake_rx(f, msg, len - 1);
+	/* A memory device Write over the limit, no driver bound */
+	msg[0] = 2;
+	put_unaligned_le16(OBMF_MAX_MSG + 1, msg + 2);
+	msg[OBMF_HDR_LEN] = OBMF_MEMDEV_WRITE;
+	fake_rx(f, msg, len);
+	flush_workqueue(f->core->wq);
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&fn->calls), 1);
+	k = fake_find(f, 0, FAKE_SEND, 1, 1);
+	KUNIT_ASSERT_GE(test, k, 0);
+	r = &f->log[k];
+	KUNIT_EXPECT_EQ(test, r->msg[1],
+			OBMF_HDR_RQRESP | OBMF_STATUS_SIZE_UNSUPPORTED);
+	r = last_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, r->msg[1], OBMF_HDR_RQRESP | OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), 2);
+	r = last_answer(f, 2);
+	KUNIT_EXPECT_EQ(test, r->msg[1],
+			OBMF_HDR_RQRESP | OBMF_STATUS_MEMDEV_SIZE_UNSUPPORTED);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_DREQ_TOO_LARGE), 2);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEFAULT_ANSWERS), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(md, OBMF_CH_DEFAULT_ANSWERS), 1);
+	KUNIT_EXPECT_EQ(test, if_cnt(f->core, OBMF_IF_RX_MALFORMED), 0);
+	KUNIT_EXPECT_EQ(test, dreq_out(ch), 0);
+}
+
+/*
+ * OBMF-ICP 1.0.0, 5.15, Table 65 bounds each message kind on a channel,
+ * whichever end sends it: MAX_REQUEST_PAYLOAD_SIZE a Request,
+ * MAX_RESPONSE_PAYLOAD_SIZE a Response. Rows: the request limit above
+ * the response limit, below it, and above the transport's message size.
+ */
+static const u16 kind_limits[][2] = {
+	{ 200, 100 },
+	{ 100, 200 },
+	{ FAKE_MAX_MSG + 100, 100 },
+};
+
+/*
+ * One IPMI channel of request limit @req and response limit @resp, on a
+ * transport that sends @tx and receives @rx bytes a message, FAKE_MAX_MSG
+ * where 0
+ */
+static struct obmf_fake *kind_setup(struct kunit *test, u16 req, u16 resp,
+				    u16 tx, u16 rx)
+{
+	const struct test_chan c[] = {
+		{ OBMF_TYPE_IPMI, OBMF_ROLE_PRODUCER, "ipmi", req, 0, 0, resp },
+	};
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+
+	f->tp.max_tx_msg = tx ?: FAKE_MAX_MSG;
+	f->tp.max_rx_msg = rx ?: FAKE_MAX_MSG;
+	fake_layout(f, c, ARRAY_SIZE(c));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	KUNIT_ASSERT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+	return f;
+}
+
+/*
+ * The host's answer to a device request is a Response: the response
+ * limit bounds it, whatever the request limit, cut to what the transport
+ * sends, whatever it receives. An answer of the answer limit, echo byte
+ * included, is sent; one byte more is refused -EMSGSIZE. Rows: request
+ * limit, response limit, send and receive sizes, answer limit, response
+ * limit to the host.
+ */
+static void obmf_test_answer_resp_limit(struct kunit *test)
+{
+	static const struct {
+		u16 req, resp, tx, rx;
+		size_t answer, max_resp;
+	} t[] = {
+		{ 200, 100, 0, 0, 100 - FAKE_LIMIT_HDR, 100 - FAKE_LIMIT_HDR },
+		{ 100, 200, 0, 0, 200 - FAKE_LIMIT_HDR, 200 - FAKE_LIMIT_HDR },
+		{ 200, 200, OBMF_HDR_LEN + 100, 0, 100, 200 - FAKE_LIMIT_HDR },
+		{ 200, 200, 0, OBMF_HDR_LEN + 100, 200 - FAKE_LIMIT_HDR, 100 },
+	};
+	static const u8 req[] = { 0x01 };
+	struct obmf_test_fn *fn;
+	struct obmf_channel *ch;
+	struct obmf_fake *f;
+	u8 msg[16], *body;
+	size_t lim;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		f = kind_setup(test, t[i].req, t[i].resp, t[i].tx, t[i].rx);
+		ch = chan(f, 1);
+		lim = ch->info.max_answer;
+		KUNIT_EXPECT_EQ_MSG(test, lim, t[i].answer, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, ch->info.max_resp, t[i].max_resp,
+				    "row %d", i);
+		body = kunit_kzalloc(test, lim, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, body);
+		fn = test_fn_publish(f, ch);
+		fn->keep = true;
+		fake_rx(f, msg, fake_msg(msg, 1, 0, req, sizeof(req)));
+		flush_workqueue(f->core->wq);
+		KUNIT_ASSERT_NOT_NULL(test, fn->kept);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    obmf_respond(&fn->fdev, fn->kept,
+						 OBMF_STATUS_SUCCESS, body,
+						 lim),
+				    -EMSGSIZE, "row %d", i);
+		fn->kept = NULL;
+		fake_rx(f, msg, fake_msg(msg, 1, 0, req, sizeof(req)));
+		flush_workqueue(f->core->wq);
+		KUNIT_ASSERT_NOT_NULL(test, fn->kept);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    obmf_respond(&fn->fdev, fn->kept,
+						 OBMF_STATUS_SUCCESS, body,
+						 lim - 1),
+				    0, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, last_answer(f, 1)->len,
+				    OBMF_HDR_LEN + lim, "row %d", i);
+	}
+}
+
+/*
+ * A device request is a Request: the request limit bounds it, whatever
+ * the response limit. One of the request limit and what the limit counts
+ * beyond the payload reaches the driver: the limit itself in
+ * Errata 1 (3 Dec 2026), a header more in 1.0.0. One byte more is refused from
+ * its command byte, Request size not supported, and reported. The transport's
+ * message size cuts the request limit. The reserved records take the largest
+ * device request, the reply buffer the largest response. Channel 0 takes device
+ * requests as large as its responses.
+ */
+static void obmf_test_dreq_req_limit(struct kunit *test)
+{
+	const struct lay_lit *l = lay_built();
+	struct obmf_test_fn *fn;
+	struct obmf_channel *ch;
+	struct obmf_fake *f;
+	size_t cap;
+	u8 *msg;
+	int i;
+
+	msg = kunit_kzalloc(test, OBMF_HDR_LEN + FAKE_MAX_MSG + 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msg);
+	for (i = 0; i < ARRAY_SIZE(kind_limits); i++) {
+		f = kind_setup(test, kind_limits[i][0], kind_limits[i][1], 0,
+			       0);
+		ch = chan(f, 1);
+		cap = min_t(size_t, kind_limits[i][0] + l->limit_hdr,
+			    FAKE_MAX_MSG);
+		KUNIT_EXPECT_EQ_MSG(test, ch->dreq_cap, cap, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, f->core->ch0->dreq_cap,
+				    f->core->ch0->rx_cap, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, ch->rx_cap,
+				    kind_limits[i][1] + l->limit_hdr, "row %d",
+				    i);
+		KUNIT_EXPECT_EQ_MSG(test, ch_buf_bytes(ch),
+				    ch->tx_cap + ch->rx_cap +
+					    OBMF_DREQ_RESERVE * cap,
+				    "row %d", i);
+		fn = test_fn_publish(f, ch);
+
+		msg[0] = 1;
+		msg[1] = 0;
+		msg[OBMF_HDR_LEN] = 0x01;
+		put_unaligned_le16(cap, msg + 2);
+		fake_rx(f, msg, OBMF_HDR_LEN + cap);
+		flush_workqueue(f->core->wq);
+		KUNIT_EXPECT_EQ_MSG(test, atomic_read(&fn->calls), 1, "row %d",
+				    i);
+		KUNIT_EXPECT_EQ_MSG(test, last_answer(f, 1)->msg[1],
+				    OBMF_HDR_RQRESP | OBMF_STATUS_SUCCESS,
+				    "row %d", i);
+
+		put_unaligned_le16(cap + 1, msg + 2);
+		fake_rx(f, msg, OBMF_HDR_LEN + cap + 1);
+		flush_workqueue(f->core->wq);
+		KUNIT_EXPECT_EQ_MSG(test, atomic_read(&fn->calls), 1, "row %d",
+				    i);
+		KUNIT_EXPECT_EQ_MSG(test, last_answer(f, 1)->msg[1],
+				    OBMF_HDR_RQRESP |
+					    OBMF_STATUS_SIZE_UNSUPPORTED,
+				    "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    ev_cnt(f->core, OBMF_EV_DREQ_TOO_LARGE), 1,
+				    "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, dreq_out(ch), 0, "row %d", i);
+	}
+}
+
+/*
+ * A response is a Response: the response limit bounds it, whatever the
+ * request limit. A payload of the response limit and what the limit
+ * counts beyond the payload (the limit itself in Errata 1 (3 Dec 2026), a
+ * header more in 1.0.0), echo byte included, reaches the caller whole; one byte
+ * more is a protocol error and a bad response, and the request returns
+ * -EPROTO. Rows: those of kind_limits, then a transport that receives
+ * less than the limit, whose message size, header included, is the cap
+ * in either layout.
+ */
+static void obmf_test_resp_limit_rx(struct kunit *test)
+{
+	static const struct {
+		u16 req, resp, rx;
+	} t[] = {
+		{ 200, 100, 0 },
+		{ 100, 200, 0 },
+		{ FAKE_MAX_MSG + 100, 100, 0 },
+		{ 200, 200, OBMF_HDR_LEN + 100 },
+	};
+	const struct lay_lit *l = lay_built();
+	struct obmf_channel *ch;
+	struct obmf_fake *f;
+	size_t cap, rlen, k;
+	u8 *resp;
+	int i;
+
+	resp = kunit_kzalloc(test, FAKE_MAX_MSG, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, resp);
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		f = kind_setup(test, t[i].req, t[i].resp, 0, t[i].rx);
+		ch = chan(f, 1);
+		cap = t[i].rx ?: t[i].resp + l->limit_hdr;
+		KUNIT_EXPECT_EQ_MSG(test, ch->rx_cap, cap, "row %d", i);
+
+		f->dflt.fill = true;
+		f->dflt.plen = cap - 1;
+		memset(resp, 0, FAKE_MAX_MSG);
+		rlen = 0;
+		KUNIT_EXPECT_EQ_MSG(test,
+				    obmf_ch_request(ch, 0x01, NULL, 0, resp,
+						    FAKE_MAX_MSG, &rlen, 0),
+				    0, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, rlen, cap - 1, "row %d", i);
+		for (k = 0; k < cap - 1; k++)
+			if (resp[k] != (u8)(k ^ 0x5a)) {
+				KUNIT_FAIL(test, "row %d: byte %zu is %#x", i,
+					   k, resp[k]);
+				break;
+			}
+		KUNIT_EXPECT_EQ_MSG(test, ch_cnt(ch, OBMF_CH_PROTOCOL_ERRORS),
+				    0, "row %d", i);
+
+		f->dflt.plen = cap;
+		KUNIT_EXPECT_EQ_MSG(test,
+				    obmf_ch_request(ch, 0x01, NULL, 0, resp,
+						    FAKE_MAX_MSG, &rlen, 0),
+				    -EPROTO, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, ch_cnt(ch, OBMF_CH_PROTOCOL_ERRORS),
+				    1, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, ev_cnt(f->core, OBMF_EV_BAD_RESPONSE),
+				    1, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, ch_cnt(ch, OBMF_CH_RX_RESPONSES), 2,
+				    "row %d", i);
+	}
+}
+
+/*
+ * A driver of the consumed memory device and serial channels, no ops,
+ * which switches its channel on once published; its probe's result per
+ * channel number
+ */
+static int test_pub_ret[4];
+
+static int test_pub_probe(struct auxiliary_device *adev,
+			  const struct auxiliary_device_id *id)
+{
+	struct obmf_fdev *fdev = to_obmf_fdev(adev);
+	int ret;
+
+	ret = devm_obmf_enable(fdev);
+	if (!ret)
+		ret = devm_obmf_publish(fdev, NULL);
+	if (!ret)
+		ret = obmf_fdev_switch(fdev, true);
+	if (fdev->info->number < ARRAY_SIZE(test_pub_ret))
+		WRITE_ONCE(test_pub_ret[fdev->info->number], ret);
+	return ret;
+}
+
+static const struct auxiliary_device_id test_pub_ids[] = {
+	{ .name = "obmf.test-memdev_host" },
+	{ .name = "obmf.test-serial" },
+	{}
+};
+
+static struct auxiliary_driver test_pub_driver = {
+	.name = "test-pub",
+	.probe = test_pub_probe,
+	.id_table = test_pub_ids,
+};
+
+/* A consumed channel found off, a produced and a symmetric one found on */
+static const struct test_chan pub_chans[] = {
+	{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "md", 516, FAKE_OFF_ENABLE,
+	  16 },
+	{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "uart-0", 516 },
+	{ OBMF_TYPE_SERIAL, OBMF_ROLE_SYMMETRIC, "uart-2", 516 },
+};
+
+/* The channel 0 write @k (from 0): its address and its first data byte */
+static void ch0_write_at(struct obmf_fake *f, int k, u32 *addr, u8 *val)
+{
+	int i = -1;
+
+	*addr = U32_MAX;
+	*val = 0xff;
+	while ((i = fake_find(f, i + 1, FAKE_SEND, 0, 0)) >= 0) {
+		if (f->log[i].msg[4] != FAKE_SHORT_WRITE || k--)
+			continue;
+		*addr = get_unaligned_le32(f->log[i].msg + 6);
+		*val = f->log[i].msg[10];
+		return;
+	}
+}
+
+static void test_pub_register(struct kunit *test)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(test_pub_ret); i++)
+		WRITE_ONCE(test_pub_ret[i], 1);
+	KUNIT_ASSERT_EQ(test, auxiliary_driver_register(&test_pub_driver), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, test_slow_unregister,
+						  &test_pub_driver),
+			0);
+}
+
+/*
+ * OBMF-ICP 1.0.0, 4.3 step 2a: the driver of a channel the device
+ * consumes switches it on (this one right after it publishes), with one
+ * write of CHANNEL_CONTROL after the ops are set; the publish of a
+ * channel found off writes nothing; nothing is written for a produced or
+ * a symmetric channel, which the device switches on
+ */
+static void obmf_test_consumer_enable_on_publish(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	u32 addr;
+	u8 val;
+	int i;
+
+	fake_layout(f, pub_chans, ARRAY_SIZE(pub_chans));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	for (i = 1; i <= ARRAY_SIZE(pub_chans); i++)
+		KUNIT_ASSERT_NOT_NULL(test, chan(f, i)->fdev);
+	KUNIT_EXPECT_EQ(test, f->mem[fake_ch_off(f, 1) + FAKE_CH_CONTROL], 0);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 0);
+
+	test_pub_register(test);
+	for (i = 1; i <= ARRAY_SIZE(pub_chans); i++) {
+		KUNIT_EXPECT_EQ_MSG(test, test_pub_ret[i], 0, "channel %d", i);
+		KUNIT_EXPECT_TRUE_MSG(test, chan(f, i)->bound, "channel %d", i);
+	}
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 1);
+	ch0_write_at(f, 0, &addr, &val);
+	KUNIT_EXPECT_EQ(test, addr, fake_ch_off(f, 1) + FAKE_CH_CONTROL);
+	KUNIT_EXPECT_EQ(test, val, FAKE_SW_ON);
+	KUNIT_EXPECT_EQ(test, f->mem[fake_ch_off(f, 1) + FAKE_CH_CONTROL],
+			FAKE_CTL_TAKEN);
+	KUNIT_EXPECT_PTR_EQ(test, chan(f, 1)->publisher, chan(f, 1)->fdev);
+	for (i = 2; i <= 3; i++)
+		KUNIT_EXPECT_EQ_MSG(test,
+				    f->mem[fake_ch_off(f, i) + FAKE_CH_CONTROL],
+				    FAKE_CTL_TAKEN, "channel %d", i);
+}
+
+/*
+ * The driver's unbind switches the consumed channel off before the ops
+ * are cleared: one more write, of 0, sent while the channel is still
+ * published; the other channels get none
+ */
+static void obmf_test_consumer_disable_on_unbind(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	u32 addr;
+	u8 val;
+	int i;
+
+	fake_layout(f, pub_chans, ARRAY_SIZE(pub_chans));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	f->watch_ch = chan(f, 1);
+	test_pub_register(test);
+	KUNIT_ASSERT_EQ(test, test_pub_ret[1], 0);
+	KUNIT_ASSERT_EQ(test, ch0_writes(f), 1);
+
+	for (i = 1; i <= ARRAY_SIZE(pub_chans); i++)
+		device_release_driver(&chan(f, i)->fdev->adev.dev);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 2);
+	ch0_write_at(f, 1, &addr, &val);
+	KUNIT_EXPECT_EQ(test, addr, fake_ch_off(f, 1) + FAKE_CH_CONTROL);
+	KUNIT_EXPECT_EQ(test, val, FAKE_SW_OFF);
+	KUNIT_EXPECT_EQ(test, f->mem[fake_ch_off(f, 1) + FAKE_CH_CONTROL], 0);
+	for (i = 1; i <= ARRAY_SIZE(pub_chans); i++) {
+		KUNIT_EXPECT_NULL_MSG(test, chan(f, i)->ops, "channel %d", i);
+		KUNIT_EXPECT_FALSE_MSG(test, chan(f, i)->bound, "channel %d",
+				       i);
+	}
+
+	/* bound again: on again; the interface unbind switches it off */
+	KUNIT_ASSERT_EQ(test, device_attach(&chan(f, 1)->fdev->adev.dev), 1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 3);
+	KUNIT_EXPECT_EQ(test, f->mem[fake_ch_off(f, 1) + FAKE_CH_CONTROL],
+			FAKE_CTL_TAKEN);
+	fake_unbind(f);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 4);
+	KUNIT_EXPECT_EQ(test, f->mem[fake_ch_off(f, 1) + FAKE_CH_CONTROL], 0);
+	KUNIT_EXPECT_EQ(test, f->watch_pub, 4);
+	KUNIT_EXPECT_EQ(test, f->watch_unpub, 0);
+}
+
+/*
+ * A device that does not answer the switch-off holds the driver's unbind
+ * for the request's own wait, reported as any timeout (nothing else is
+ * queued and no late reply is held here, which would add theirs); the
+ * unbind goes on and the core stays live. In Errata 1 (3 Dec 2026) the
+ * switch-off's first request is its read of the channel's registers: that one
+ * times out, and nothing is written.
+ */
+static void obmf_test_consumer_disable_silent(struct kunit *test)
+{
+	const bool v100 = IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct obmf_fdev *fdev;
+	ktime_t t0;
+	s64 ms;
+
+	fake_layout(f, pub_chans, ARRAY_SIZE(pub_chans));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	test_pub_register(test);
+	KUNIT_ASSERT_EQ(test, test_pub_ret[1], 0);
+	fdev = chan(f, 1)->fdev;
+
+	f->ch0_delay_ms = 3 * OBMF_DEFAULT_TIMEOUT_MS;
+	t0 = ktime_get();
+	device_release_driver(&fdev->adev.dev);
+	ms = ktime_ms_delta(ktime_get(), t0);
+	KUNIT_EXPECT_GE(test, ms, OBMF_DEFAULT_TIMEOUT_MS - 100);
+	KUNIT_EXPECT_LT(test, ms, OBMF_DEFAULT_TIMEOUT_MS + 300);
+	KUNIT_EXPECT_NULL(test, fdev->adev.dev.driver);
+	KUNIT_EXPECT_NULL(test, chan(f, 1)->ops);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), v100 ? 2 : 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_TIMEOUTS), 1);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+}
+
+/*
+ * A switch-on the device does not answer fails this driver's probe with
+ * the request's errno; the device may have taken it, so the unbind tries
+ * the switch-off too. Channel 0 is held for the reply the device owes,
+ * so the switch-off fails -EBUSY within its wait, nothing sent, reported;
+ * the channel stays marked as maybe on. In Errata 1 (3 Dec 2026) the
+ * switch-on's first request is its read of the channel's registers: that one
+ * gets no answer, nothing is written, the channel is not marked, and the unbind
+ * has no switch-off to try.
+ */
+static void obmf_test_consumer_enable_fails(struct kunit *test)
+{
+	const bool v100 = IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct obmf_fdev *fdev;
+
+	fake_layout(f, pub_chans, ARRAY_SIZE(pub_chans));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	fdev = chan(f, 1)->fdev;
+	f->ch0_delay_ms = 10 * OBMF_DEFAULT_TIMEOUT_MS;
+	test_pub_register(test);
+	KUNIT_EXPECT_NULL(test, fdev->adev.dev.driver);
+	KUNIT_EXPECT_NULL(test, chan(f, 1)->ops);
+	KUNIT_EXPECT_FALSE(test, chan(f, 1)->bound);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), v100 ? 1 : 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_TIMEOUTS), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_HELD_REFUSED),
+			v100 ? 1 : 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED),
+			v100 ? 1 : 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(chan(f, 1)->may_be_on), v100);
+	/* the serial channels bound after it, writing nothing */
+	KUNIT_EXPECT_EQ(test, test_pub_ret[1], -ETIMEDOUT);
+	KUNIT_EXPECT_NOT_NULL(test, chan(f, 2)->fdev->adev.dev.driver);
+	KUNIT_EXPECT_EQ(test, test_pub_ret[2], 0);
+}
+
+/* A consumed channel found on, as a failed switch-off leaves it */
+static const struct test_chan pub_on_chans[] = {
+	{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "md", 516, 0, 16 },
+};
+
+/*
+ * A channel the device consumes found on, as an earlier binding's failed
+ * switch-off leaves it, with nothing of this binding there yet: the
+ * publish switches it off before its driver switches it on, so the
+ * device sees an off and an on
+ */
+static void obmf_test_consumer_left_on(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	u32 addr;
+	u8 val;
+
+	fake_layout(f, pub_on_chans, ARRAY_SIZE(pub_on_chans));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(chan(f, 1)->may_be_on));
+	test_pub_register(test);
+	KUNIT_ASSERT_EQ(test, test_pub_ret[1], 0);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 2);
+	ch0_write_at(f, 0, &addr, &val);
+	KUNIT_EXPECT_EQ(test, addr, fake_ch_off(f, 1) + FAKE_CH_CONTROL);
+	KUNIT_EXPECT_EQ(test, val, FAKE_SW_OFF);
+	ch0_write_at(f, 1, &addr, &val);
+	KUNIT_EXPECT_EQ(test, val, FAKE_SW_ON);
+	fake_unbind(f);
 }
 
 /*
@@ -5970,7 +10173,8 @@ static void obmf_test_sysfs_names(struct kunit *test)
 
 /*
  * The interface's obmf/name reads empty while discovery runs, whatever
- * the name field holds, and the device name once the table is set
+ * the name field holds, and the device name once the table is set, here
+ * after the late answer that follows the first read's timeout
  */
 static void obmf_test_sysfs_name_early(struct kunit *test)
 {
@@ -5978,7 +10182,8 @@ static void obmf_test_sysfs_name_early(struct kunit *test)
 	struct device *dev;
 
 	fake_layout(f, disc_chans, ARRAY_SIZE(disc_chans));
-	f->drop_hdr = true;
+	f->late_read = 1;
+	f->late_ms = OBMF_DEFAULT_TIMEOUT_MS + OBMF_DEFAULT_TIMEOUT_MS / 2;
 	dev = kunit_device_register(test, "obmf-intf");
 	KUNIT_ASSERT_FALSE(test, IS_ERR(dev));
 	dev_set_drvdata(dev, &f->tp);
@@ -5988,10 +10193,674 @@ static void obmf_test_sysfs_name_early(struct kunit *test)
 	strscpy(f->core->device_name, "half");
 	sysfs_check(test, dev, obmf_intf_groups, "name", "\n");
 
-	WRITE_ONCE(f->drop_hdr, false);
 	flush_work(&f->core->bind_work);
 	KUNIT_ASSERT_EQ(test, f->core->bind_err, 0);
 	sysfs_check(test, dev, obmf_intf_groups, "name", "obmf-test\n");
+}
+
+/* The changes of obmf/state one transport's cores sent, as the hook saw */
+#define STATE_EVS 8
+#define STATE_ENV 40
+
+static DEFINE_SPINLOCK(state_rec_lock);
+static struct {
+	struct obmf_transport *tp;
+	unsigned int n;
+	unsigned int no_file;
+	char env[STATE_EVS][STATE_ENV];
+} state_rec;
+
+/* Set: the next change waits until obmf/state goes, a response wait at most */
+static int state_send_held;
+static DECLARE_COMPLETION(state_send_reached);
+
+/* Whether obmf/state is in sysfs on @dev now */
+static bool state_file(struct device *dev)
+{
+	struct kernfs_node *dir, *kn;
+
+	dir = kernfs_find_and_get(dev->kobj.sd, "obmf");
+	if (!dir)
+		return false;
+	kn = kernfs_find_and_get(dir, "state");
+	kernfs_put(dir);
+	if (!kn)
+		return false;
+	kernfs_put(kn);
+	return true;
+}
+
+/*
+ * Records each change and whether obmf/state was there as it was sent.
+ * A held change waits until the file is gone or its time is up, then
+ * looks for the file, as a change the work sends late would.
+ */
+static void state_hook(struct obmf_core *core, const char *env)
+{
+	bool mine, file;
+
+	scoped_guard(spinlock_irqsave, &state_rec_lock)
+		mine = core->tp == state_rec.tp;
+	if (!mine)
+		return;
+	if (xchg(&state_send_held, 0)) {
+		complete(&state_send_reached);
+		read_poll_timeout(state_file, file, !file, 1000,
+				  OBMF_DEFAULT_TIMEOUT_MS * 1000, false,
+				  core->dev);
+	}
+	file = state_file(core->dev);
+	guard(spinlock_irqsave)(&state_rec_lock);
+	if (core->tp != state_rec.tp)
+		return;
+	if (state_rec.n < STATE_EVS)
+		strscpy(state_rec.env[state_rec.n], env);
+	state_rec.n++;
+	if (!file)
+		state_rec.no_file++;
+}
+
+static void state_unhook(void *data)
+{
+	WRITE_ONCE(obmf_core_kunit_state_hook, NULL);
+	WRITE_ONCE(state_send_held, 0);
+	guard(spinlock_irqsave)(&state_rec_lock);
+	state_rec.tp = NULL;
+}
+
+/* Records what the cores of @f send from now on, a new core's too */
+static void state_watch(struct kunit *test, struct obmf_fake *f)
+{
+	reinit_completion(&state_send_reached);
+	scoped_guard(spinlock_irqsave, &state_rec_lock) {
+		state_rec.tp = &f->tp;
+		state_rec.n = 0;
+		state_rec.no_file = 0;
+	}
+	WRITE_ONCE(obmf_core_kunit_state_hook, state_hook);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, state_unhook, NULL), 0);
+}
+
+/* The environments sent so far, space-separated, against @want */
+static void state_seen(struct kunit *test, const char *want)
+{
+	char *got = kunit_kzalloc(test, STATE_EVS * STATE_ENV, GFP_KERNEL);
+	unsigned int i, n, no_file;
+
+	KUNIT_ASSERT_NOT_NULL(test, got);
+	scoped_guard(spinlock_irqsave, &state_rec_lock) {
+		n = state_rec.n;
+		no_file = state_rec.no_file;
+		for (i = 0; i < min(n, STATE_EVS); i++) {
+			if (i)
+				strcat(got, " ");
+			strcat(got, state_rec.env[i]);
+		}
+	}
+	KUNIT_EXPECT_LE(test, n, STATE_EVS);
+	KUNIT_EXPECT_STREQ(test, got, want);
+	/* Each one while obmf/state was there to read */
+	KUNIT_EXPECT_EQ(test, no_file, 0);
+}
+
+/* The environments sent so far are @a or @b; used by memory device rows */
+static void __maybe_unused state_seen_either(struct kunit *test, const char *a,
+					     const char *b)
+{
+	char *got = kunit_kzalloc(test, STATE_EVS * STATE_ENV, GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, got);
+	scoped_guard(spinlock_irqsave, &state_rec_lock) {
+		for (i = 0; i < min(state_rec.n, STATE_EVS); i++) {
+			if (i)
+				strcat(got, " ");
+			strcat(got, state_rec.env[i]);
+		}
+	}
+	KUNIT_EXPECT_TRUE_MSG(test, !strcmp(got, a) || !strcmp(got, b), "%s",
+			      got);
+}
+
+static unsigned int state_n(void)
+{
+	guard(spinlock_irqsave)(&state_rec_lock);
+	return state_rec.n;
+}
+
+/*
+ * Waits until @n changes were sent in all: the input the case waits for
+ * changes before its work is queued, so a flush alone can come too early
+ */
+static void state_wait_n(struct kunit *test, unsigned int n)
+{
+	unsigned int got;
+
+	KUNIT_EXPECT_EQ(test,
+			read_poll_timeout(state_n, got, got >= n, 1000,
+					  FAKE_WAIT_MS * 1000, false),
+			0);
+}
+
+/* Once the core's own work ran: a change is sent from it */
+static void state_sent(struct kunit *test, struct obmf_core *core,
+		       const char *want)
+{
+	flush_work(&core->state_work);
+	state_seen(test, want);
+}
+
+/*
+ * A device that reads the interface's attributes of @f; a name of its
+ * own each, as a case may take two and KUnit registers a driver per name
+ */
+static struct device *state_dev(struct kunit *test, struct obmf_fake *f)
+{
+	static atomic_t ids = ATOMIC_INIT(0);
+	struct device *dev;
+	char name[32];
+
+	snprintf(name, sizeof(name), "obmf-state.%d", atomic_inc_return(&ids));
+	dev = kunit_device_register(test, name);
+
+	KUNIT_ASSERT_FALSE(test, IS_ERR(dev));
+	dev_set_drvdata(dev, &f->tp);
+	return dev;
+}
+
+#define state_check(test, dev, want) \
+	sysfs_check(test, dev, obmf_intf_groups, "state", want "\n")
+
+/*
+ * Holds channel 0 the way the platform sees it: a read gets no answer in
+ * its wait (the answer comes @late_ms after it), then the next read waits
+ * its own wait for it and is refused
+ */
+static void state_hold_ch0(struct kunit *test, struct obmf_fake *f,
+			   unsigned int late_ms, bool refuse)
+{
+	u8 buf[1];
+
+	f->late_read = f->reads + 1;
+	f->late_ms = late_ms;
+	KUNIT_ASSERT_EQ(test, obmf_ctrl_read(f->core, 0, buf, 1), -ETIMEDOUT);
+	if (refuse)
+		KUNIT_ASSERT_EQ(test, obmf_ctrl_read(f->core, 0, buf, 1),
+				-EBUSY);
+}
+
+static bool state_held(struct obmf_core *core)
+{
+	return READ_ONCE(core->ch0->slot.held);
+}
+
+/* The two values of obmf/state, in the order of enum obmf_intf_state */
+static void obmf_test_state_names(struct kunit *test)
+{
+	static const char *const want[OBMF_INTF_NR] = { "live", "needs_reset" };
+	int i;
+
+	for (i = 0; i < OBMF_INTF_NR; i++)
+		KUNIT_EXPECT_STREQ_MSG(test, obmf_intf_state_name(i), want[i],
+				       "%d", i);
+}
+
+/*
+ * obmf/state reads "live" while discovery runs (here past a late answer)
+ * and once the function devices are added, and sends nothing
+ */
+static void obmf_test_state_bind(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct device *dev = state_dev(test, f);
+
+	fake_layout(f, disc_chans, ARRAY_SIZE(disc_chans));
+	f->late_read = 1;
+	f->late_ms = OBMF_DEFAULT_TIMEOUT_MS + OBMF_DEFAULT_TIMEOUT_MS / 2;
+	state_watch(test, f);
+	KUNIT_ASSERT_EQ(test, fake_probe(f), 0);
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, 1));
+	state_check(test, dev, "live");
+
+	flush_work(&f->core->bind_work);
+	KUNIT_ASSERT_EQ(test, f->core->bind_err, 0);
+	state_check(test, dev, "live");
+	state_sent(test, f->core, "");
+}
+
+static struct obmf_fake *state_live_f;
+
+/*
+ * Between the LIVE edge and added: the transport fails, and the failure's
+ * own change runs to its end while the core still reads live
+ */
+static void state_live_hook(struct obmf_core *core)
+{
+	struct obmf_fake *f = state_live_f;
+
+	if (!f || core->tp != &f->tp)
+		return;
+	state_live_f = NULL;
+	obmf_core_fatal(core, -EIO);
+	flush_work(&core->state_work);
+}
+
+static void state_live_off(void *data)
+{
+	WRITE_ONCE(obmf_core_kunit_live_hook, NULL);
+	state_live_f = NULL;
+}
+
+/*
+ * A failure between the LIVE edge and the function devices' add, whose
+ * own change found the core not added, is sent once the core is added
+ */
+static void obmf_test_state_live_fatal(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct device *dev = state_dev(test, f);
+	int ret;
+
+	fake_layout(f, core_chans, ARRAY_SIZE(core_chans));
+	state_watch(test, f);
+	state_live_f = f;
+	ret = kunit_add_action_or_reset(test, state_live_off, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	WRITE_ONCE(obmf_core_kunit_live_hook, state_live_hook);
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	WRITE_ONCE(obmf_core_kunit_live_hook, NULL);
+	KUNIT_EXPECT_NULL(test, state_live_f);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_FAILED);
+	state_check(test, dev, "needs_reset");
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+}
+
+/*
+ * A held channel 0 needs a reset from the first request refused for the
+ * reply it owes, not from the timeout: a reply that is only late sends
+ * nothing. The late reply ends it: one change each way.
+ */
+static void obmf_test_state_ch0_held(struct kunit *test)
+{
+	struct obmf_fake *f = core_setup(test, 0);
+	struct device *dev = state_dev(test, f);
+	u8 buf[1];
+
+	flush_work(&f->core->state_work);
+	state_watch(test, f);
+	state_check(test, dev, "live");
+
+	/* The refusal comes a wait before the late answer */
+	state_hold_ch0(test, f, 3 * OBMF_DEFAULT_TIMEOUT_MS, false);
+	KUNIT_EXPECT_TRUE(test, state_held(f->core));
+	state_check(test, dev, "live");
+	state_sent(test, f->core, "");
+
+	KUNIT_ASSERT_EQ(test, obmf_ctrl_read(f->core, 0, buf, 1), -EBUSY);
+	state_check(test, dev, "needs_reset");
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+
+	state_wait_n(test, 2);
+	state_check(test, dev, "live");
+	state_sent(test, f->core, "OBMF_STATE=needs_reset OBMF_STATE=live");
+	/* The refusal ends with the hold: no later read pairs it with a new one */
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(f->core->ch0->slot.held_told));
+
+	/* A new hold starts unrefused: the last one's refusal is not kept */
+	state_hold_ch0(test, f, 10 * OBMF_DEFAULT_TIMEOUT_MS, false);
+	state_check(test, dev, "live");
+	state_sent(test, f->core, "OBMF_STATE=needs_reset OBMF_STATE=live");
+}
+
+/*
+ * A signal that leaves the value as it was sends nothing: on a live core,
+ * and while channel 0 is held and stays held
+ */
+static void obmf_test_state_no_change(struct kunit *test)
+{
+	struct obmf_fake *f = core_setup(test, 0);
+
+	flush_work(&f->core->state_work);
+	state_watch(test, f);
+	obmf_core_signal(f->core);
+	state_sent(test, f->core, "");
+
+	state_hold_ch0(test, f, 10 * OBMF_DEFAULT_TIMEOUT_MS, true);
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+	obmf_core_signal(f->core);
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+}
+
+/*
+ * A transport failure needs a reset, one change; a second failure sends
+ * none. With channel 0 held, the failure ends the hold and the value
+ * stays: a new cause sends nothing.
+ */
+static void obmf_test_state_failed(struct kunit *test)
+{
+	struct obmf_fake *f = core_setup(test, 0);
+	struct device *dev = state_dev(test, f);
+
+	flush_work(&f->core->state_work);
+	state_watch(test, f);
+	obmf_core_fatal(f->core, -EIO);
+	state_check(test, dev, "needs_reset");
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+	obmf_core_fatal(f->core, -EPROTO);
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+
+	f = core_setup(test, 0);
+	dev = state_dev(test, f);
+	flush_work(&f->core->state_work);
+	state_watch(test, f);
+	state_hold_ch0(test, f, 10 * OBMF_DEFAULT_TIMEOUT_MS, true);
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+	obmf_core_fatal(f->core, -EIO);
+	KUNIT_EXPECT_FALSE(test, state_held(f->core));
+	state_check(test, dev, "needs_reset");
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+}
+
+/*
+ * A failed discovery reads "live" and sends nothing: the interface's
+ * unbind, which the release asks for, is its signal
+ */
+static void obmf_test_state_discovery_failed(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct device *dev = state_dev(test, f);
+	bool entered;
+
+	fake_layout(f, disc_chans, ARRAY_SIZE(disc_chans));
+	f->read_ret = -ENODEV;
+	f->release_hold = true;
+	state_watch(test, f);
+	KUNIT_ASSERT_EQ(test, fake_probe(f), 0);
+	entered = fake_wait_done(&f->release_entered);
+	KUNIT_EXPECT_TRUE(test, entered);
+	if (entered) {
+		state_seen(test, "");
+		state_check(test, dev, "live");
+	}
+	complete(&f->release_go);
+	flush_work(&f->core->bind_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&f->releases), 1);
+	state_sent(test, f->core, "");
+}
+
+/*
+ * No change is sent once the unbind starts, though the unbind ends the
+ * hold (software unbind, then an unplug); a new bind reads "live" and
+ * sends nothing until its own hold
+ */
+static void obmf_test_state_unbind(struct kunit *test)
+{
+	static const char *const two =
+		"OBMF_STATE=needs_reset OBMF_STATE=needs_reset";
+	struct obmf_fake *f = core_setup(test, 0);
+	struct device *dev = state_dev(test, f);
+
+	flush_work(&f->core->state_work);
+	state_watch(test, f);
+	state_hold_ch0(test, f, 10 * OBMF_DEFAULT_TIMEOUT_MS, true);
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+	fake_unbind(f);
+	state_seen(test, "OBMF_STATE=needs_reset");
+
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	state_check(test, dev, "live");
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+
+	state_hold_ch0(test, f, 10 * OBMF_DEFAULT_TIMEOUT_MS, true);
+	state_sent(test, f->core, two);
+	f->attached = false;
+	fake_unbind(f);
+	state_seen(test, two);
+}
+
+static struct obmf_fake *state_unbind_f;
+static unsigned int state_unbind_ends;
+
+/*
+ * As the unbind starts: the late reply comes now and ends the hold, and a
+ * change its signal could queue runs here, not after the unbind's waits
+ */
+static void state_unbind_hook(struct obmf_core *core)
+{
+	struct obmf_fake *f = state_unbind_f;
+	int i;
+
+	if (!f || core->tp != &f->tp)
+		return;
+	for (i = 0; i < FAKE_DEFER; i++)
+		flush_delayed_work(&f->defer[i].work);
+	if (!state_held(core))
+		state_unbind_ends++;
+	flush_work(&core->state_work);
+}
+
+static void state_unbind_off(void *data)
+{
+	WRITE_ONCE(obmf_core_kunit_unbind_hook, NULL);
+	state_unbind_f = NULL;
+}
+
+/*
+ * A late reply that ends the hold as the unbind starts sends nothing
+ * (software unbind, then an unplug): no change is sent once the unbind
+ * starts, whatever ends the hold
+ */
+static void obmf_test_state_unbind_reply(struct kunit *test)
+{
+	static const char *const two =
+		"OBMF_STATE=needs_reset OBMF_STATE=needs_reset";
+	struct obmf_fake *f = core_setup(test, 0);
+	int ret;
+
+	flush_work(&f->core->state_work);
+	state_watch(test, f);
+	state_unbind_ends = 0;
+	state_unbind_f = f;
+	ret = kunit_add_action_or_reset(test, state_unbind_off, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	WRITE_ONCE(obmf_core_kunit_unbind_hook, state_unbind_hook);
+
+	state_hold_ch0(test, f, 10 * OBMF_DEFAULT_TIMEOUT_MS, true);
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+	fake_unbind(f);
+	KUNIT_EXPECT_EQ(test, state_unbind_ends, 1);
+	state_seen(test, "OBMF_STATE=needs_reset");
+
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	state_hold_ch0(test, f, 10 * OBMF_DEFAULT_TIMEOUT_MS, true);
+	state_sent(test, f->core, two);
+	f->attached = false;
+	fake_unbind(f);
+	KUNIT_EXPECT_EQ(test, state_unbind_ends, 2);
+	state_seen(test, two);
+}
+
+/*
+ * A suspend and a resume send nothing and keep the value, with and
+ * without channel 0 held: the hold is kept across them
+ */
+static void obmf_test_state_suspend(struct kunit *test)
+{
+	struct obmf_fake *f = core_setup(test, 0);
+	struct device *dev = state_dev(test, f);
+
+	flush_work(&f->core->state_work);
+	state_watch(test, f);
+	KUNIT_EXPECT_EQ(test, obmf_core_quiesce(f->core), 0);
+	state_check(test, dev, "live");
+	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
+	state_check(test, dev, "live");
+	state_sent(test, f->core, "");
+
+	state_hold_ch0(test, f, 10 * OBMF_DEFAULT_TIMEOUT_MS, true);
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+	KUNIT_EXPECT_EQ(test, obmf_core_quiesce(f->core), 0);
+	state_check(test, dev, "needs_reset");
+	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
+	KUNIT_EXPECT_TRUE(test, state_held(f->core));
+	state_check(test, dev, "needs_reset");
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+}
+
+/*
+ * A driver of the fake's device on its own bus, which the driver core
+ * binds and unbinds with the groups it adds for the USB driver; its
+ * probe and remove do what the USB driver's do
+ */
+static struct obmf_fake *state_drv_f;
+static bool state_drv_late;
+
+static int state_drv_probe(struct device *dev)
+{
+	struct obmf_fake *f = state_drv_f;
+	int ret;
+
+	if (!f || dev != f->tp.dev)
+		return -ENODEV;
+	/* A new probe, as fake_probe(): a failed one stopped the transport */
+	WRITE_ONCE(f->stopped, false);
+	WRITE_ONCE(f->quiesced, false);
+	dev_set_drvdata(dev, &f->tp);
+	f->core = obmf_core_create(&f->tp);
+	if (!f->core)
+		return -ENOMEM;
+	ret = obmf_core_bind(f->core);
+	if (ret) {
+		obmf_core_unbind(f->core, false);
+		f->core = NULL;
+		return ret;
+	}
+	/* A probe that returns late: discovery and its change come first */
+	if (state_drv_late) {
+		flush_work(&f->core->bind_work);
+		flush_work(&f->core->state_work);
+	}
+	return 0;
+}
+
+static int state_drv_remove(struct device *dev)
+{
+	fake_unbind(state_drv_f);
+	return 0;
+}
+
+static void state_drv_off(void *data)
+{
+	driver_unregister(data);
+	state_drv_f = NULL;
+}
+
+/* Registers the driver for @f; the fake's device stays unbound */
+static struct device_driver *state_drv(struct kunit *test, struct obmf_fake *f,
+				       bool late)
+{
+	struct device_driver *drv =
+		kunit_kzalloc(test, sizeof(*drv), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, drv);
+	drv->name = "obmf-state";
+	drv->bus = f->tp.dev->bus;
+	drv->owner = THIS_MODULE;
+	drv->probe = state_drv_probe;
+	drv->remove = state_drv_remove;
+	drv->dev_groups = obmf_usb_kunit_dev_groups();
+	state_drv_f = f;
+	state_drv_late = late;
+	KUNIT_ASSERT_EQ(test, driver_register(drv), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, state_drv_off, drv), 0);
+	/* KUnit binds its devices to a driver of its own */
+	device_release_driver(f->tp.dev);
+	return drv;
+}
+
+/*
+ * A probe that returns after discovery and after the change of a failure
+ * since the LIVE edge was sent: obmf/state was there to read when it was
+ * sent, not only once the driver core bound the driver; the unbind
+ * removes it
+ */
+static void obmf_test_state_file_probe(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct device_driver *drv;
+	int ret;
+
+	fake_layout(f, core_chans, ARRAY_SIZE(core_chans));
+	state_watch(test, f);
+	state_live_f = f;
+	ret = kunit_add_action_or_reset(test, state_live_off, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	drv = state_drv(test, f, true);
+	WRITE_ONCE(obmf_core_kunit_live_hook, state_live_hook);
+	KUNIT_ASSERT_EQ(test, device_driver_attach(drv, f->tp.dev), 0);
+	WRITE_ONCE(obmf_core_kunit_live_hook, NULL);
+	KUNIT_EXPECT_NULL(test, state_live_f);
+	state_seen(test, "OBMF_STATE=needs_reset");
+	KUNIT_EXPECT_TRUE(test, state_file(f->tp.dev));
+	state_check(test, f->tp.dev, "needs_reset");
+
+	device_release_driver(f->tp.dev);
+	KUNIT_EXPECT_NULL(test, f->core);
+	KUNIT_EXPECT_FALSE(test, state_file(f->tp.dev));
+	state_seen(test, "OBMF_STATE=needs_reset");
+}
+
+/*
+ * A change pending as the driver core unbinds the driver, sent after the
+ * driver core removed the groups it added and before the driver's remove
+ * stops the work, if such a gap exists: it is sent with obmf/state there
+ */
+static void obmf_test_state_file_unbind(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct device_driver *drv;
+
+	fake_layout(f, core_chans, ARRAY_SIZE(core_chans));
+	drv = state_drv(test, f, false);
+	KUNIT_ASSERT_EQ(test, device_driver_attach(drv, f->tp.dev), 0);
+	flush_work(&f->core->bind_work);
+	KUNIT_ASSERT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+	flush_work(&f->core->state_work);
+	state_watch(test, f);
+
+	WRITE_ONCE(state_send_held, 1);
+	obmf_core_fatal(f->core, -EIO);
+	KUNIT_ASSERT_TRUE(test, fake_wait_done(&state_send_reached));
+	device_release_driver(f->tp.dev);
+	KUNIT_EXPECT_NULL(test, f->core);
+	KUNIT_EXPECT_FALSE(test, state_file(f->tp.dev));
+	state_seen(test, "OBMF_STATE=needs_reset");
+}
+
+/*
+ * A probe whose transport does not start leaves no obmf group behind, so
+ * the next probe adds it again
+ */
+static void obmf_test_state_file_probe_fail(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct device_driver *drv;
+
+	fake_layout(f, core_chans, ARRAY_SIZE(core_chans));
+	drv = state_drv(test, f, false);
+	f->start_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, device_driver_attach(drv, f->tp.dev), -EIO);
+	KUNIT_EXPECT_NULL(test, f->core);
+	KUNIT_EXPECT_FALSE(test, state_file(f->tp.dev));
+
+	f->start_ret = 0;
+	KUNIT_ASSERT_EQ(test, device_driver_attach(drv, f->tp.dev), 0);
+	KUNIT_EXPECT_TRUE(test, state_file(f->tp.dev));
+	flush_work(&f->core->bind_work);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+	state_check(test, f->tp.dev, "live");
 }
 
 /*
@@ -6052,14 +10921,68 @@ static void obmf_test_spi_fdev(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, b->info, &chan(f, 2)->info);
 }
 
+/*
+ * A memory device channel the host produces (role 1) gets a function
+ * device, "memdev_host"; one the device produces (role 0) or a symmetric
+ * one (role 2) gets none
+ */
+static void obmf_test_memdev_fdev_roles(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct obmf_fdev *fdev;
+
+	fake_layout(f, memdev_chans, ARRAY_SIZE(memdev_chans));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	KUNIT_EXPECT_NULL(test, chan(f, 1)->fdev);
+	KUNIT_EXPECT_NULL(test, chan(f, 3)->fdev);
+	fdev = chan(f, 2)->fdev;
+	KUNIT_ASSERT_NOT_NULL(test, fdev);
+	KUNIT_EXPECT_STREQ(test, fdev->adev.name, "test-memdev_host");
+	KUNIT_EXPECT_PTR_EQ(test, fdev->info, &chan(f, 2)->info);
+	KUNIT_EXPECT_EQ(test, fdev->info->role, OBMF_ROLE_CONSUMER);
+	/* its counters come with the device */
+	if (IS_ENABLED(CONFIG_DEBUG_FS)) {
+		KUNIT_EXPECT_FALSE(test, dbg_has(f->core->dbg, "ch1"));
+		KUNIT_EXPECT_TRUE(test, dbg_has(f->core->dbg, "ch2"));
+		KUNIT_EXPECT_FALSE(test, dbg_has(f->core->dbg, "ch3"));
+	}
+}
+
 static struct kunit_case obmf_bus_cases[] = {
 	KUNIT_CASE(obmf_test_debugfs),
 	KUNIT_CASE(obmf_test_labels),
 	KUNIT_CASE(obmf_test_sysfs_names),
-	KUNIT_CASE(obmf_test_sysfs_name_early),
+	KUNIT_CASE_SLOW(obmf_test_sysfs_name_early),
+	KUNIT_CASE(obmf_test_state_names),
+	KUNIT_CASE_SLOW(obmf_test_state_bind),
+	KUNIT_CASE(obmf_test_state_live_fatal),
+	KUNIT_CASE_SLOW(obmf_test_state_ch0_held),
+	KUNIT_CASE_SLOW(obmf_test_state_no_change),
+	KUNIT_CASE_SLOW(obmf_test_state_failed),
+	KUNIT_CASE(obmf_test_state_discovery_failed),
+	KUNIT_CASE_SLOW(obmf_test_state_unbind),
+	KUNIT_CASE_SLOW(obmf_test_state_unbind_reply),
+	KUNIT_CASE_SLOW(obmf_test_state_suspend),
+	KUNIT_CASE(obmf_test_state_file_probe),
+	KUNIT_CASE_SLOW(obmf_test_state_file_unbind),
+	KUNIT_CASE(obmf_test_state_file_probe_fail),
 	KUNIT_CASE(obmf_test_no_fdev),
 	KUNIT_CASE(obmf_test_spi_fdev),
+	KUNIT_CASE(obmf_test_memdev_fdev_roles),
 	KUNIT_CASE(obmf_test_devres_order),
+	KUNIT_CASE(obmf_test_lazy_bufs_on_enable),
+	KUNIT_CASE(obmf_test_lazy_unbound_dreq),
+	KUNIT_CASE(obmf_test_lazy_enable_nomem),
+	KUNIT_CASE(obmf_test_lazy_bare_after_enable),
+	KUNIT_CASE(obmf_test_lazy_dreq_too_large),
+	KUNIT_CASE(obmf_test_answer_resp_limit),
+	KUNIT_CASE(obmf_test_dreq_req_limit),
+	KUNIT_CASE(obmf_test_resp_limit_rx),
+	KUNIT_CASE(obmf_test_consumer_enable_on_publish),
+	KUNIT_CASE(obmf_test_consumer_disable_on_unbind),
+	KUNIT_CASE(obmf_test_consumer_disable_silent),
+	KUNIT_CASE(obmf_test_consumer_enable_fails),
+	KUNIT_CASE(obmf_test_consumer_left_on),
 	KUNIT_CASE(obmf_test_of_nodes),
 	KUNIT_CASE(obmf_test_of_misnamed),
 	KUNIT_CASE(obmf_test_of_disabled),
@@ -6220,6 +11143,13 @@ static void obmf_test_report_failed_unpublished(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&fn->failed), 0);
 }
 
+/* The end of the line of a read response without the head */
+#define ER_NO_HEAD \
+	" bytes without the 2-byte head of OBMF-ICP 1.0.0 Table 5, accepted as data only"
+/* The end of the line of a write response without the head */
+#define ER_NO_HEAD_W \
+	" without the 2-byte head of OBMF-ICP 1.0.0 Table 5, accepted"
+
 /*
  * The text each event logs, and its count. The transport's
  * events have no fake here: raised directly, they check the text.
@@ -6244,6 +11174,11 @@ static void obmf_test_report_text(struct kunit *test)
 	KUNIT_EXPECT_EQ(test,
 			er_lines(test, log, "bulk out clear halt failed: %pe",
 				 ERR_PTR(-EPIPE)),
+			1);
+	obmf_report(core, core->dev, OBMF_EV_IN_OVERFLOW, -1, 4104, 0);
+	KUNIT_EXPECT_EQ(test,
+			er_lines(test, log,
+				 "bulk in overflow: more than 4104 bytes"),
 			1);
 	KUNIT_EXPECT_EQ(test, ev_cnt(core, OBMF_EV_IN_STALL), 1);
 	KUNIT_EXPECT_EQ(test, ev_cnt(core, OBMF_EV_OUT_CLEAR_HALT), 1);
@@ -6295,6 +11230,10 @@ static void obmf_test_report_text(struct kunit *test)
 	n = er_lines(test, log,
 		     "channel 2: device request queue full, request dropped");
 	KUNIT_EXPECT_EQ(test, n, 1);
+	obmf_report(core, core->dev, OBMF_EV_DREQ_TOO_LARGE, 3, 4101, 4100);
+	n = er_lines(test, log,
+		     "channel 3: device request of 4101 bytes, limit 4100");
+	KUNIT_EXPECT_EQ(test, n, 1);
 	obmf_report(core, core->dev, OBMF_EV_TX_DROPPED, 5, 4, -EIO);
 	n = er_lines(test, log, "dropped 4 bytes: %pe", ERR_PTR(-EIO));
 	KUNIT_EXPECT_EQ(test, n, 1);
@@ -6307,6 +11246,22 @@ static void obmf_test_report_text(struct kunit *test)
 	obmf_report(core, core->dev, OBMF_EV_GPIO_IRQ, 3, 9, -EIO);
 	n = er_lines(test, log, "cannot configure the interrupt of line 9: %pe",
 		     ERR_PTR(-EIO));
+	KUNIT_EXPECT_EQ(test, n, 1);
+	obmf_report(core, core->dev, OBMF_EV_MEMDEV_REFUSED, 1, 0x43, 0x100);
+	n = er_lines(test, log, "request refused: status 0x43, address 0x100");
+	KUNIT_EXPECT_EQ(test, n, 1);
+	obmf_report_bounded(core, core->dev, OBMF_EV_MMIO_NO_HEAD, 7, 4, 0);
+	n = er_lines(test, log, "channel 7: MMIO read response of 4%s",
+		     ER_NO_HEAD);
+	KUNIT_EXPECT_EQ(test, n, 1);
+	obmf_report_bounded(core, core->dev, OBMF_EV_MMIO_NO_HEAD, 7, 0, 1);
+	n = er_lines(test, log, "channel 7: MMIO write response%s",
+		     ER_NO_HEAD_W);
+	KUNIT_EXPECT_EQ(test, n, 1);
+	obmf_report_bounded(core, core->dev, OBMF_EV_EARLY_UNANSWERED, -1, 2,
+			    0);
+	n = er_lines(test, log,
+		     "2 device requests not answered: reset the device");
 	KUNIT_EXPECT_EQ(test, n, 1);
 
 	obmf_core_fatal(f->core, -EPROTO);
@@ -6544,8 +11499,9 @@ static void obmf_test_report_late(struct kunit *test)
 
 /*
  * An answer the transport fails, and one above the channel's
- * request limit, count as transmit errors and are one event each; one to
- * a device that is gone is neither.
+ * answer limit, count as transmit errors and are one event each; one to
+ * a device that is gone (-ENODEV), or whose transfer the device's going
+ * ends (-ESHUTDOWN), is neither. Nothing else is reported for them.
  */
 static void obmf_test_report_answer(struct kunit *test)
 {
@@ -6553,7 +11509,7 @@ static void obmf_test_report_answer(struct kunit *test)
 	struct obmf_channel *ch = chan(f, CH_GPIO);
 	struct obmf_test_fn *fn = test_fn_publish(f, ch);
 	struct er_ctx *x = er_start(test);
-	size_t big = ch->info.max_req + 1;
+	size_t big = ch->info.max_answer + 1;
 	u8 msg[16], *body;
 
 	body = kunit_kzalloc(test, big, GFP_KERNEL);
@@ -6587,12 +11543,61 @@ static void obmf_test_report_answer(struct kunit *test)
 				     NULL, 0),
 			-ENODEV);
 
+	fn->kept = NULL;
+	fake_rx(f, msg, gpio_notify(msg, CH_GPIO));
+	flush_workqueue(f->core->wq);
+	KUNIT_ASSERT_NOT_NULL(test, fn->kept);
+	WRITE_ONCE(f->answer_ret, -ESHUTDOWN);
+	KUNIT_EXPECT_EQ(test,
+			obmf_respond(&fn->fdev, fn->kept, OBMF_STATUS_SUCCESS,
+				     NULL, 0),
+			-ESHUTDOWN);
+
 	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_TX_ERRORS), 2);
 	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_ANSWER_NOT_SENT), 2);
 	KUNIT_ASSERT_EQ(test, x->n, 2);
 	KUNIT_EXPECT_EQ(test, x->rec[0].a, -EPROTO);
 	KUNIT_EXPECT_EQ(test, x->rec[1].a, -EMSGSIZE);
 	KUNIT_EXPECT_EQ(test, x->rec[1].ch, CH_GPIO);
+}
+
+/*
+ * A device request above the request limit is reported with its length
+ * and the request limit, whatever the response limit
+ */
+static void obmf_test_report_dreq_limit(struct kunit *test)
+{
+	struct er_ctx *x = er_start(test);
+	struct obmf_channel *ch;
+	struct obmf_fake *f;
+	unsigned int k;
+	size_t cap;
+	u8 *msg;
+	int i;
+
+	msg = kunit_kzalloc(test, OBMF_HDR_LEN + FAKE_MAX_MSG + 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msg);
+	for (i = 0; i < ARRAY_SIZE(kind_limits); i++) {
+		f = kind_setup(test, kind_limits[i][0], kind_limits[i][1], 0,
+			       0);
+		ch = chan(f, 1);
+		cap = ch->dreq_cap;
+		x->n = 0;
+		msg[0] = 1;
+		msg[1] = 0;
+		msg[OBMF_HDR_LEN] = 0x01;
+		put_unaligned_le16(cap + 1, msg + 2);
+		fake_rx(f, msg, OBMF_HDR_LEN + cap + 1);
+		flush_workqueue(f->core->wq);
+		KUNIT_ASSERT_EQ_MSG(test, er_seen(x, OBMF_EV_DREQ_TOO_LARGE), 1,
+				    "row %d", i);
+		for (k = 0; k < min(x->n, ER_RECS); k++)
+			if (x->rec[k].ev == OBMF_EV_DREQ_TOO_LARGE)
+				break;
+		KUNIT_EXPECT_EQ_MSG(test, x->rec[k].ch, 1, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, x->rec[k].a, cap + 1, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, x->rec[k].b, cap, "row %d", i);
+	}
 }
 
 /*
@@ -6624,25 +11629,44 @@ static void obmf_test_report_sites(struct kunit *test)
 	KUNIT_EXPECT_PTR_NE(test, x->rec[200].rs, x->rec[0].rs);
 }
 
-/*
- * A bind whose first discovery pass meets a stale reply
- * binds and reports nothing: discovery takes it as a leftover.
- */
-static void obmf_test_report_rebind(struct kunit *test)
+/* A bind of obmf_test_report_rebind(), channel 0 read in the form @head */
+static void er_rebind(struct kunit *test, bool head)
 {
 	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
 	struct test_log *log = test_log_start(test, f->tp.dev);
+	int n;
 
 	fake_layout(f, core_chans, ARRAY_SIZE(core_chans));
+	f->head = head;
 	f->stale_first = true;
-	KUNIT_EXPECT_EQ(test, fake_bind(f), 0);
-	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_PROTOCOL_ERRORS), 1);
-	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_RX_LATE), 1);
-	KUNIT_EXPECT_EQ(test, er_total(f->core, OBMF_EV_NR), 0);
-	/* Discovery runs in the bind work: only the bound line is logged */
-	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, ": "), 1);
-	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "device 'obmf-test'"),
-			1);
+	KUNIT_EXPECT_EQ_MSG(test, fake_bind(f), 0, "head %d", head);
+	n = ch_cnt(f->core->ch0, OBMF_CH_PROTOCOL_ERRORS);
+	KUNIT_EXPECT_EQ_MSG(test, n, 1, "head %d", head);
+	n = ch_cnt(f->core->ch0, OBMF_CH_RX_LATE);
+	KUNIT_EXPECT_EQ_MSG(test, n, 1, "head %d", head);
+	n = er_total(f->core, OBMF_EV_MMIO_NO_HEAD);
+	KUNIT_EXPECT_EQ_MSG(test, n, 0, "head %d", head);
+	n = ev_cnt(f->core, OBMF_EV_MMIO_NO_HEAD);
+	KUNIT_EXPECT_EQ_MSG(test, n, !head, "head %d", head);
+	/*
+	 * Discovery runs in the bind work: the bound line, and without the
+	 * head the line of a read without it
+	 */
+	n = test_log_lines(test, log, ": ");
+	KUNIT_EXPECT_EQ_MSG(test, n, 2 - head, "head %d", head);
+	n = test_log_lines(test, log, "device 'obmf-test'");
+	KUNIT_EXPECT_EQ_MSG(test, n, 1, "head %d", head);
+}
+
+/*
+ * A bind whose first discovery pass meets a stale reply binds and
+ * reports nothing but a read without the head: discovery takes the reply
+ * as a leftover. Channel 0 reads in both forms.
+ */
+static void obmf_test_report_rebind(struct kunit *test)
+{
+	er_rebind(test, false);
+	er_rebind(test, true);
 }
 
 /*
@@ -6667,8 +11691,8 @@ static void er_set_health(struct obmf_fake *f, int nr, u8 health)
 {
 	u8 *h = f->mem + fake_ch_off(f, nr);
 
-	h[OBMF_CH_REG_STATUS] =
-		(h[OBMF_CH_REG_STATUS] & ~OBMF_CH_STATUS_HEALTH) | health;
+	h[FAKE_CH_STATUS] = (h[FAKE_CH_STATUS] & ~OBMF_CH_STATUS_HEALTH) |
+			    health;
 }
 
 /*
@@ -6692,13 +11716,15 @@ static void obmf_test_report_health(struct kunit *test)
 	fake_layout(f, core_chans, ARRAY_SIZE(core_chans));
 	er_set_health(f, CH_GPIO, 15);
 	h = f->mem + fake_ch_off(f, CH_IPMI);
-	h[OBMF_CH_REG_STATUS] |= OBMF_CH_STATUS_ERROR;
+	h[FAKE_CH_STATUS] |= OBMF_CH_STATUS_ERROR;
 	er_set_health(f, CH_SPI, 3);
 	er_set_health(f, CH_SERIAL, 2);
 	er_set_health(f, CH_TPM, 4);
 	er_set_health(f, CH_MMIO, 14);
 	er_set_health(f, CH_I3C, 0);
-	f->drop_read = 2;
+	/* A first pass that times out, then the late answer and the retry */
+	f->late_read = 2;
+	f->late_ms = OBMF_DEFAULT_TIMEOUT_MS + OBMF_DEFAULT_TIMEOUT_MS / 2;
 	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
 	KUNIT_EXPECT_EQ(test, ch_cnt(f->core->ch0, OBMF_CH_TIMEOUTS), 1);
 	KUNIT_EXPECT_NOT_NULL(test, f->core->chans[CH_GPIO]);
@@ -6713,6 +11739,177 @@ static void obmf_test_report_health(struct kunit *test)
 				    1, "%s", lines[i]);
 }
 
+/* A 4-byte Short Read on the MMIO channel, answered with or without the head */
+static int er_mmio_read(struct obmf_fake *f, bool head)
+{
+	static const u8 rreq[7] = { 0, 0x10, 0, 0, 0, 4, 0 };
+	struct fake_step s = { .how = FAKE_INLINE, .channel = -1, .plen = 4 };
+	u8 resp[4];
+
+	memcpy(s.payload, "\xd1\xd2\xd3\xd4", 4);
+	if (head) {
+		s.payload[0] = FAKE_SHORT_READ;
+		s.payload[1] = 0;
+		memcpy(s.payload + 2, "\xd1\xd2\xd3\xd4", 4);
+		s.plen = 6;
+	}
+	fake_push(f, &s);
+	return obmf_ch_request(chan(f, CH_MMIO), FAKE_SHORT_READ, rreq,
+			       sizeof(rreq), resp, sizeof(resp), NULL, 0);
+}
+
+/* A Short Write on the MMIO channel, answered with or without the head */
+static int er_mmio_write(struct obmf_fake *f, bool head)
+{
+	static const u8 wreq[6] = { 0, 0x10, 0, 0, 0, 0x55 };
+	struct fake_step s = {
+		.how = FAKE_INLINE,
+		.channel = -1,
+		.plen = head ? 2 : 0,
+		.payload = { FAKE_SHORT_WRITE },
+	};
+
+	fake_push(f, &s);
+	return obmf_ch_request(chan(f, CH_MMIO), FAKE_SHORT_WRITE, wreq,
+			       sizeof(wreq), NULL, 0, NULL, 0);
+}
+
+/* A 1-byte Short Write of channel 0, to the fake's last byte */
+static int er_ch0_write(struct obmf_fake *f)
+{
+	u8 v = 0;
+
+	return obmf_ctrl_write(f->core, f->mem_len - 1, &v, 1);
+}
+
+/*
+ * A read response without the 2-byte head is taken; the first one of a
+ * binding is one event, on its channel, with no rate limit, and later
+ * ones, with or without the head, are none
+ */
+static void obmf_test_report_mmio_no_head(struct kunit *test)
+{
+	struct obmf_fake *f = core_setup(test, 0);
+	struct er_ctx *x = er_start(test);
+
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MMIO_NO_HEAD), 0);
+	KUNIT_EXPECT_EQ(test, er_mmio_read(f, false), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MMIO_NO_HEAD), 1);
+	KUNIT_ASSERT_EQ(test, x->n, 1);
+	KUNIT_EXPECT_EQ(test, x->rec[0].ev, OBMF_EV_MMIO_NO_HEAD);
+	KUNIT_EXPECT_EQ(test, x->rec[0].ch, CH_MMIO);
+	KUNIT_EXPECT_EQ(test, x->rec[0].a, 4);
+	KUNIT_EXPECT_EQ(test, x->rec[0].b, 0);
+	KUNIT_EXPECT_NULL(test, x->rec[0].rs);
+
+	KUNIT_EXPECT_EQ(test, er_mmio_read(f, false), 0);
+	KUNIT_EXPECT_EQ(test, er_mmio_read(f, true), 0);
+	KUNIT_EXPECT_EQ(test, er_mmio_read(f, false), 0);
+	KUNIT_EXPECT_EQ(test, x->n, 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MMIO_NO_HEAD), 1);
+	KUNIT_EXPECT_EQ(test, er_total(f->core, OBMF_EV_MMIO_NO_HEAD), 0);
+}
+
+/*
+ * A device that answers with the head is never reported: not at bind,
+ * not on channel 0 or MMIO channel reads and writes
+ */
+static void obmf_test_report_mmio_head(struct kunit *test)
+{
+	struct obmf_fake *f = core_setup(test, 0);
+	struct er_ctx *x = er_start(test);
+
+	KUNIT_EXPECT_GT(test, f->hdr_reads, 0);
+	KUNIT_EXPECT_EQ(test, f->core->mmio_form, OBMF_MMIO_FORM_HEAD);
+	KUNIT_EXPECT_EQ(test, er_ch0_write(f), 0);
+	KUNIT_EXPECT_EQ(test, er_mmio_read(f, true), 0);
+	KUNIT_EXPECT_EQ(test, er_mmio_write(f, true), 0);
+	KUNIT_EXPECT_EQ(test, er_mmio_read(f, true), 0);
+	KUNIT_EXPECT_EQ(test, x->n, 0);
+	KUNIT_EXPECT_EQ(test, er_total(f->core, OBMF_EV_NR), 0);
+}
+
+/*
+ * A write response without the head (Table 11's empty payload) is taken
+ * and reported once per binding, as a read's is, on channel 0 and on an
+ * MMIO channel alike, and says it was a write; a read without the head
+ * after it adds no event
+ */
+static void obmf_test_report_mmio_write(struct kunit *test)
+{
+	struct obmf_fake *f = core_setup(test, 0);
+	struct er_ctx *x = er_start(test);
+
+	f->head = false;
+	KUNIT_EXPECT_EQ(test, er_ch0_write(f), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MMIO_NO_HEAD), 1);
+	KUNIT_ASSERT_EQ(test, x->n, 1);
+	KUNIT_EXPECT_EQ(test, x->rec[0].ev, OBMF_EV_MMIO_NO_HEAD);
+	KUNIT_EXPECT_EQ(test, x->rec[0].ch, 0);
+	KUNIT_EXPECT_EQ(test, x->rec[0].a, 0);
+	KUNIT_EXPECT_EQ(test, x->rec[0].b, 1);
+	KUNIT_EXPECT_NULL(test, x->rec[0].rs);
+	KUNIT_EXPECT_EQ(test, f->core->mmio_form, OBMF_MMIO_FORM_HEAD);
+
+	KUNIT_EXPECT_EQ(test, er_mmio_write(f, false), 0);
+	KUNIT_EXPECT_EQ(test, er_mmio_read(f, false), 0);
+	KUNIT_EXPECT_EQ(test, x->n, 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MMIO_NO_HEAD), 1);
+
+	f = core_setup(test, 0);
+	x->n = 0;
+	KUNIT_EXPECT_EQ(test, er_mmio_write(f, false), 0);
+	KUNIT_ASSERT_EQ(test, x->n, 1);
+	KUNIT_EXPECT_EQ(test, x->rec[0].ev, OBMF_EV_MMIO_NO_HEAD);
+	KUNIT_EXPECT_EQ(test, x->rec[0].ch, CH_MMIO);
+	KUNIT_EXPECT_EQ(test, x->rec[0].a, 0);
+	KUNIT_EXPECT_EQ(test, x->rec[0].b, 1);
+	KUNIT_EXPECT_NULL(test, x->rec[0].rs);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MMIO_NO_HEAD), 1);
+	KUNIT_EXPECT_EQ(test, er_total(f->core, OBMF_EV_MMIO_NO_HEAD), 0);
+}
+
+/*
+ * A device that answers channel 0 reads without the head: each binding
+ * logs one line, from discovery's first read, however many reads
+ * discovery makes; unbound and bound again, it logs one line again, and
+ * a read without the head on another channel adds none
+ */
+static void obmf_test_report_mmio_rebind(struct kunit *test)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct test_log *log;
+	unsigned int reads;
+	int i, n;
+
+	fake_layout(f, core_chans, ARRAY_SIZE(core_chans));
+	f->head = false;
+	for (i = 0; i < 2; i++) {
+		if (i)
+			fake_unbind(f);
+		log = test_log_start(test, f->tp.dev);
+		reads = f->reads;
+		KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+		KUNIT_EXPECT_GT(test, f->reads - reads, 1);
+		KUNIT_EXPECT_EQ(test, f->core->mmio_form, OBMF_MMIO_FORM_DATA);
+		KUNIT_EXPECT_EQ_MSG(test, ev_cnt(f->core, OBMF_EV_MMIO_NO_HEAD),
+				    1, "binding %d", i);
+		/* The bound line is logged last, after discovery's reads */
+		n = test_log_lines(test, log, "device 'obmf-test'");
+		KUNIT_EXPECT_EQ_MSG(test, n, 1, "binding %d", i);
+		n = test_log_lines(test, log,
+				   ": channel 0: MMIO read response");
+		KUNIT_EXPECT_EQ_MSG(test, n, 1, "binding %d", i);
+		n = test_log_lines(test, log, ER_NO_HEAD);
+		KUNIT_EXPECT_EQ_MSG(test, n, 1, "binding %d", i);
+		n = test_log_lines(test, log, ": ");
+		KUNIT_EXPECT_EQ_MSG(test, n, 2, "binding %d", i);
+	}
+	KUNIT_EXPECT_EQ(test, er_mmio_read(f, false), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MMIO_NO_HEAD), 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, ER_NO_HEAD), 1);
+}
+
 static struct kunit_case obmf_report_cases[] = {
 	KUNIT_CASE(obmf_test_report_no_response),
 	KUNIT_CASE(obmf_test_report_status),
@@ -6720,15 +11917,20 @@ static struct kunit_case obmf_report_cases[] = {
 	KUNIT_CASE(obmf_test_report_fdev_core),
 	KUNIT_CASE(obmf_test_report_late),
 	KUNIT_CASE(obmf_test_report_answer),
+	KUNIT_CASE(obmf_test_report_dreq_limit),
 	KUNIT_CASE(obmf_test_report_sites),
 	KUNIT_CASE(obmf_test_report_rebind),
 	KUNIT_CASE(obmf_test_report_datagram),
-	KUNIT_CASE(obmf_test_report_health),
+	KUNIT_CASE_SLOW(obmf_test_report_health),
 	KUNIT_CASE(obmf_test_discover_unusable_many),
 	KUNIT_CASE(obmf_test_report_failed_op),
 	KUNIT_CASE(obmf_test_report_failed_unpublished),
 	KUNIT_CASE(obmf_test_report_fatal),
 	KUNIT_CASE(obmf_test_report_text),
+	KUNIT_CASE(obmf_test_report_mmio_no_head),
+	KUNIT_CASE(obmf_test_report_mmio_head),
+	KUNIT_CASE(obmf_test_report_mmio_rebind),
+	KUNIT_CASE(obmf_test_report_mmio_write),
 	{}
 };
 
@@ -6747,6 +11949,20 @@ kunit_test_suites(&obmf_core_suite, &obmf_ctrl_suite, &obmf_bus_suite,
 
 #define I2C_ADDR 0x50
 #define I2C_CMD 0x10
+/* The retries the I2C driver gives a device that does not retry itself */
+#define OBMF_I2C_TEST_RETRIES 3
+
+/* OBMF-ICP 1.0.0, 5.15.1, Table 69 */
+#define I2C_ST_SDA_LOW BIT(0)
+#define I2C_ST_SCL_LOW BIT(1)
+#define I2C_ST_FAILED BIT(2)
+#define I2C_ST_SUCCESS BIT(3)
+#define I2C_ST_STICKY GENMASK(3, 0)
+#define I2C_CTL_TRIGGER BIT(2)
+#define I2C_CTL_CLEAR BIT(3)
+#define I2C_CTL_AUTO BIT(4)
+/* SDA_STATE, SCL_STATE, SDA_OVERRIDE_ENABLE, SCL_OVERRIDE_ENABLE */
+#define I2C_CTL_LINES 0x63
 
 /* Channel 1: I2C at 100 kHz, bus recovery offered (Table 79: 0x00, 0x01) */
 static const struct test_chan i2c_chans[] = {
@@ -6764,11 +11980,11 @@ static struct obmf_fake *i2c_setup(struct kunit *test)
 
 KUNIT_DEFINE_ACTION_WRAPPER(test_put_device, put_device, struct device *);
 
-/* The adapter the I2C driver registered on channel 1 */
-static struct i2c_adapter *i2c_adapter(struct obmf_fake *f)
+/* The adapter the I2C driver registered on channel @nr */
+static struct i2c_adapter *i2c_adapter_nr(struct obmf_fake *f, int nr)
 {
 	struct kunit *test = f->test;
-	struct obmf_channel *ch = chan(f, CH_I2C);
+	struct obmf_channel *ch = chan(f, nr);
 	struct i2c_adapter *adap;
 	struct device *dev;
 	int ret;
@@ -6781,6 +11997,11 @@ static struct i2c_adapter *i2c_adapter(struct obmf_fake *f)
 	adap = i2c_verify_adapter(dev);
 	KUNIT_ASSERT_NOT_NULL(test, adap);
 	return adap;
+}
+
+static struct i2c_adapter *i2c_adapter(struct obmf_fake *f)
+{
+	return i2c_adapter_nr(f, CH_I2C);
 }
 
 /* The PEC of a byte read of I2C_CMD at I2C_ADDR returning @val */
@@ -6915,10 +12136,12 @@ static int i2c_recover(struct i2c_adapter *adap)
 }
 
 /*
- * The channel offers bus recovery, but the adapter has none, and
- * i2c_recover_bus() gives -EBUSY without a request. A busy or timeout
- * status, generic or of the I2C table, or no response fails the
- * transfer, and nothing else is sent.
+ * The channel offers bus recovery and the adapter has it, with SDA
+ * reported held low, but a transfer the device did not fail with the I2C
+ * table's timeout or busy bus reads and starts nothing: a generic busy or
+ * timeout status, no response, and the next request's refusal on the
+ * channel held for that response fail the transfer, and nothing else is
+ * sent.
  */
 static void obmf_test_i2c_no_recovery(struct kunit *test)
 {
@@ -6928,8 +12151,6 @@ static void obmf_test_i2c_no_recovery(struct kunit *test)
 	} st[] = {
 		{ OBMF_STATUS_BUSY, -EBUSY },
 		{ OBMF_STATUS_TIMEOUT, -ETIMEDOUT },
-		{ OBMF_STATUS_I2C_BUS_BUSY, -EBUSY },
-		{ OBMF_STATUS_I2C_TIMEOUT, -ETIMEDOUT },
 	};
 	struct obmf_fake *f = i2c_setup(test);
 	struct i2c_adapter *adap = i2c_adapter(f);
@@ -6945,9 +12166,8 @@ static void obmf_test_i2c_no_recovery(struct kunit *test)
 
 	/* Table 79 options: BUS_RECOVERY_SUPPORTED */
 	KUNIT_ASSERT_NE(test, f->mem[opts] & BIT(0), 0);
-	KUNIT_EXPECT_NULL(test, adap->bus_recovery_info);
-	KUNIT_EXPECT_EQ(test, i2c_recover(adap), -EBUSY);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends);
+	KUNIT_EXPECT_NOT_NULL(test, adap->bus_recovery_info);
+	f->mem[fake_ch_off(f, CH_I2C) + FAKE_CH_SPEC_STATUS] = I2C_ST_SDA_LOW;
 	for (i = 0; i < ARRAY_SIZE(st); i++) {
 		s.status = st[i].status;
 		fake_push(f, &s);
@@ -6963,6 +12183,10 @@ static void obmf_test_i2c_no_recovery(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + ARRAY_SIZE(st) + 1);
 	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_I2C, 0),
 			ARRAY_SIZE(st) + 1);
+
+	KUNIT_EXPECT_EQ(test, i2c_read_byte(adap, &data), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, CH_I2C), OBMF_CH_HELD_REFUSED), 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + ARRAY_SIZE(st) + 1);
 }
 
 /*
@@ -7007,22 +12231,692 @@ static void obmf_test_i2c_late_reply(struct kunit *test)
 
 /*
  * Table 79: with BUS_RECOVERY_SUPPORTED 0 the adapter has no recovery, and
- * i2c_recover_bus() gives -EBUSY without a request
+ * i2c_recover_bus() gives -EBUSY without a request; a transfer failed on
+ * a busy bus with SDA reported held reads nothing on channel 0
  */
 static void obmf_test_i2c_recover_none(struct kunit *test)
 {
 	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct fake_step s = {
+		.how = FAKE_INLINE,
+		.channel = -1,
+		.echo = true,
+		.status = OBMF_STATUS_I2C_BUS_BUSY,
+	};
+	union i2c_smbus_data data;
 	struct i2c_adapter *adap;
 	unsigned int n;
 
 	fake_layout(f, i2c_chans, ARRAY_SIZE(i2c_chans));
 	f->mem[fake_ch_off(f, CH_I2C) + FAKE_CH_HDR_LEN + 1] = 0;
+	f->mem[fake_ch_off(f, CH_I2C) + FAKE_CH_SPEC_STATUS] = I2C_ST_SDA_LOW;
 	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
 	adap = i2c_adapter(f);
 	KUNIT_EXPECT_NULL(test, adap->bus_recovery_info);
 	n = fake_nlog(f);
 	KUNIT_EXPECT_EQ(test, i2c_recover(adap), -EBUSY);
 	KUNIT_EXPECT_EQ(test, fake_nlog(f), n);
+
+	n = fake_count(f, FAKE_SEND, 0, 0);
+	fake_push(f, &s);
+	KUNIT_EXPECT_EQ(test, i2c_read_byte(adap, &data), -EBUSY);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 0, 0), n);
+}
+
+/*
+ * The I2C channel's recovery as a device may carry it out: the control
+ * byte keeps what was written, action bits included (Table 69 does not
+ * say they clear themselves); CLEAR_STATUS clears the four sticky bits,
+ * and TRIGGER_BUS_RECOVERY sets @result at the status read after @polls
+ * more (none with @result 0). Counts the writes of the control byte, the
+ * first values written, the other channel 0 writes and the status reads;
+ * with @fail_at set, fails the device 1 ms after that status read. Also
+ * counts the reads of the type-specific bytes, the transfer path's, and
+ * the status reads of the I2C channel whose header is at @other, if set.
+ * The channel is @nr.
+ */
+static struct {
+	int nr;
+	u32 other;
+	unsigned int spec_reads;
+	unsigned int other_reads;
+	u8 result;
+	unsigned int polls;
+	unsigned int left;
+	bool pending;
+	unsigned int triggers;
+	unsigned int ctl_writes;
+	u8 ctl[4];
+	unsigned int other_writes;
+	unsigned int st_reads;
+	unsigned int fail_at;
+} i2c_dev;
+
+static void i2c_dev_reset(u8 result, unsigned int polls)
+{
+	memset(&i2c_dev, 0, sizeof(i2c_dev));
+	i2c_dev.nr = CH_I2C;
+	i2c_dev.result = result;
+	i2c_dev.polls = polls;
+}
+
+static void i2c_dev_ch0(struct obmf_fake *f, bool write, u32 addr, u8 val)
+{
+	u32 off = fake_ch_off(f, i2c_dev.nr);
+	u8 *st = &f->mem[off + FAKE_CH_SPEC_STATUS];
+	bool fail = false;
+
+	if (!write) {
+		scoped_guard(spinlock_irqsave, &f->lock) {
+			if (addr == off + FAKE_CH_SPEC_STATUS)
+				i2c_dev.spec_reads++;
+			else if (i2c_dev.other &&
+				 (addr == i2c_dev.other + FAKE_CH_STATUS ||
+				  addr == i2c_dev.other + FAKE_CH_SPEC_STATUS))
+				i2c_dev.other_reads++;
+		}
+		/* obmf_ch_status_read() reads from CHANNEL_STATUS */
+		if (addr != off + FAKE_CH_STATUS)
+			return;
+		scoped_guard(spinlock_irqsave, &f->lock) {
+			i2c_dev.st_reads++;
+			fail = i2c_dev.st_reads == i2c_dev.fail_at;
+			if (i2c_dev.pending && !i2c_dev.left--) {
+				*st |= i2c_dev.result;
+				i2c_dev.pending = false;
+			}
+		}
+		if (fail)
+			fake_fatal_in(f, -EPROTO, 1);
+		return;
+	}
+	guard(spinlock_irqsave)(&f->lock);
+	if (addr != off + FAKE_CH_SPEC_CONTROL) {
+		i2c_dev.other_writes++;
+		return;
+	}
+	if (i2c_dev.ctl_writes < ARRAY_SIZE(i2c_dev.ctl))
+		i2c_dev.ctl[i2c_dev.ctl_writes] = val;
+	i2c_dev.ctl_writes++;
+	if (val & I2C_CTL_CLEAR)
+		*st &= ~I2C_ST_STICKY;
+	if (val & I2C_CTL_TRIGGER) {
+		i2c_dev.triggers++;
+		i2c_dev.pending = i2c_dev.result;
+		i2c_dev.left = i2c_dev.polls;
+	}
+}
+
+/*
+ * i2c_recover_bus() on a channel that offers recovery: CLEAR_STATUS, then
+ * TRIGGER_BUS_RECOVERY, each a read-modify-write of the channel's own
+ * CHANNEL_SPECIFIC_CONTROL that keeps the other bits as read and writes
+ * 0 to the action it does not mean, then status reads until a result.
+ * BUS_RECOVERY_SUCCESS gives 0 and BUS_RECOVERY_FAILED -EBUSY, also when
+ * set two reads later; a result left from before is cleared, not taken.
+ */
+static void obmf_test_i2c_recover(struct kunit *test)
+{
+	static const struct {
+		u8 before;
+		u8 result;
+		unsigned int polls;
+		int ret;
+	} rows[] = {
+		{ 0, I2C_ST_SUCCESS, 0, 0 },
+		{ 0, I2C_ST_FAILED, 0, -EBUSY },
+		{ 0, I2C_ST_SUCCESS, 2, 0 },
+		{ 0, I2C_ST_FAILED, 2, -EBUSY },
+		{ I2C_ST_SUCCESS | I2C_ST_SDA_LOW, I2C_ST_FAILED, 1, -EBUSY },
+		{ I2C_ST_FAILED, I2C_ST_SUCCESS, 1, 0 },
+	};
+	const u8 keep = I2C_CTL_LINES | I2C_CTL_AUTO;
+	struct obmf_fake *f = i2c_setup(test);
+	struct i2c_adapter *adap = i2c_adapter(f);
+	u32 off = fake_ch_off(f, CH_I2C);
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, adap->bus_recovery_info);
+	f->ch0_hook = i2c_dev_ch0;
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		i2c_dev_reset(rows[i].result, rows[i].polls);
+		/* both action bits as an earlier write left them */
+		f->mem[off + FAKE_CH_SPEC_CONTROL] = keep | I2C_CTL_TRIGGER |
+						     I2C_CTL_CLEAR;
+		f->mem[off + FAKE_CH_SPEC_STATUS] = rows[i].before;
+		KUNIT_EXPECT_EQ_MSG(test, i2c_recover(adap), rows[i].ret,
+				    "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, i2c_dev.ctl_writes, 2, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, i2c_dev.ctl[0], keep | I2C_CTL_CLEAR,
+				    "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, i2c_dev.ctl[1],
+				    keep | I2C_CTL_TRIGGER, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, i2c_dev.triggers, 1, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, i2c_dev.other_writes, 0, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, i2c_dev.st_reads, rows[i].polls + 1,
+				    "row %d", i);
+	}
+	f->ch0_hook = NULL;
+}
+
+/*
+ * A refused CLEAR_STATUS write ends the recovery with its error, nothing
+ * triggered; a status read the device answers with its timeout status
+ * ends it at once with -ETIMEDOUT, the result set meanwhile not read; and
+ * with no result the reads, at most one each 2.5 ms, end after 100 ms
+ * (well before 500 ms) with -ETIMEDOUT.
+ */
+static void obmf_test_i2c_recover_errors(struct kunit *test)
+{
+	struct obmf_fake *f = i2c_setup(test);
+	struct i2c_adapter *adap = i2c_adapter(f);
+	ktime_t t;
+	s64 ms;
+	int w;
+
+	KUNIT_ASSERT_NOT_NULL(test, adap->bus_recovery_info);
+	f->ch0_hook = i2c_dev_ch0;
+
+	i2c_dev_reset(I2C_ST_SUCCESS, 0);
+	w = ch0_writes(f);
+	WRITE_ONCE(f->ch0_write_status, OBMF_STATUS_INVALID);
+	KUNIT_EXPECT_EQ(test, i2c_recover(adap), -EIO);
+	WRITE_ONCE(f->ch0_write_status, 0);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1);
+	KUNIT_EXPECT_EQ(test, i2c_dev.st_reads, 0);
+
+	/* two reads of the control byte, then the status read */
+	i2c_dev_reset(I2C_ST_SUCCESS, 0);
+	f->status_read = READ_ONCE(f->reads) + 3;
+	KUNIT_EXPECT_EQ(test, i2c_recover(adap), -ETIMEDOUT);
+	f->status_read = 0;
+	KUNIT_EXPECT_EQ(test, i2c_dev.triggers, 1);
+	KUNIT_EXPECT_EQ(test, i2c_dev.st_reads, 1);
+
+	i2c_dev_reset(0, 0);
+	t = ktime_get();
+	KUNIT_EXPECT_EQ(test, i2c_recover(adap), -ETIMEDOUT);
+	ms = ktime_ms_delta(ktime_get(), t);
+	KUNIT_EXPECT_GE(test, ms, 100);
+	KUNIT_EXPECT_LT(test, ms, 500);
+	KUNIT_EXPECT_EQ(test, i2c_dev.triggers, 1);
+	KUNIT_EXPECT_GE(test, i2c_dev.st_reads, 2);
+	KUNIT_EXPECT_LE(test, i2c_dev.st_reads, 41);
+	f->ch0_hook = NULL;
+}
+
+/*
+ * The device fails after the second status read, while the reads wait for
+ * a result: the next read ends the recovery with the failed device's
+ * -EIO, before the 100 ms bound
+ */
+static void obmf_test_i2c_recover_gone(struct kunit *test)
+{
+	struct obmf_fake *f = i2c_setup(test);
+	struct i2c_adapter *adap = i2c_adapter(f);
+	ktime_t t;
+
+	KUNIT_ASSERT_NOT_NULL(test, adap->bus_recovery_info);
+	i2c_dev_reset(0, 0);
+	i2c_dev.fail_at = 2;
+	f->ch0_hook = i2c_dev_ch0;
+	t = ktime_get();
+	KUNIT_EXPECT_EQ(test, i2c_recover(adap), -EIO);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), t), 100);
+	KUNIT_EXPECT_EQ(test, i2c_dev.triggers, 1);
+	/* 2, or more when the 1 ms timer fires late */
+	KUNIT_EXPECT_GE(test, i2c_dev.st_reads, 2);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_FAILED);
+	f->ch0_hook = NULL;
+}
+
+/*
+ * AUTO_BUS_RECOVERY_ENABLE stays as the device has it, @on or off: the
+ * probe and a transfer write no CHANNEL_SPECIFIC_CONTROL, and the
+ * recovery's two writes carry the bit as read
+ */
+static void i2c_auto_kept(struct kunit *test, bool on)
+{
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct fake_step s = {
+		.how = FAKE_INLINE,
+		.channel = -1,
+		.echo = true,
+		.plen = 4,
+		.payload = { 1, 0, 0, 0x5a },
+	};
+	const u8 a = on ? I2C_CTL_AUTO : 0;
+	union i2c_smbus_data data;
+	struct i2c_adapter *adap;
+	u32 ctl;
+
+	fake_layout(f, i2c_chans, ARRAY_SIZE(i2c_chans));
+	ctl = fake_ch_off(f, CH_I2C) + FAKE_CH_SPEC_CONTROL;
+	f->mem[ctl] = I2C_CTL_LINES | a;
+	i2c_dev_reset(I2C_ST_SUCCESS, 0);
+	f->ch0_hook = i2c_dev_ch0;
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	adap = i2c_adapter(f);
+	KUNIT_EXPECT_EQ(test, i2c_dev.ctl_writes, 0);
+
+	fake_push(f, &s);
+	KUNIT_EXPECT_EQ(test, i2c_read_byte(adap, &data), 0);
+	s.plen = 0;
+	s.status = OBMF_STATUS_I2C_BUS_BUSY;
+	fake_push(f, &s);
+	KUNIT_EXPECT_EQ(test, i2c_read_byte(adap, &data), -EBUSY);
+	KUNIT_EXPECT_EQ(test, i2c_dev.ctl_writes, 0);
+
+	KUNIT_EXPECT_EQ(test, i2c_recover(adap), 0);
+	KUNIT_EXPECT_EQ(test, i2c_dev.ctl_writes, 2);
+	KUNIT_EXPECT_EQ(test, i2c_dev.ctl[0] & I2C_CTL_AUTO, a);
+	KUNIT_EXPECT_EQ(test, i2c_dev.ctl[1] & I2C_CTL_AUTO, a);
+	KUNIT_EXPECT_EQ(test, f->mem[ctl] & I2C_CTL_AUTO, a);
+	f->ch0_hook = NULL;
+}
+
+static void obmf_test_i2c_auto_on(struct kunit *test)
+{
+	i2c_auto_kept(test, true);
+}
+
+static void obmf_test_i2c_auto_off(struct kunit *test)
+{
+	i2c_auto_kept(test, false);
+}
+
+/* The events the case's thread logs, each count and last first value */
+static struct {
+	unsigned int n[OBMF_EV_NR];
+	long a[OBMF_EV_NR];
+} i2c_ev;
+
+static void i2c_ev_stub(struct device *dev, enum obmf_event ev, int ch, long a,
+			long b, struct ratelimit_state *rs, const char *func)
+{
+	if (ev >= OBMF_EV_NR)
+		return;
+	i2c_ev.n[ev]++;
+	i2c_ev.a[ev] = a;
+}
+
+/* From now on, record the logged events instead of logging them */
+static void i2c_ev_start(struct kunit *test)
+{
+	memset(&i2c_ev, 0, sizeof(i2c_ev));
+	kunit_activate_static_stub(test, obmf_report_log, i2c_ev_stub);
+}
+
+/* Each of the five recovery events logged and counted @n[] times */
+static void i2c_ev_expect(struct kunit *test, struct obmf_fake *f,
+			  const long *before, const unsigned int *n, int row)
+{
+	int i;
+
+	for (i = 0; i < 5; i++) {
+		KUNIT_EXPECT_EQ_MSG(test, i2c_ev.n[OBMF_EV_I2C_SCL_HELD + i],
+				    n[i], "row %d event %d", row, i);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    ev_cnt(f->core, OBMF_EV_I2C_SCL_HELD + i),
+				    before[i] + n[i], "row %d event %d", row,
+				    i);
+	}
+}
+
+static void i2c_ev_mark(struct obmf_fake *f, long *before)
+{
+	int i;
+
+	memset(i2c_ev.n, 0, sizeof(i2c_ev.n));
+	for (i = 0; i < 5; i++)
+		before[i] = ev_cnt(f->core, OBMF_EV_I2C_SCL_HELD + i);
+}
+
+/*
+ * A byte read the device fails with @answer while the channel's
+ * CHANNEL_SPECIFIC_STATUS is @st and CHANNEL_SPECIFIC_CONTROL @ctl
+ */
+static int i2c_held(struct obmf_fake *f, struct i2c_adapter *adap, u8 answer,
+		    u8 st, u8 ctl)
+{
+	u32 off = fake_ch_off(f, i2c_dev.nr);
+	struct fake_step s = {
+		.how = FAKE_INLINE,
+		.channel = -1,
+		.echo = true,
+		.status = answer,
+	};
+	union i2c_smbus_data data;
+
+	scoped_guard(spinlock_irqsave, &f->lock) {
+		f->mem[off + FAKE_CH_SPEC_STATUS] = st;
+		f->mem[off + FAKE_CH_SPEC_CONTROL] = ctl;
+	}
+	fake_push(f, &s);
+	return i2c_read_byte(adap, &data);
+}
+
+/*
+ * A transfer the device fails with Timeout (0x40) or Bus Busy (0x42) while
+ * it reports SDA held low (SDA_LOW_TIMEOUT) and AUTO_BUS_RECOVERY_ENABLE
+ * is clear: one read of the type-specific bytes, then the recovery of
+ * i2c_recover_bus() (CLEAR_STATUS, TRIGGER_BUS_RECOVERY, polls); the
+ * transfer keeps its own errno, whatever the recovery's result: success,
+ * failure, none within 100 ms, both bits set (success taken). Each result
+ * is counted and logged; SCL also held changes nothing.
+ */
+static void obmf_test_i2c_held_recover(struct kunit *test)
+{
+	static const struct {
+		u8 answer;
+		u8 st;
+		u8 result;
+		int err;
+		/* SCL held, device recovers, recovered, failed, no result */
+		unsigned int ev[5];
+	} rows[] = {
+		{ OBMF_STATUS_I2C_BUS_BUSY,
+		  I2C_ST_SDA_LOW,
+		  I2C_ST_SUCCESS,
+		  -EBUSY,
+		  { 0, 0, 1, 0, 0 } },
+		{ OBMF_STATUS_I2C_TIMEOUT,
+		  I2C_ST_SDA_LOW,
+		  I2C_ST_SUCCESS,
+		  -ETIMEDOUT,
+		  { 0, 0, 1, 0, 0 } },
+		{ OBMF_STATUS_I2C_TIMEOUT,
+		  I2C_ST_SDA_LOW,
+		  I2C_ST_FAILED,
+		  -ETIMEDOUT,
+		  { 0, 0, 0, 1, 0 } },
+		{ OBMF_STATUS_I2C_BUS_BUSY,
+		  I2C_ST_SDA_LOW,
+		  0,
+		  -EBUSY,
+		  { 0, 0, 0, 0, 1 } },
+		{ OBMF_STATUS_I2C_BUS_BUSY,
+		  I2C_ST_SDA_LOW,
+		  I2C_ST_SUCCESS | I2C_ST_FAILED,
+		  -EBUSY,
+		  { 0, 0, 1, 0, 0 } },
+		{ OBMF_STATUS_I2C_TIMEOUT,
+		  I2C_ST_SDA_LOW | I2C_ST_SCL_LOW,
+		  I2C_ST_SUCCESS,
+		  -ETIMEDOUT,
+		  { 0, 0, 1, 0, 0 } },
+	};
+	const u8 keep = I2C_CTL_LINES;
+	struct obmf_fake *f = i2c_setup(test);
+	struct i2c_adapter *adap = i2c_adapter(f);
+	long before[5];
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, adap->bus_recovery_info);
+	f->ch0_hook = i2c_dev_ch0;
+	i2c_ev_start(test);
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		i2c_dev_reset(rows[i].result, 1);
+		i2c_ev_mark(f, before);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    i2c_held(f, adap, rows[i].answer,
+					     rows[i].st, keep),
+				    rows[i].err, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, i2c_dev.spec_reads, 1, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, i2c_dev.triggers, 1, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, i2c_dev.ctl_writes, 2, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, i2c_dev.ctl[0], keep | I2C_CTL_CLEAR,
+				    "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, i2c_dev.ctl[1],
+				    keep | I2C_CTL_TRIGGER, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, i2c_dev.other_writes, 0, "row %d", i);
+		i2c_ev_expect(test, f, before, rows[i].ev, i);
+	}
+	KUNIT_EXPECT_EQ(test, i2c_ev.a[OBMF_EV_I2C_RECOVERY_NO_RESULT], 100);
+	/* The device's failure is reported without an errno */
+	KUNIT_EXPECT_EQ(test, i2c_ev.a[OBMF_EV_I2C_RECOVERY_FAILED], 0);
+	f->ch0_hook = NULL;
+}
+
+/*
+ * A transfer failed with 0x40 or 0x42 and no recovery: SDA not reported
+ * held (nothing written), SCL held alone (reported: a recovery clocks
+ * SCL, which cannot free it), SDA held with AUTO_BUS_RECOVERY_ENABLE set
+ * (the device recovers; reported). One read of the type-specific bytes
+ * each, the transfer's own errno.
+ */
+static void obmf_test_i2c_held_no_recover(struct kunit *test)
+{
+	static const struct {
+		u8 answer;
+		u8 st;
+		u8 ctl;
+		int err;
+		unsigned int ev[5];
+	} rows[] = {
+		{ OBMF_STATUS_I2C_BUS_BUSY, 0, 0, -EBUSY, { 0, 0, 0, 0, 0 } },
+		{ OBMF_STATUS_I2C_TIMEOUT,
+		  I2C_ST_SUCCESS | I2C_ST_FAILED,
+		  0,
+		  -ETIMEDOUT,
+		  { 0, 0, 0, 0, 0 } },
+		{ OBMF_STATUS_I2C_BUS_BUSY,
+		  I2C_ST_SCL_LOW,
+		  0,
+		  -EBUSY,
+		  { 1, 0, 0, 0, 0 } },
+		{ OBMF_STATUS_I2C_TIMEOUT,
+		  I2C_ST_SCL_LOW,
+		  I2C_CTL_AUTO,
+		  -ETIMEDOUT,
+		  { 1, 0, 0, 0, 0 } },
+		{ OBMF_STATUS_I2C_BUS_BUSY,
+		  I2C_ST_SDA_LOW,
+		  I2C_CTL_AUTO,
+		  -EBUSY,
+		  { 0, 1, 0, 0, 0 } },
+		{ OBMF_STATUS_I2C_TIMEOUT,
+		  I2C_ST_SDA_LOW | I2C_ST_SCL_LOW,
+		  I2C_CTL_AUTO | I2C_CTL_LINES,
+		  -ETIMEDOUT,
+		  { 0, 1, 0, 0, 0 } },
+	};
+	struct obmf_fake *f = i2c_setup(test);
+	struct i2c_adapter *adap = i2c_adapter(f);
+	long before[5];
+	int i, w;
+
+	KUNIT_ASSERT_NOT_NULL(test, adap->bus_recovery_info);
+	f->ch0_hook = i2c_dev_ch0;
+	i2c_ev_start(test);
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		i2c_dev_reset(I2C_ST_SUCCESS, 0);
+		i2c_ev_mark(f, before);
+		w = ch0_writes(f);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    i2c_held(f, adap, rows[i].answer,
+					     rows[i].st, rows[i].ctl),
+				    rows[i].err, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, i2c_dev.spec_reads, 1, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, i2c_dev.st_reads, 0, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, ch0_writes(f), w, "row %d", i);
+		i2c_ev_expect(test, f, before, rows[i].ev, i);
+	}
+	f->ch0_hook = NULL;
+}
+
+/*
+ * Arbitration lost (0x41) and NACK (0x43) read nothing on channel 0: the
+ * core tries a lost arbitration again, as many times as before, and a
+ * NACK is the answer of an absent target
+ */
+static void obmf_test_i2c_held_other(struct kunit *test)
+{
+	struct obmf_fake *f = i2c_setup(test);
+	struct i2c_adapter *adap = i2c_adapter(f);
+	struct fake_step s = {
+		.how = FAKE_INLINE,
+		.channel = -1,
+		.echo = true,
+		.status = OBMF_STATUS_I2C_ARB_LOST,
+	};
+	union i2c_smbus_data data;
+	int i, n0, n;
+
+	KUNIT_ASSERT_EQ(test, adap->retries, OBMF_I2C_TEST_RETRIES);
+	f->mem[fake_ch_off(f, CH_I2C) + FAKE_CH_SPEC_STATUS] = I2C_ST_SDA_LOW;
+	n0 = fake_count(f, FAKE_SEND, 0, 0);
+	n = fake_count(f, FAKE_SEND, CH_I2C, 0);
+	for (i = 0; i <= OBMF_I2C_TEST_RETRIES; i++)
+		fake_push(f, &s);
+	KUNIT_EXPECT_EQ(test, i2c_read_byte(adap, &data), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_I2C, 0),
+			n + OBMF_I2C_TEST_RETRIES + 1);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 0, 0), n0);
+
+	s.status = OBMF_STATUS_I2C_NACK;
+	fake_push(f, &s);
+	KUNIT_EXPECT_EQ(test, i2c_read_byte(adap, &data), -ENXIO);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 0, 0), n0);
+}
+
+/*
+ * The read of the type-specific bytes fails (the device answers it with
+ * its timeout status): nothing is triggered, and the transfer keeps its
+ * errno
+ */
+static void obmf_test_i2c_held_read_fails(struct kunit *test)
+{
+	struct obmf_fake *f = i2c_setup(test);
+	struct i2c_adapter *adap = i2c_adapter(f);
+	int w;
+
+	f->ch0_hook = i2c_dev_ch0;
+	i2c_dev_reset(I2C_ST_SUCCESS, 0);
+	w = ch0_writes(f);
+	f->status_read = READ_ONCE(f->reads) + 1;
+	KUNIT_EXPECT_EQ(test,
+			i2c_held(f, adap, OBMF_STATUS_I2C_BUS_BUSY,
+				 I2C_ST_SDA_LOW, 0),
+			-EBUSY);
+	f->status_read = 0;
+	KUNIT_EXPECT_EQ(test, i2c_dev.spec_reads, 1);
+	KUNIT_EXPECT_EQ(test, i2c_dev.triggers, 0);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w);
+
+	/*
+	 * CLEAR_STATUS refused busy: the recovery fails on the request, which
+	 * is reported with its errno, not as the device's failure
+	 */
+	i2c_ev_start(test);
+	i2c_dev_reset(I2C_ST_SUCCESS, 0);
+	WRITE_ONCE(f->ch0_write_status, OBMF_STATUS_BUSY);
+	KUNIT_EXPECT_EQ(test,
+			i2c_held(f, adap, OBMF_STATUS_I2C_BUS_BUSY,
+				 I2C_ST_SDA_LOW, 0),
+			-EBUSY);
+	WRITE_ONCE(f->ch0_write_status, 0);
+	KUNIT_EXPECT_EQ(test, i2c_dev.triggers, 0);
+	KUNIT_EXPECT_EQ(test, i2c_ev.n[OBMF_EV_I2C_RECOVERY_FAILED], 1);
+	KUNIT_EXPECT_EQ(test, i2c_ev.a[OBMF_EV_I2C_RECOVERY_FAILED], -EBUSY);
+	f->ch0_hook = NULL;
+}
+
+/*
+ * Five transfers failed on a held SDA in a row: one recovery each, as the
+ * transfer path starts it once per failed transfer and never between
+ */
+static void obmf_test_i2c_held_each(struct kunit *test)
+{
+	struct obmf_fake *f = i2c_setup(test);
+	struct i2c_adapter *adap = i2c_adapter(f);
+	long rec = ev_cnt(f->core, OBMF_EV_I2C_RECOVERED);
+	unsigned int triggers = 0, reads = 0;
+	int i;
+
+	f->ch0_hook = i2c_dev_ch0;
+	for (i = 0; i < 5; i++) {
+		i2c_dev_reset(I2C_ST_SUCCESS, 0);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    i2c_held(f, adap, OBMF_STATUS_I2C_BUS_BUSY,
+					     I2C_ST_SDA_LOW, 0),
+				    -EBUSY, "transfer %d", i);
+		triggers += i2c_dev.triggers;
+		reads += i2c_dev.spec_reads;
+	}
+	KUNIT_EXPECT_EQ(test, triggers, 5);
+	KUNIT_EXPECT_EQ(test, reads, 5);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_I2C_RECOVERED), rec + 5);
+	f->ch0_hook = NULL;
+}
+
+/*
+ * Two I2C channels: a held bus on the second reads and recovers the
+ * second's registers only
+ */
+static void obmf_test_i2c_held_two(struct kunit *test)
+{
+	static const struct test_chan two[] = {
+		{ OBMF_TYPE_I2C_CONTROLLER, OBMF_ROLE_PRODUCER, "i2c", 516, 0,
+		  2 },
+		{ OBMF_TYPE_I2C_CONTROLLER, OBMF_ROLE_PRODUCER, "i2c-b", 516, 0,
+		  2 },
+	};
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct i2c_adapter *adap;
+
+	fake_layout(f, two, ARRAY_SIZE(two));
+	memcpy(f->mem + fake_ch_off(f, 2) + FAKE_CH_HDR_LEN,
+	       f->mem + fake_ch_off(f, 1) + FAKE_CH_HDR_LEN, 2);
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	adap = i2c_adapter_nr(f, 2);
+	KUNIT_ASSERT_NOT_NULL(test, adap->bus_recovery_info);
+	i2c_dev_reset(I2C_ST_SUCCESS, 0);
+	i2c_dev.nr = 2;
+	i2c_dev.other = fake_ch_off(f, 1);
+	f->mem[fake_ch_off(f, 1) + FAKE_CH_SPEC_STATUS] = I2C_ST_SDA_LOW;
+	f->ch0_hook = i2c_dev_ch0;
+	KUNIT_EXPECT_EQ(test,
+			i2c_held(f, adap, OBMF_STATUS_I2C_TIMEOUT,
+				 I2C_ST_SDA_LOW, 0),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, i2c_dev.spec_reads, 1);
+	KUNIT_EXPECT_EQ(test, i2c_dev.triggers, 1);
+	KUNIT_EXPECT_EQ(test, i2c_dev.ctl_writes, 2);
+	KUNIT_EXPECT_EQ(test, i2c_dev.other_writes, 0);
+	KUNIT_EXPECT_EQ(test, i2c_dev.other_reads, 0);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 0), 0);
+	f->ch0_hook = NULL;
+}
+
+/*
+ * The device fails while the recovery waits for its result: the next
+ * status read ends it, before the 100 ms bound, nothing is written after,
+ * the recovery reports nothing (the core reports its failure), and the
+ * transfer keeps its errno
+ */
+static void obmf_test_i2c_held_gone(struct kunit *test)
+{
+	struct obmf_fake *f = i2c_setup(test);
+	struct i2c_adapter *adap = i2c_adapter(f);
+	long failed = ev_cnt(f->core, OBMF_EV_I2C_RECOVERY_FAILED);
+	ktime_t t;
+
+	i2c_dev_reset(0, 0);
+	i2c_dev.fail_at = 2;
+	f->ch0_hook = i2c_dev_ch0;
+	t = ktime_get();
+	KUNIT_EXPECT_EQ(test,
+			i2c_held(f, adap, OBMF_STATUS_I2C_BUS_BUSY,
+				 I2C_ST_SDA_LOW, 0),
+			-EBUSY);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), t), 100);
+	KUNIT_EXPECT_EQ(test, i2c_dev.triggers, 1);
+	KUNIT_EXPECT_EQ(test, i2c_dev.ctl_writes, 2);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_FAILED);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_I2C_RECOVERY_FAILED),
+			failed);
+	f->ch0_hook = NULL;
 }
 
 /* Whether a driver is bound to channel @nr's function device */
@@ -7251,9 +13145,12 @@ static void obmf_test_i2c_xfer(struct kunit *test)
 /*
  * A response whose Read Length is not the one asked, or that
  * is shorter than it, is -EPROTO and a protocol error; the Reserved byte
- * is not checked, and a write answered with Read Length 0 succeeds. The
- * statuses that have no I2C fault code, Unknown Channel and Size Not
- * Supported, and a stalled send are -EIO, -EOPNOTSUPP and -EIO.
+ * is not checked, a write's Read Length neither, and bytes after the
+ * data are not read. The statuses that have no I2C fault code, Unknown
+ * Channel and Size Not Supported, and a stalled send are -EIO,
+ * -EOPNOTSUPP and -EIO. A transfer the unplug ends (-ESHUTDOWN, which
+ * the I2C core uses for a suspended adapter) is -ENODEV, as one that
+ * finds the device gone.
  */
 static void obmf_test_i2c_response(struct kunit *test)
 {
@@ -7265,6 +13162,8 @@ static void obmf_test_i2c_response(struct kunit *test)
 		{ OBMF_STATUS_UNKNOWN_CHANNEL, 0, -EIO },
 		{ OBMF_STATUS_SIZE_UNSUPPORTED, 0, -EOPNOTSUPP },
 		{ 0, -EPIPE, -EIO },
+		{ 0, -ESHUTDOWN, -ENODEV },
+		{ 0, -ENODEV, -ENODEV },
 	};
 	struct obmf_fake *f = i2c_setup(test);
 	struct i2c_adapter *adap = i2c_adapter(f);
@@ -7305,6 +13204,29 @@ static void obmf_test_i2c_response(struct kunit *test)
 			0);
 	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_PROTOCOL_ERRORS), errs + 2);
 
+	/* a write answered with a Read Length, reserved; then a short head */
+	s.payload[0] = 5;
+	fake_push(f, &s);
+	KUNIT_EXPECT_EQ(test,
+			i2c_smbus_xfer(adap, I2C_ADDR, 0, I2C_SMBUS_WRITE,
+				       I2C_CMD, I2C_SMBUS_BYTE_DATA, &data),
+			0);
+	s.plen = 2;
+	fake_push(f, &s);
+	KUNIT_EXPECT_EQ(test,
+			i2c_smbus_xfer(adap, I2C_ADDR, 0, I2C_SMBUS_WRITE,
+				       I2C_CMD, I2C_SMBUS_BYTE_DATA, &data),
+			-EPROTO);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_PROTOCOL_ERRORS), errs + 3);
+
+	/* a read answered with two bytes after its data */
+	s.plen = 6;
+	memcpy(s.payload, "\x01\x00\x00\x5b\xee\xef", 6);
+	fake_push(f, &s);
+	KUNIT_EXPECT_EQ(test, i2c_read_byte(adap, &data), 0);
+	KUNIT_EXPECT_EQ(test, data.byte, 0x5b);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_PROTOCOL_ERRORS), errs + 3);
+
 	s.plen = 0;
 	for (i = 0; i < ARRAY_SIZE(st); i++) {
 		s.status = st[i].status;
@@ -7344,7 +13266,10 @@ static void i2c_tries_check(struct obmf_fake *f, int retries)
 	};
 	union i2c_smbus_data data;
 	int i, sends = fake_count(f, FAKE_SEND, CH_I2C, 0);
+	int ch0 = fake_count(f, FAKE_SEND, 0, 0);
 
+	/* With SDA reported held, a lost arbitration still reads nothing */
+	f->mem[fake_ch_off(f, CH_I2C) + FAKE_CH_SPEC_STATUS] = I2C_ST_SDA_LOW;
 	KUNIT_EXPECT_EQ(test, adap->retries, retries);
 	KUNIT_EXPECT_EQ(test, adap->timeout, (retries + 1) * HZ);
 	for (i = 0; i <= retries; i++)
@@ -7352,6 +13277,7 @@ static void i2c_tries_check(struct obmf_fake *f, int retries)
 	KUNIT_EXPECT_EQ(test, i2c_read_byte(adap, &data), -EAGAIN);
 	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, CH_I2C, 0),
 			sends + retries + 1);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 0, 0), ch0);
 	/* i2c_del_adapter() waits for this reference */
 	kunit_release_action(test, test_put_device, &adap->dev);
 }
@@ -7403,10 +13329,10 @@ static void i2c_ub_work(struct work_struct *w)
 
 /*
  * The driver unbound while the device has stopped answering, a client's
- * transfer waiting: it times out, and the client's next transfer is sent
- * after the hold for the late reply and times out on its own wait, so the
- * adapter goes after two bounded waits. The next binding's transfers are
- * answered.
+ * transfer waiting: it times out, and the client's next transfer, the
+ * channel held for the late reply, fails -EBUSY within its own wait,
+ * nothing sent, so the adapter goes after two bounded waits. Once the
+ * late reply came, the next binding's transfers are answered.
  */
 static void obmf_test_i2c_unbind_silent(struct kunit *test)
 {
@@ -7438,16 +13364,98 @@ static void obmf_test_i2c_unbind_silent(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, test_wait(&x->done));
 	KUNIT_EXPECT_NULL(test, dev->driver);
 	KUNIT_EXPECT_EQ(test, x->ret[0], -ETIMEDOUT);
-	KUNIT_EXPECT_EQ(test, x->ret[1], -ETIMEDOUT);
-	KUNIT_EXPECT_GT(test, x->ms[1], OBMF_DEFAULT_TIMEOUT_MS);
-	KUNIT_EXPECT_LT(test, x->ms[1], 2 * OBMF_DEFAULT_TIMEOUT_MS + 300);
-	KUNIT_EXPECT_EQ(test, f->sends, sends + 2);
+	KUNIT_EXPECT_EQ(test, x->ret[1], -EBUSY);
+	KUNIT_EXPECT_GE(test, x->ms[1],
+			OBMF_DEFAULT_TIMEOUT_MS - jiffies_to_msecs(1));
+	KUNIT_EXPECT_LT(test, x->ms[1], OBMF_DEFAULT_TIMEOUT_MS + 300);
+	KUNIT_EXPECT_EQ(test, f->sends, sends + 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_HELD_REFUSED), 1);
 
 	WRITE_ONCE(f->silent_ch, 0);
+	fake_inject(f, CH_I2C, OBMF_HDR_RQRESP, (u8[]){ 0x01, 0x00 }, 2);
+	KUNIT_EXPECT_FALSE(test, ch->slot.held);
 	KUNIT_ASSERT_EQ(test, device_attach(dev), 1);
 	fake_push(f, &s);
 	KUNIT_EXPECT_EQ(test, i2c_read_byte(i2c_adapter(f), &data), 0);
 	KUNIT_EXPECT_EQ(test, data.byte, 0xa5);
+}
+
+/* Unplugs the fake from a work item at the recovery's first status read */
+static struct {
+	struct work_struct work;
+	struct obmf_fake *f;
+} i2c_unplug;
+
+static void i2c_unplug_work(struct work_struct *w)
+{
+	i2c_unplug.f->attached = false;
+	fake_unbind(i2c_unplug.f);
+}
+
+static void i2c_unplug_hook(struct obmf_fake *f, bool write, u32 addr, u8 val)
+{
+	i2c_dev_ch0(f, write, addr, val);
+	if (!write && READ_ONCE(i2c_dev.st_reads) == 1)
+		queue_work(f->callwq, &i2c_unplug.work);
+}
+
+/*
+ * The device unplugged while the recovery of a held bus waits for its
+ * result: the next status read ends it at once, nothing is written after,
+ * the recovery reports nothing, and the transfer keeps its errno
+ */
+static void obmf_test_i2c_held_unplug(struct kunit *test)
+{
+	struct obmf_fake *f = i2c_setup(test);
+	struct i2c_adapter *adap = i2c_adapter(f);
+	ktime_t t;
+	s64 ms;
+
+	i2c_unplug.f = f;
+	INIT_WORK(&i2c_unplug.work, i2c_unplug_work);
+	i2c_ev_start(test);
+	i2c_dev_reset(0, 0);
+	f->ch0_hook = i2c_unplug_hook;
+	t = ktime_get();
+	KUNIT_EXPECT_EQ(test,
+			i2c_held(f, adap, OBMF_STATUS_I2C_BUS_BUSY,
+				 I2C_ST_SDA_LOW, 0),
+			-EBUSY);
+	ms = ktime_ms_delta(ktime_get(), t);
+	/* i2c_del_adapter() in the unplug waits for this reference */
+	kunit_release_action(test, test_put_device, &adap->dev);
+	flush_work(&i2c_unplug.work);
+	KUNIT_EXPECT_LT(test, ms, 100);
+	KUNIT_EXPECT_EQ(test, i2c_dev.triggers, 1);
+	KUNIT_EXPECT_EQ(test, i2c_dev.ctl_writes, 2);
+	/* the unplug came while the polls waited, after the first */
+	KUNIT_EXPECT_GE(test, i2c_dev.st_reads, 1);
+	KUNIT_EXPECT_EQ(test, i2c_ev.n[OBMF_EV_I2C_RECOVERY_FAILED], 0);
+	KUNIT_EXPECT_EQ(test, i2c_ev.n[OBMF_EV_I2C_RECOVERY_NO_RESULT], 0);
+	KUNIT_EXPECT_NULL(test, f->core);
+	f->ch0_hook = NULL;
+}
+
+/*
+ * The recovery's failure line: the device's own result has no errno, a
+ * failed request names its errno
+ */
+static void obmf_test_i2c_recovery_lines(struct kunit *test)
+{
+	struct obmf_fake *f = i2c_setup(test);
+	struct device *dev = &chan(f, CH_I2C)->fdev->adev.dev;
+	struct test_log *log = test_log_case(test, dev);
+	const char *own = "bus recovery failed on the device";
+	const char *req = "bus recovery failed: -EBUSY";
+
+	obmf_report_log(dev, OBMF_EV_I2C_RECOVERY_FAILED, CH_I2C, 0, 0, NULL,
+			NULL);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, own), 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "failed: -"), 0);
+	obmf_report_log(dev, OBMF_EV_I2C_RECOVERY_FAILED, CH_I2C, -EBUSY, 0,
+			NULL, NULL);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, req), 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, own), 1);
 }
 
 /*
@@ -7511,6 +13519,20 @@ static struct kunit_case obmf_i2c_cases[] = {
 	KUNIT_CASE_SLOW(obmf_test_i2c_no_recovery),
 	KUNIT_CASE_SLOW(obmf_test_i2c_late_reply),
 	KUNIT_CASE(obmf_test_i2c_recover_none),
+	KUNIT_CASE(obmf_test_i2c_recover),
+	KUNIT_CASE_SLOW(obmf_test_i2c_recover_errors),
+	KUNIT_CASE(obmf_test_i2c_recover_gone),
+	KUNIT_CASE(obmf_test_i2c_auto_on),
+	KUNIT_CASE(obmf_test_i2c_auto_off),
+	KUNIT_CASE_SLOW(obmf_test_i2c_held_recover),
+	KUNIT_CASE(obmf_test_i2c_held_no_recover),
+	KUNIT_CASE(obmf_test_i2c_held_other),
+	KUNIT_CASE(obmf_test_i2c_held_read_fails),
+	KUNIT_CASE(obmf_test_i2c_held_each),
+	KUNIT_CASE(obmf_test_i2c_held_two),
+	KUNIT_CASE(obmf_test_i2c_held_gone),
+	KUNIT_CASE(obmf_test_i2c_held_unplug),
+	KUNIT_CASE(obmf_test_i2c_recovery_lines),
 	KUNIT_CASE(obmf_test_i2c_short_config),
 	KUNIT_CASE(obmf_test_i2c_speed),
 	KUNIT_CASE(obmf_test_i2c_xfer),
@@ -7582,7 +13604,7 @@ static struct obmf_fake *spi_fake_n(struct kunit *test,
 	h = f->mem + fake_ch_off(f, SPI_CH);
 	fake_spi_cfg(h + FAKE_CH_HDR_LEN, flags, devices, rd);
 	put_unaligned_le32(wr, h + FAKE_CH_HDR_LEN + 16);
-	put_unaligned_le16(rlimit, h + 0x19);
+	put_unaligned_le16(rlimit, h + FAKE_CH_MAX_RESP);
 	f->dflt = s;
 	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
 	return f;
@@ -7698,10 +13720,10 @@ static void obmf_test_spi_probe(struct kunit *test)
 		{ "TX_QUAD", 516, SPI_TX_QUAD, 1, 1000000, 1000000 },
 		{ "RX_OCTAL", 516, SPI_RX_OCTAL, 1, 1000000, 1000000 },
 		{ "16-bit words", 516, SPI_CFG_BPW16, 1, 1000000, 1000000 },
-		{ "limits 5", 9, 0, 1, 1000000, 1000000 },
+		{ "limits 5", FAKE_LIMIT_HDR + 5, 0, 1, 1000000, 1000000 },
 		{ "4 devices, 20 Hz", 516, 0, 4, 20, 20, true },
-		{ "limits 6, mode 3", 10, SPI_MODE_3, 1, 1000000, 1000000,
-		  true },
+		{ "limits 6, mode 3", FAKE_LIMIT_HDR + 6, SPI_MODE_3, 1,
+		  1000000, 1000000, true },
 		{ "8-bit words", 516, 8 << 18 | 8 << 24, 1, 1000000, 1000000,
 		  true },
 	};
@@ -7956,15 +13978,17 @@ static void obmf_test_spi_refused(struct kunit *test)
 }
 
 /*
- * A transfer is at most the request limit less 5, the response limit
- * less 3 (here 37, the lower: the limits count the header) and 1/20 of
- * the clock in bytes; the SPI core cuts a longer one with the chip
- * select held
+ * A transfer is at most the request payload limit less 5, the response
+ * payload limit less 3 (here 37, the lower, from payload limits of 60
+ * and 40: limits of 64 and 44 in the 1.0.0 layout, which count the
+ * 4-byte header, 60 and 40 in Errata 1) and 1/20 of the clock in bytes;
+ * the SPI core cuts a longer one with the chip select held
  */
 static void obmf_test_spi_limits(struct kunit *test)
 {
-	struct obmf_fake *f =
-		spi_fake_lim(test, NULL, 64, 44, 0, 1, 1000000, 1000000);
+	struct obmf_fake *f = spi_fake_lim(test, NULL, FAKE_LIMIT_HDR + 60,
+					   FAKE_LIMIT_HDR + 40, 0, 1, 1000000,
+					   1000000);
 	struct spi_device *spi = spi_client(f, 0, 0, 0);
 	struct spi_transfer t = {};
 	unsigned int mark;
@@ -8101,17 +14125,33 @@ static void obmf_test_spi_errors(struct kunit *test)
 	mark = f->nlog;
 	KUNIT_EXPECT_EQ(test, spi_sync_transfer(spi, t, 2), 0);
 	SPI_EXPECT_SENT(f, mark, 0, 0x62, 2, 0, 0, 0, 0x03, 0x00);
+
+	/* a read answered with two bytes after its data */
+	s.status = 0;
+	s.plen = 6;
+	memcpy(s.payload, "\x02\x00\x5a\xa5\xee\xef", 6);
+	fake_push(f, &s);
+	memset(buf, 0, sizeof(buf));
+	KUNIT_EXPECT_EQ(test, spi_sync_transfer(spi, &t[1], 1), 0);
+	KUNIT_EXPECT_EQ(test, buf[0], 0x5a);
+	KUNIT_EXPECT_EQ(test, buf[1], 0xa5);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, SPI_CH), OBMF_CH_PROTOCOL_ERRORS),
+			3);
 }
 
 /*
- * No answer: -ETIMEDOUT, and the release goes out after the core's hold
- * for the late answer
+ * No answer in time: -ETIMEDOUT, and the release goes out once the late
+ * answer ends the core's hold
  */
 static void obmf_test_spi_timeout(struct kunit *test)
 {
 	struct obmf_fake *f = spi_fake(test, 516, 0, 1, 1000000, 1000000);
 	struct spi_device *spi = spi_client(f, 0, 0, 0);
-	struct fake_step s = { .how = FAKE_NEVER, .channel = -1 };
+	struct fake_step s = {
+		.how = FAKE_WORK,
+		.delay_ms = OBMF_DEFAULT_TIMEOUT_MS + 300,
+		.channel = -1,
+	};
 	u8 buf[1] = { 0x05 };
 	struct spi_transfer t = { .tx_buf = buf, .rx_buf = buf, .len = 1 };
 	unsigned int mark;
@@ -8126,6 +14166,7 @@ static void obmf_test_spi_timeout(struct kunit *test)
 	SPI_EXPECT_SENT(f, mark, 0, 0x33, 1, 0, 1, 0, 0x05);
 	SPI_EXPECT_SENT(f, mark, 1, 0x12, 0, 0, 0, 0);
 	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, SPI_CH), OBMF_CH_TIMEOUTS), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, SPI_CH), OBMF_CH_RX_LATE), 1);
 }
 
 static int spi_one(struct spi_device *spi)
@@ -8176,14 +14217,17 @@ static void spi_queued_done(void *data)
 /*
  * Unbinding the driver while the device has stopped answering, with two
  * messages an in-kernel client queued: the one waiting for its answer
- * ends -ETIMEDOUT at its timeout, the release after it is sent after the
- * hold and fails on its own wait, with one line, and the next message,
- * whose client has gone, ends -ESHUTDOWN at once; the unbind ends inside
- * the SPI core's 5 s wait for an idle queue
+ * ends -ETIMEDOUT at its timeout, the release after it fails within its
+ * own wait, with one line: -EBUSY, not sent, as the channel is held for
+ * the answer the device owes, or, where the send itself timed out and
+ * left no hold, sent and failed on that send. The next message, whose
+ * client has gone, ends -ESHUTDOWN at once; the unbind ends inside the
+ * SPI core's 5 s wait for an idle queue.
  */
 static void spi_unbind_silent(struct kunit *test, struct obmf_fake *f)
 {
 	static const int want[2] = { -ETIMEDOUT, -ESHUTDOWN };
+	bool held = !READ_ONCE(f->send_sleep_ret);
 	struct spi_device *spi = spi_client(f, 0, 0, 0);
 	struct spi_controller *ctlr = spi_ctlr(f);
 	struct device *dev = &chan(f, SPI_CH)->fdev->adev.dev;
@@ -8233,8 +14277,9 @@ static void spi_unbind_silent(struct kunit *test, struct obmf_fake *f)
 		KUNIT_EXPECT_EQ(test, q[i].m.status, want[i]);
 	}
 	kfree(q);
-	KUNIT_EXPECT_EQ(test, spi_sends(f), n + 2);
-	SPI_EXPECT_SENT(f, mark, 1, 0x12, 0, 0, 0, 0);
+	KUNIT_EXPECT_EQ(test, spi_sends(f), n + (held ? 1 : 2));
+	if (!held)
+		SPI_EXPECT_SENT(f, mark, 1, 0x12, 0, 0, 0, 0);
 	KUNIT_EXPECT_FALSE(test, device_is_registered(&spi->dev));
 	KUNIT_EXPECT_EQ(test, test_log_wait(test, log, "not released", 1, 1000),
 			1);
@@ -8512,7 +14557,7 @@ static void spi_call_work(struct work_struct *w)
 
 /*
  * Unplug with a client bound and its transfer waiting: the transfer ends
- * -ENODEV at once, no release is sent, and the client is removed
+ * -ESHUTDOWN at once, no release is sent, and the client is removed
  */
 static void obmf_test_spi_unplug(struct kunit *test)
 {
@@ -8538,9 +14583,53 @@ static void obmf_test_spi_unplug(struct kunit *test)
 	fake_unbind(f);
 	KUNIT_ASSERT_TRUE(test, test_wait(&c->done));
 	flush_work(&c->work);
-	KUNIT_EXPECT_EQ(test, c->ret, -ENODEV);
+	KUNIT_EXPECT_EQ(test, c->ret, -ESHUTDOWN);
 	KUNIT_EXPECT_EQ(test, spi_sends(f), n + 1);
 	KUNIT_EXPECT_FALSE(test, device_is_registered(&spi->dev));
+}
+
+/*
+ * A transfer that finds the device gone (-ENODEV) or that the unplug ends
+ * (-ESHUTDOWN) sends no release; a release that gets either is not
+ * logged, and one the device refuses is
+ */
+static void obmf_test_spi_gone(struct kunit *test)
+{
+	static const int gone[] = { -ENODEV, -ESHUTDOWN };
+	struct obmf_fake *f = spi_fake(test, 516, 0, 2, 1000000, 1000000);
+	struct spi_device *spi = spi_client(f, 1, 0, 0);
+	struct fake_step busy = { .how = FAKE_INLINE,
+				  .channel = -1,
+				  .echo = true,
+				  .status = OBMF_STATUS_BUSY };
+	struct fake_step s = {};
+	struct test_log *log;
+	int i, n;
+
+	KUNIT_ASSERT_NOT_NULL(test, spi);
+	log = test_log_start(test, &spi->dev);
+	for (i = 0; i < ARRAY_SIZE(gone); i++) {
+		s.send_ret = gone[i];
+		fake_push(f, &s);
+		n = spi_sends(f);
+		KUNIT_EXPECT_EQ_MSG(test, spi_one(spi), gone[i], "errno %d",
+				    gone[i]);
+		KUNIT_EXPECT_EQ_MSG(test, spi_sends(f), n + 1, "errno %d",
+				    gone[i]);
+		fake_push(f, &busy);
+		fake_push(f, &s);
+		n = spi_sends(f);
+		KUNIT_EXPECT_EQ_MSG(test, spi_one(spi), -EBUSY, "errno %d",
+				    gone[i]);
+		KUNIT_EXPECT_EQ_MSG(test, spi_sends(f), n + 2, "errno %d",
+				    gone[i]);
+	}
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "not released"), 0);
+	fake_push(f, &busy);
+	fake_push(f, &busy);
+	KUNIT_EXPECT_EQ(test, spi_one(spi), -EBUSY);
+	KUNIT_EXPECT_EQ(test, test_log_wait(test, log, "not released", 1, 1000),
+			1);
 }
 
 /*
@@ -8565,6 +14654,142 @@ static void obmf_test_spi_suspend(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, pm->resume(dev), 0);
 	KUNIT_EXPECT_EQ(test, spi_one(spi), 0);
 	KUNIT_EXPECT_EQ(test, spi_sends(f), n + 1);
+}
+
+/*
+ * Calls the suspend callback with messages queued that keep the SPI core's
+ * queue busy past its 5 s wait: the suspend fails -EBUSY with the core's
+ * line, and, as the PM core does after a failed suspend, no resume
+ * follows. The controller is not left marked suspended. Returns the log.
+ */
+static struct test_log *spi_suspend_busy(struct kunit *test,
+					 struct obmf_fake *f)
+{
+	struct spi_controller *ctlr = spi_ctlr(f);
+	struct device *dev = &chan(f, SPI_CH)->fdev->adev.dev;
+	struct test_log *log;
+	ktime_t start;
+	s64 ms;
+
+	log = test_log_start(test, &ctlr->dev);
+	start = ktime_get();
+	KUNIT_EXPECT_EQ(test, dev->driver->pm->suspend(dev), -EBUSY);
+	ms = ktime_ms_delta(ktime_get(), start);
+	kunit_info(test, "suspend failed after %lld ms\n", ms);
+	KUNIT_EXPECT_GE(test, ms, 4900);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "queue stop failed"),
+			1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "queue restart failed"),
+			1);
+	KUNIT_EXPECT_FALSE(test, ctlr->flags & SPI_CONTROLLER_SUSPENDED);
+	return log;
+}
+
+/*
+ * A system suspend while the device answers each request only after its
+ * timeout, with two messages an in-kernel client queued, the first
+ * request out: each message takes its request's timeout, the core's hold
+ * until the late answer and the release's timeout, so the queue is still
+ * busy when the SPI core gives up. Both messages still go out and end
+ * -ETIMEDOUT; then the client is served, once the last late answer ends
+ * the hold. A later suspend, with the queue idle, succeeds and resumes
+ * as usual.
+ */
+static void obmf_test_spi_suspend_silent(struct kunit *test)
+{
+	struct obmf_fake *f = spi_fake(test, 516, 0, 1, 1000000, 1000000);
+	struct spi_device *spi = spi_client(f, 0, 0, 0);
+	struct device *dev = &chan(f, SPI_CH)->fdev->adev.dev;
+	struct fake_step s = {
+		.how = FAKE_WORK,
+		.delay_ms = OBMF_DEFAULT_TIMEOUT_MS + 800,
+		.channel = -1,
+	};
+	const struct dev_pm_ops *pm;
+	struct test_log *log;
+	struct spi_queued *q;
+	int i, n;
+
+	KUNIT_ASSERT_NOT_NULL(test, spi);
+	pm = dev->driver->pm;
+	if (!pm || !pm->suspend)
+		kunit_skip(test, "no system sleep");
+	/*
+	 * Not freed by KUnit: a case that stops while the SPI core still
+	 * holds a message leaks it rather than freeing it under the core
+	 */
+	q = kzalloc_objs(*q, 2, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, q);
+	for (i = 0; i < 4; i++)
+		fake_push(f, &s);
+	n = spi_sends(f);
+	for (i = 0; i < 2; i++) {
+		q[i].t.tx_buf = q[i].buf;
+		q[i].t.len = 1;
+		init_completion(&q[i].done);
+		spi_message_init_with_transfers(&q[i].m, &q[i].t, 1);
+		q[i].m.complete = spi_queued_done;
+		q[i].m.context = &q[i].done;
+		KUNIT_ASSERT_EQ(test, spi_async(spi, &q[i].m), 0);
+	}
+	spi_wait_out(f, n);
+
+	log = spi_suspend_busy(test, f);
+	for (i = 0; i < 2; i++) {
+		if (!wait_for_completion_timeout(&q[i].done, 10 * HZ))
+			KUNIT_FAIL_AND_ABORT(test, "message %d never ended", i);
+		KUNIT_EXPECT_EQ(test, q[i].m.status, -ETIMEDOUT);
+	}
+	kfree(q);
+	KUNIT_EXPECT_EQ(test, spi_sends(f), n + 4);
+	KUNIT_EXPECT_EQ(test, spi_one(spi), 0);
+	KUNIT_EXPECT_EQ(test, spi_sends(f), n + 5);
+
+	KUNIT_ASSERT_EQ(test, pm->suspend(dev), 0);
+	KUNIT_EXPECT_EQ(test, spi_one(spi), -ESHUTDOWN);
+	KUNIT_EXPECT_EQ(test, spi_sends(f), n + 5);
+	KUNIT_ASSERT_EQ(test, pm->resume(dev), 0);
+	KUNIT_EXPECT_EQ(test, spi_one(spi), 0);
+	KUNIT_EXPECT_EQ(test, spi_sends(f), n + 6);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "queue restart failed"),
+			1);
+}
+
+/*
+ * The same with a device that answers each request just inside its wait
+ * and SPI_SLOW_N messages queued: every message still goes out and
+ * succeeds, with no timeout, and the client is served after
+ */
+static void obmf_test_spi_suspend_slow(struct kunit *test)
+{
+	struct obmf_fake *f = spi_fake(test, 516, 0, 1, 1000000, 1000000);
+	struct spi_device *spi = spi_client(f, 0, 0, 0);
+	struct obmf_channel *ch = chan(f, SPI_CH);
+	const struct dev_pm_ops *pm;
+	struct spi_slow_msg *q;
+	long timeouts;
+	int i, n;
+
+	KUNIT_ASSERT_NOT_NULL(test, spi);
+	pm = ch->fdev->adev.dev.driver->pm;
+	if (!pm || !pm->suspend)
+		kunit_skip(test, "no system sleep");
+	timeouts = ch_cnt(ch, OBMF_CH_TIMEOUTS);
+	n = spi_sends(f);
+	spi_slow(f, true);
+	q = spi_slow_queue(test, spi, SPI_SLOW_N, 1);
+	spi_wait_out(f, n);
+
+	spi_suspend_busy(test, f);
+	spi_slow_wait(test, q, SPI_SLOW_N);
+	for (i = 0; i < SPI_SLOW_N; i++)
+		KUNIT_EXPECT_EQ_MSG(test, q[i].m.status, 0, "message %d", i);
+	kfree(q);
+	KUNIT_EXPECT_EQ(test, spi_sends(f), n + SPI_SLOW_N);
+	spi_slow(f, false);
+	KUNIT_EXPECT_EQ(test, spi_one(spi), 0);
+	KUNIT_EXPECT_EQ(test, spi_sends(f), n + SPI_SLOW_N + 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_TIMEOUTS), timeouts);
 }
 
 #if IS_ENABLED(CONFIG_SPI_OBMF_SPIDEV)
@@ -8677,7 +14902,10 @@ static struct kunit_case obmf_spi_cases[] = {
 	KUNIT_CASE_SLOW(obmf_test_spi_iface_unbind_slow),
 	KUNIT_CASE_SLOW(obmf_test_spi_client_removed),
 	KUNIT_CASE(obmf_test_spi_unplug),
+	KUNIT_CASE(obmf_test_spi_gone),
 	KUNIT_CASE(obmf_test_spi_suspend),
+	KUNIT_CASE_SLOW(obmf_test_spi_suspend_silent),
+	KUNIT_CASE_SLOW(obmf_test_spi_suspend_slow),
 #if IS_ENABLED(CONFIG_SPI_OBMF_SPIDEV)
 	KUNIT_CASE(obmf_test_spi_spidev),
 #endif
@@ -9144,6 +15372,39 @@ static void obmf_test_tty_full(struct kunit *test)
 }
 
 /*
+ * A device write before the channel table gets, once the table is
+ * published, the NACK of nothing taken (Table 23); sent again, it reaches
+ * the open port and is taken whole
+ */
+static void obmf_test_tty_early(struct kunit *test)
+{
+	static const u8 write[] = { 0x00, 0x04, 0x00, 'e', 'a', 'r', 'l' };
+	struct obmf_fake *f =
+		early_setup(test, tty_chans, ARRAY_SIZE(tty_chans));
+	struct serial_icounter_struct ic;
+	struct tty_k *k;
+	struct fake_rec *r;
+
+	tty_cfg(f, 1, TTY_HZ, 8, 1, 0);
+	fake_inject(f, 1, 0, write, sizeof(write));
+	KUNIT_ASSERT_EQ(test, early_bind(f), 0);
+	KUNIT_ASSERT_TRUE(test, tty_bound(f, 1));
+	flush_workqueue(f->core->wq);
+	KUNIT_ASSERT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), 1);
+	KUNIT_EXPECT_TRUE(test,
+			  tty_answer(last_answer(f, 1), FAKE_SERIAL_NACK, 0));
+	KUNIT_EXPECT_EQ(test,
+			ch_cnt(f->core->chans[1], OBMF_CH_DEFAULT_ANSWERS), 1);
+
+	k = tty_k_get(f, 1);
+	tty_k_open(test, k);
+	r = tty_write(f, 0, 4);
+	KUNIT_EXPECT_TRUE(test, tty_answer(r, 0, 4));
+	ic = tty_k_icount(test, k);
+	KUNIT_EXPECT_EQ(test, ic.rx, 4);
+}
+
+/*
  * With the port open and CLOCAL clear, carrier down is
  * acknowledged, counts dcd and hangs the tty up, which closes the port
  */
@@ -9401,6 +15662,31 @@ static void obmf_test_tty_break_timeout(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, k->tty->ops->break_ctl(k->tty, -1), -ETIMEDOUT);
 }
 
+/*
+ * A break that finds the device gone fails -ENODEV, one the unplug ends
+ * -ESHUTDOWN; neither is sent again
+ */
+static void obmf_test_tty_break_gone(struct kunit *test)
+{
+	static const int gone[] = { -ENODEV, -ESHUTDOWN };
+	struct obmf_fake *f = tty_setup(test);
+	struct tty_k *k = tty_k_get(f, 1);
+	struct fake_step s = {};
+	unsigned int sends;
+	int i;
+
+	tty_k_open(test, k);
+	for (i = 0; i < ARRAY_SIZE(gone); i++) {
+		s.send_ret = gone[i];
+		fake_push(f, &s);
+		sends = READ_ONCE(f->sends);
+		KUNIT_EXPECT_EQ_MSG(test, k->tty->ops->break_ctl(k->tty, -1),
+				    gone[i], "errno %d", gone[i]);
+		KUNIT_EXPECT_EQ_MSG(test, READ_ONCE(f->sends), sends + 1,
+				    "errno %d", gone[i]);
+	}
+}
+
 #define TTY_SLOW_HZ 300
 /*
  * Characters at TTY_SLOW_HZ whose time on the wire, twice over, fits the
@@ -9562,16 +15848,26 @@ static void obmf_test_tty_node(struct kunit *test)
 	}
 }
 
-/* Characters in one request on tty_tx_chans' channel */
+/*
+ * Characters in one request on tty_tx_chans' channel: its request limit
+ * of 23 less the serial head of 3 (5.5, Tables 22 and 23) and, in the
+ * 1.0.0 layout, the 4-byte message header its limits count
+ */
+#if IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0)
 #define TTY_TX_MAX 16
+#else
+#define TTY_TX_MAX 20
+#endif
 #define TTY_TX_LEN 40
 /* The serial driver's transmit FIFO */
 #define TTY_FIFO 4096
 
-/* Channel 1: serial at 115200 8N1, TTY_TX_MAX characters a request */
+/*
+ * Channel 1: serial at 115200 8N1, a request limit of 23 in both layouts:
+ * TTY_TX_MAX characters a request, 16 in the 1.0.0 layout, 20 in Errata 1
+ */
 static const struct test_chan tty_tx_chans[] = {
-	{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "uart",
-	  OBMF_HDR_LEN + 3 + TTY_TX_MAX, 0, TTY_CFG_LEN },
+	{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "uart", 23, 0, TTY_CFG_LEN },
 };
 
 /* The channels at most after the serial one, of a type no driver takes */
@@ -9653,12 +15949,23 @@ static void tty_tx_check(struct kunit *test, struct fake_rec *r, const u8 *src,
  */
 static void obmf_test_tty_tx(struct kunit *test)
 {
-	static const struct {
+	struct tty_tx_req {
 		u16 off, n;
-	} want[] = {
-		{ 0, TTY_TX_MAX },  { 0, TTY_TX_MAX },	{ 0, TTY_TX_MAX },
-		{ 16, TTY_TX_MAX }, { 21, TTY_TX_MAX }, { 37, 3 },
 	};
+	/*
+	 * Two NACKs, then accepted; 5 accepted, then the rest, in 16 a
+	 * request in the 1.0.0 layout and 20 in Errata 1
+	 */
+	static const struct tty_tx_req want_100[] = {
+		{ 0, 16 },  { 0, 16 },	{ 0, 16 },
+		{ 16, 16 }, { 21, 16 }, { 37, 3 },
+	};
+	static const struct tty_tx_req want_e1[] = {
+		{ 0, 20 }, { 0, 20 }, { 0, 20 }, { 20, 20 }, { 25, 15 },
+	};
+	const bool v100 = IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+	const struct tty_tx_req *want = v100 ? want_100 : want_e1;
+	const int nwant = v100 ? ARRAY_SIZE(want_100) : ARRAY_SIZE(want_e1);
 	struct fake_step ack = {
 		.how = FAKE_INLINE,
 		.channel = -1,
@@ -9687,12 +15994,11 @@ static void obmf_test_tty_tx(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, TTY_TX_LEN),
 			TTY_TX_LEN);
 	tty_tx_wait(test, k, TTY_TX_LEN);
-	while ((i = fake_find(f, i + 1, FAKE_SEND, 1, 0)) >= 0 &&
-	       n < ARRAY_SIZE(want)) {
+	while ((i = fake_find(f, i + 1, FAKE_SEND, 1, 0)) >= 0 && n < nwant) {
 		tty_tx_check(test, &f->log[i], buf + want[n].off, want[n].n, n);
 		n++;
 	}
-	KUNIT_EXPECT_EQ(test, n, ARRAY_SIZE(want));
+	KUNIT_EXPECT_EQ(test, n, nwant);
 	KUNIT_EXPECT_LT(test, i, 0);
 
 	s = ack;
@@ -9735,6 +16041,50 @@ static void obmf_test_tty_tx(struct kunit *test)
 	tty_tx_wait(test, k, TTY_TX_LEN + 8);
 	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, 8);
 	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).stalls, 0);
+}
+
+/*
+ * Tables 22 and 23, longer messages: an answer with a byte after its
+ * fields completes the write, and a device write with two bytes after its
+ * Character Count delivers that count; neither is an error
+ */
+static void obmf_test_tty_longer(struct kunit *test)
+{
+	static const u8 w[] = { 0, 2, 0, 'o', 'k', 'x', 'y' };
+	static const u8 tx[] = { 'a', 'b', 'c', 'd' };
+	struct fake_step ack = {
+		.how = FAKE_INLINE,
+		.channel = -1,
+		.plen = 4,
+		.payload = { 0, 0, 0, 0xee },
+	};
+	struct obmf_fake *f;
+	struct fake_rec *r;
+	struct tty_k *k;
+	int answers, ret;
+	u8 c[4], fl[4];
+
+	k = tty_tx_setup(test, &f);
+	scoped_guard(spinlock_irqsave, &f->lock)
+		f->dflt = ack;
+	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, tx, 4), 4);
+	tty_tx_wait(test, k, 4);
+	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_PROTOCOL_ERRORS), 0);
+
+	tty_buffer_lock_exclusive(k->tty->port);
+	ret = kunit_add_action_or_reset(test, tty_buf_unlock, k->tty->port);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	answers = fake_count(f, FAKE_SEND, 1, 1);
+	fake_inject(f, 1, 0, w, sizeof(w));
+	flush_workqueue(f->core->wq);
+	KUNIT_ASSERT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), answers + 1);
+	r = last_answer(f, 1);
+	KUNIT_EXPECT_TRUE(test, tty_answer(r, 0, 2));
+	KUNIT_EXPECT_EQ(test, tty_k_icount(test, k).rx, 2);
+	KUNIT_ASSERT_EQ(test, tty_held(k->tty->port, c, fl, sizeof(c)), 2);
+	KUNIT_EXPECT_MEMEQ(test, c, "ok", 2);
+	kunit_release_action(test, tty_buf_unlock, k->tty->port);
 }
 
 /*
@@ -9977,12 +16327,17 @@ static void obmf_test_tty_nack_bound(struct kunit *test)
 static void obmf_test_tty_nack_long(struct kunit *test)
 {
 	unsigned int sends, tries;
+	/*
+	 * the requests it takes: 16, 16 and 8 in the 1.0.0 layout, 20 and 20
+	 * in Errata 1
+	 */
+	const int r = DIV_ROUND_UP(TTY_TX_LEN, TTY_TX_MAX);
 	struct fake_rec *rec[8];
 	u8 buf[TTY_TX_LEN];
 	struct obmf_fake *f;
 	struct tty_k *k;
 	struct test_log *log;
-	int i, n;
+	int i, j, n;
 	s64 ms;
 	ktime_t t;
 
@@ -10018,27 +16373,29 @@ static void obmf_test_tty_nack_long(struct kunit *test)
 	while ((i = fake_find(f, i + 1, FAKE_SEND, 1, 0)) >= 0 &&
 	       n < ARRAY_SIZE(rec))
 		rec[n++] = &f->log[i];
-	KUNIT_ASSERT_GE(test, n, 3);
+	KUNIT_ASSERT_GE(test, n, r);
 	KUNIT_EXPECT_LT(test, i, 0);
-	for (i = 0; i < n - 2; i++)
+	for (i = 0; i <= n - r; i++)
 		tty_tx_check(test, rec[i], buf, TTY_TX_MAX, i);
-	tty_tx_check(test, rec[n - 2], buf + TTY_TX_MAX, TTY_TX_MAX, n - 2);
-	tty_tx_check(test, rec[n - 1], buf + 2 * TTY_TX_MAX,
-		     TTY_TX_LEN - 2 * TTY_TX_MAX, n - 1);
+	/* then each later request once */
+	for (j = 1; j < r; j++)
+		tty_tx_check(test, rec[n - r + j], buf + j * TTY_TX_MAX,
+			     min(TTY_TX_MAX, TTY_TX_LEN - j * TTY_TX_MAX),
+			     n - r + j);
 	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, 0);
 	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).stalls, 0);
 	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "transmit stalled"), 0);
 }
 
 /*
- * Characters whose request times out stay in the FIFO and are
- * sent again: after two requests the device does not answer, which
- * double the wait twice, and after more than TTY_OLD_TRIES answered with
- * the line timeout status, which keep it. After a reopen, which ends
- * that longer wait, an answer that comes after the timeout is counted
- * late and dropped, and the next try waits for it: the device gets those
- * characters twice, they count in tx once. Nothing is logged or counted
- * as dropped.
+ * Characters whose request gets no answer in time are not sent again:
+ * they stay in the FIFO and the next tries wait for the answer the
+ * device owes, which says how many it took. A late answer that accepts
+ * all four takes them with one request; a late NACK with count 1 takes
+ * one, and the three left go in the next request. Every request waits
+ * as long as the first, after a request with no answer too; answers
+ * with the line timeout status have their characters sent again.
+ * Nothing is counted as dropped.
  */
 static void obmf_test_tty_timeout(struct kunit *test)
 {
@@ -10054,43 +16411,6 @@ static void obmf_test_tty_timeout(struct kunit *test)
 	for (i = 0; i < sizeof(buf); i++)
 		buf[i] = 'a' + i;
 	tty_dflt(f, &tty_ack);
-	s.how = FAKE_NEVER;
-	fake_push(f, &s);
-	fake_push(f, &s);
-	to = ch_cnt(chan(f, 1), OBMF_CH_TIMEOUTS);
-	sends = READ_ONCE(f->sends);
-	i = fake_nlog(f) - 1;
-	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
-	tty_tx_wait_ms(test, k, 4, 6 * OBMF_DEFAULT_TIMEOUT_MS);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 3);
-	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_TIMEOUTS), to + 2);
-	n = tty_tx_same(test, f, i, buf, 4);
-	KUNIT_EXPECT_EQ(test, n, 3);
-
-	s = tty_ack;
-	s.status = OBMF_STATUS_SERIAL_LINE_TIMEOUT;
-	s.plen = 0;
-	tty_dflt(f, &s);
-	sends = READ_ONCE(f->sends);
-	i = fake_nlog(f) - 1;
-	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf + 4, 4), 4);
-	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + TTY_OLD_TRIES + 1));
-	KUNIT_EXPECT_EQ(test, tty_k_icount(test, k).tx, 4);
-	KUNIT_EXPECT_EQ(test, k->tty->ops->chars_in_buffer(k->tty), 4);
-	tty_dflt(f, &tty_ack);
-	tty_tx_wait(test, k, 8);
-	n = tty_tx_same(test, f, i, buf + 4, 4);
-	KUNIT_EXPECT_GT(test, n, TTY_OLD_TRIES + 1);
-	KUNIT_ASSERT_LT(test, fake_nlog(f), FAKE_LOG_LEN);
-	last = -1;
-	while ((i = fake_find(f, i + 1, FAKE_SEND, 1, 0)) >= 0)
-		last = i;
-	KUNIT_ASSERT_GE(test, last, 0);
-	KUNIT_EXPECT_EQ(test, f->log[last].timeout_ms,
-			4 * OBMF_DEFAULT_TIMEOUT_MS + TTY_WIRE4_MS);
-
-	tty_k_reopen(test, k);
-	s = tty_ack;
 	s.how = FAKE_WORK;
 	s.delay_ms = OBMF_DEFAULT_TIMEOUT_MS + 300;
 	fake_push(f, &s);
@@ -10098,13 +16418,55 @@ static void obmf_test_tty_timeout(struct kunit *test)
 	late = ch_cnt(chan(f, 1), OBMF_CH_RX_LATE);
 	sends = READ_ONCE(f->sends);
 	i = fake_nlog(f) - 1;
-	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf + 8, 4), 4);
-	tty_tx_wait_ms(test, k, 12, 2 * s.delay_ms);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 2);
+	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
+	tty_tx_wait_ms(test, k, 4, 2 * s.delay_ms);
+	msleep(50);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 1);
 	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_TIMEOUTS), to + 1);
 	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RX_LATE), late + 1);
+	KUNIT_EXPECT_EQ(test, tty_tx_same(test, f, i, buf, 4), 1);
+
+	s.delay_ms = 2 * OBMF_DEFAULT_TIMEOUT_MS + 300;
+	s.payload[0] = FAKE_SERIAL_NACK;
+	s.payload[1] = 1;
+	fake_push(f, &s);
+	sends = READ_ONCE(f->sends);
+	i = fake_nlog(f) - 1;
+	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf + 4, 4), 4);
+	tty_tx_wait_ms(test, k, 8, 2 * s.delay_ms);
+	msleep(50);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 2);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_TIMEOUTS), to + 2);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RX_LATE), late + 2);
+	i = fake_find(f, i + 1, FAKE_SEND, 1, 0);
+	KUNIT_ASSERT_GE(test, i, 0);
+	tty_tx_check(test, &f->log[i], buf + 4, 4, 0);
+	KUNIT_EXPECT_EQ(test, f->log[i].timeout_ms,
+			OBMF_DEFAULT_TIMEOUT_MS + TTY_WIRE4_MS);
+	KUNIT_EXPECT_EQ(test, tty_tx_same(test, f, i, buf + 5, 3), 1);
+
+	s = tty_ack;
+	s.status = OBMF_STATUS_SERIAL_LINE_TIMEOUT;
+	s.plen = 0;
+	tty_dflt(f, &s);
+	sends = READ_ONCE(f->sends);
+	i = fake_nlog(f) - 1;
+	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf + 8, 4), 4);
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + TTY_OLD_TRIES + 1));
+	KUNIT_EXPECT_EQ(test, tty_k_icount(test, k).tx, 8);
+	KUNIT_EXPECT_EQ(test, k->tty->ops->chars_in_buffer(k->tty), 4);
+	tty_dflt(f, &tty_ack);
+	tty_tx_wait(test, k, 12);
 	n = tty_tx_same(test, f, i, buf + 8, 4);
-	KUNIT_EXPECT_EQ(test, n, 2);
+	KUNIT_EXPECT_GT(test, n, TTY_OLD_TRIES + 1);
+	KUNIT_ASSERT_LT(test, fake_nlog(f), FAKE_LOG_LEN);
+	last = -1;
+	while ((i = fake_find(f, i + 1, FAKE_SEND, 1, 0)) >= 0)
+		last = i;
+	KUNIT_ASSERT_GE(test, last, 0);
+	KUNIT_EXPECT_EQ(test, f->log[last].timeout_ms,
+			OBMF_DEFAULT_TIMEOUT_MS + TTY_WIRE4_MS);
+
 	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, 0);
 }
 
@@ -10143,6 +16505,50 @@ static void obmf_test_tty_drop_report(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, 4);
 	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_TX_DROPPED), ev + 1);
 	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "dropped"), 1);
+}
+
+static long tty_k_dropped(struct tty_k *k)
+{
+	return tty_k_cnt(k).dropped;
+}
+
+/*
+ * Characters whose request finds the device gone (-ENODEV) or that the
+ * unplug ends (-ESHUTDOWN) are dropped, counted in tx_dropped only: no
+ * event and no line; the next write goes out
+ */
+static void obmf_test_tty_drop_gone(struct kunit *test)
+{
+	static const u8 buf[] = "abcdefgh";
+	static const int gone[] = { -ENODEV, -ESHUTDOWN };
+	struct fake_step s = {};
+	struct test_log *log;
+	struct obmf_fake *f;
+	struct tty_k *k;
+	long ev, n;
+	int i, ret;
+
+	k = tty_tx_setup(test, &f);
+	log = tty_log_start(f);
+	tty_dflt(f, &tty_ack);
+	ev = ev_cnt(f->core, OBMF_EV_TX_DROPPED);
+	for (i = 0; i < ARRAY_SIZE(gone); i++) {
+		s.send_ret = gone[i];
+		fake_push(f, &s);
+		KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
+		/* The drop first: the next write must be a request of its own */
+		ret = read_poll_timeout(tty_k_dropped, n, n == 4 * (i + 1),
+					20000, 2000000, false, k);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_ASSERT_EQ(test, k->tty->ops->chars_in_buffer(k->tty), 0);
+		KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf + 4, 4),
+				4);
+		tty_tx_wait(test, k, 4 * (i + 1));
+		KUNIT_EXPECT_EQ_MSG(test, tty_k_cnt(k).dropped, 4 * (i + 1),
+				    "errno %d", gone[i]);
+	}
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_TX_DROPPED), ev);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "dropped"), 0);
 }
 
 /*
@@ -10368,13 +16774,15 @@ static void obmf_test_tty_refused_stop(struct kunit *test)
 }
 
 /*
- * A close while a request is in flight. Once it is answered,
+ * A close while a request is in flight. Once it is answered in time,
  * one line counts every character the close discarded that the device
- * did not take, those in the request too: all of them when the device
- * does not answer, all but 2 when it accepts 2 of the request; they
- * count as dropped. After a reopen, the next answer logs and counts
- * nothing. A hangup while a request is in flight logs and counts
- * nothing.
+ * did not take, those in the request too: all but 2 when it accepts 2
+ * of the request; they count as dropped. When it times out instead, the
+ * request's characters are forgotten, counted as dropped with no line,
+ * and the line counts the rest; the late answer then counts nothing.
+ * After a reopen, the next answer logs and counts nothing. A hangup
+ * while a request is in flight that times out logs nothing and counts
+ * only the request's characters, forgotten.
  */
 static void obmf_test_tty_close_try(struct kunit *test)
 {
@@ -10392,14 +16800,12 @@ static void obmf_test_tty_close_try(struct kunit *test)
 		k = tty_tx_setup(test, &f);
 		log = tty_log_start(f);
 		tty_dflt(f, &tty_ack);
+		s = r < 2 ? tty_nack : tty_ack;
+		s.how = FAKE_WORK;
+		s.delay_ms = OBMF_DEFAULT_TIMEOUT_MS + 300;
 		if (r == 1) {
-			s = tty_nack;
-			s.how = FAKE_WORK;
 			s.delay_ms = 500;
 			s.payload[1] = 2;
-		} else {
-			s = tty_ack;
-			s.how = FAKE_NEVER;
 		}
 		fake_push(f, &s);
 		sends = READ_ONCE(f->sends);
@@ -10417,7 +16823,7 @@ static void obmf_test_tty_close_try(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, tty_port_initialized(k->tty->port));
 		KUNIT_EXPECT_EQ(test, test_log_lines(test, log, closed), 0);
 		snprintf(want, sizeof(want), ": %d %s",
-			 r ? TTY_TX_LEN - 2 : TTY_TX_LEN, closed);
+			 r ? TTY_TX_LEN - 2 : TTY_TX_LEN - TTY_TX_MAX, closed);
 		KUNIT_EXPECT_EQ_MSG(test,
 				    test_log_wait(test, log, want, 1,
 						  2 * OBMF_DEFAULT_TIMEOUT_MS),
@@ -10439,10 +16845,10 @@ static void obmf_test_tty_close_try(struct kunit *test)
 	/* The last round hangs up instead */
 	tty_vhangup(k->tty);
 	k->open = false;
-	msleep(OBMF_DEFAULT_TIMEOUT_MS + 300);
+	msleep(OBMF_DEFAULT_TIMEOUT_MS + 600);
 	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, closed), 0);
 	KUNIT_EXPECT_EQ(test, k->tty->ops->chars_in_buffer(k->tty), 0);
-	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, 0);
+	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, TTY_TX_MAX);
 }
 
 /*
@@ -10451,8 +16857,8 @@ static void obmf_test_tty_close_try(struct kunit *test)
  * many wait, and none after while the refusal goes on, also when its
  * reason changes; none for a shorter refusal. Once the device takes
  * them, the next stall gets its own warning: busy, then a timeout
- * status, then no answer, for which it comes with the first timeout
- * after TTY_STALL_MS, later as each timeout doubles the next wait. Each
+ * status, then no answer, for which it comes with the first wait for the
+ * owed answer that ends after TTY_STALL_MS. Each
  * warning counts one stall; nothing counts as dropped. The same text
  * logged by another device is not counted.
  */
@@ -10516,10 +16922,15 @@ static void obmf_test_tty_stall(struct kunit *test)
 	s.how = FAKE_NEVER;
 	tty_dflt(f, &s);
 	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
-	/* Tries end 1, 4 and 9 s after the write: waits of 1, 2 and 4 s */
+	/*
+	 * The request times out 1 s after the write, then the short waits
+	 * for its answer: the warning comes about 6 s after the write
+	 */
 	wait = TTY_STALL_MS + 6 * OBMF_DEFAULT_TIMEOUT_MS;
 	KUNIT_EXPECT_EQ(test, test_log_wait(test, log, quiet, 1, wait), 1);
 	tty_dflt(f, &tty_ack);
+	/* The late answer accepts them; nothing is sent again */
+	fake_inject(f, 1, OBMF_HDR_RQRESP, (u8[]){ 0, 0, 0 }, 3);
 	tty_tx_wait_ms(test, k, 16, 3 * OBMF_DEFAULT_TIMEOUT_MS);
 	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "transmit stalled"), 4);
 	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).stalls, 4);
@@ -10708,11 +17119,401 @@ static void obmf_test_tty_unbind_backoff(struct kunit *test)
 }
 
 /*
- * No request carries a tag. The first try of "abcd" is
- * answered after its timeout; the second try waits for that answer,
- * which is counted late and dropped, and takes its own. The device NACKs
- * the first try of "efgh" in time, and it is sent again. Each block
- * counts in tx once and nothing is lost.
+ * The driver unbound while the device has stopped answering and a write
+ * waits for its answer on the open port: the try got no answer, and the
+ * characters are not sent again. The unbind hangs the tty up at once and
+ * returns without waiting out the owed answer. The hangup forgets the
+ * characters: they count as dropped, none in tx, with no line. Nothing
+ * is sent after, the core stays live and the next binding gets its port.
+ */
+static void obmf_test_tty_unbind_silent(struct kunit *test)
+{
+	static const u8 buf[] = "abcd";
+	unsigned int sends, n0;
+	struct test_log *log;
+	struct obmf_fake *f;
+	struct device *dev;
+	struct tty_k *k;
+	ktime_t start;
+	long to;
+	int first;
+
+	k = tty_tx_setup(test, &f);
+	log = tty_log_start(f);
+	dev = &chan(f, 1)->fdev->adev.dev;
+	tty_dflt(f, &tty_ack);
+	WRITE_ONCE(f->silent_ch, 1);
+	n0 = fake_nlog(f);
+	sends = READ_ONCE(f->sends);
+	to = ch_cnt(chan(f, 1), OBMF_CH_TIMEOUTS);
+	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + 1));
+	first = fake_find(f, n0, FAKE_SEND, 1, 0);
+	KUNIT_ASSERT_GE(test, first, 0);
+	tty_tx_check(test, &f->log[first], buf, 4, 0);
+	msleep(f->log[first].timeout_ms + 300);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_TIMEOUTS), to + 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 1);
+	KUNIT_EXPECT_EQ(test, k->tty->ops->chars_in_buffer(k->tty), 4);
+
+	/* The unbind forgets them: it does not wait out the owed answer */
+	start = ktime_get();
+	device_release_driver(dev);
+	KUNIT_EXPECT_NULL(test, dev->driver);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), start),
+			OBMF_DEFAULT_TIMEOUT_MS / 2);
+	KUNIT_EXPECT_TRUE(test, test_bit(TTY_HUPPED, &k->tty->flags));
+	KUNIT_EXPECT_FALSE(test, tty_port_initialized(k->tty->port));
+	KUNIT_EXPECT_EQ(test, k->tty->ops->chars_in_buffer(k->tty), 0);
+	KUNIT_EXPECT_EQ(test, tty_k_icount(test, k).tx, 0);
+	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, 4);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "dropped"), 0);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+	sends = READ_ONCE(f->sends);
+	msleep(10 * TTY_RETRY_MS);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends);
+	KUNIT_EXPECT_LT(test, fake_find(f, first + 1, FAKE_SEND, 1, 0), 0);
+	k->open = false;
+	tty_k_close(k);
+
+	WRITE_ONCE(f->silent_ch, 0);
+	KUNIT_ASSERT_EQ(test, device_attach(dev), 1);
+	KUNIT_EXPECT_TRUE(test, tty_bound(f, 1));
+}
+
+/*
+ * A write whose answer is owed across a system sleep: nothing is sent
+ * while suspended or after the resume; the late answer, after the
+ * resume, takes the characters
+ */
+static void obmf_test_tty_owed_sleep(struct kunit *test)
+{
+	static const u8 buf[] = "abcd";
+	struct fake_step s = tty_ack;
+	const struct dev_pm_ops *pm;
+	struct obmf_fake *f;
+	unsigned int sends;
+	struct device *dev;
+	struct tty_k *k;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP))
+		kunit_skip(test, "needs CONFIG_PM_SLEEP");
+	k = tty_tx_setup(test, &f);
+	dev = &chan(f, 1)->fdev->adev.dev;
+	pm = dev->driver->pm;
+	KUNIT_ASSERT_NOT_NULL(test, pm);
+	tty_dflt(f, &tty_ack);
+	s.how = FAKE_NEVER;
+	fake_push(f, &s);
+	sends = READ_ONCE(f->sends);
+	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + 1));
+	msleep(OBMF_DEFAULT_TIMEOUT_MS + 300);
+	KUNIT_ASSERT_EQ(test, pm->suspend(dev), 0);
+	KUNIT_ASSERT_EQ(test, obmf_core_quiesce(f->core), 0);
+	msleep(100);
+	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
+	KUNIT_ASSERT_EQ(test, pm->resume(dev), 0);
+	msleep(100);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 1);
+	KUNIT_EXPECT_EQ(test, k->tty->ops->chars_in_buffer(k->tty), 4);
+	fake_inject(f, 1, OBMF_HDR_RQRESP, (u8[]){ 0, 0, 0 }, 3);
+	tty_tx_wait(test, k, 4);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 1);
+	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, 0);
+}
+
+/*
+ * The transfer of a write times out: the core holds nothing, no answer
+ * is owed, so the characters are sent again and answered
+ */
+static void obmf_test_tty_send_timeout(struct kunit *test)
+{
+	static const u8 buf[] = "abcd";
+	struct obmf_fake *f;
+	unsigned int sends;
+	struct tty_k *k;
+	int i;
+
+	k = tty_tx_setup(test, &f);
+	tty_dflt(f, &tty_ack);
+	fake_push(f, &(struct fake_step){ .send_ret = -ETIMEDOUT });
+	sends = READ_ONCE(f->sends);
+	i = fake_nlog(f) - 1;
+	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
+	tty_tx_wait(test, k, 4);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(chan(f, 1)->slot.held));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 2);
+	KUNIT_EXPECT_EQ(test, tty_tx_same(test, f, i, buf, 4), 2);
+	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, 0);
+}
+
+/*
+ * A late answer that accepts more characters than were sent is a
+ * protocol error: the characters are dropped and reported, not sent
+ * again. Expected: "dropped 4 bytes: -EPROTO".
+ */
+static void obmf_test_tty_owed_bad(struct kunit *test)
+{
+	static const char text[] = "dropped 4 bytes: -EPROTO";
+	static const u8 buf[] = "abcd";
+	struct fake_step s = tty_ack;
+	struct test_log *log;
+	struct obmf_fake *f;
+	unsigned int sends;
+	struct tty_k *k;
+
+	k = tty_tx_setup(test, &f);
+	log = tty_log_start(f);
+	tty_dflt(f, &tty_ack);
+	s.how = FAKE_WORK;
+	s.delay_ms = OBMF_DEFAULT_TIMEOUT_MS + 300;
+	s.payload[1] = 9;
+	fake_push(f, &s);
+	sends = READ_ONCE(f->sends);
+	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
+	KUNIT_EXPECT_EQ(test, test_log_wait(test, log, text, 1, 3000), 1);
+	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, 4);
+	KUNIT_EXPECT_EQ(test, tty_k_icount(test, k).tx, 0);
+	KUNIT_EXPECT_EQ(test, k->tty->ops->chars_in_buffer(k->tty), 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 1);
+}
+
+/*
+ * After a close that forgot a write owed by a device that never answers,
+ * the transmit work stops: it no longer holds the channel's slot, nothing
+ * is sent, and the core's hold stays until a late answer or an edge.
+ * Either forget gives this, the close's own or the transmit work's after
+ * a discard during its wait; the case fails only when both are gone.
+ */
+static void obmf_test_tty_forget_silent(struct kunit *test)
+{
+	static const u8 buf[] = "abcd";
+	struct fake_step s = tty_ack;
+	struct obmf_fake *f;
+	unsigned int sends;
+	struct tty_k *k;
+	int i, locked = 0;
+
+	k = tty_tx_setup(test, &f);
+	tty_dflt(f, &tty_ack);
+	s.how = FAKE_NEVER;
+	fake_push(f, &s);
+	sends = READ_ONCE(f->sends);
+	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + 1));
+	msleep(OBMF_DEFAULT_TIMEOUT_MS + 300);
+	k->tty->port->closing_wait = msecs_to_jiffies(100);
+	tty_lock(k->tty);
+	k->tty->ops->close(k->tty, NULL);
+	k->open = false;
+	tty_unlock(k->tty);
+	msleep(300);
+	for (i = 0; i < 50; i++) {
+		locked += mutex_is_locked(&chan(f, 1)->slot.lock);
+		msleep(20);
+	}
+	KUNIT_EXPECT_EQ(test, locked, 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 1);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(chan(f, 1)->slot.held));
+	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, 4);
+}
+
+/*
+ * A late answer too long for the channel's slot: the core reports a bad
+ * response when the owed answer is collected, and the serial driver
+ * drops the characters, reported. Expected: "dropped 4 bytes: -EPROTO".
+ */
+static void obmf_test_tty_owed_long(struct kunit *test)
+{
+	static const u8 buf[] = "abcd";
+	struct fake_step s = tty_ack;
+	struct test_log *log;
+	struct obmf_fake *f;
+	unsigned int sends;
+	struct tty_k *k;
+	u8 big[64] = {};
+	size_t n;
+	long bad;
+
+	k = tty_tx_setup(test, &f);
+	log = tty_log_start(f);
+	tty_dflt(f, &tty_ack);
+	s.how = FAKE_NEVER;
+	fake_push(f, &s);
+	sends = READ_ONCE(f->sends);
+	bad = ev_cnt(f->core, OBMF_EV_BAD_RESPONSE);
+	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + 1));
+	msleep(OBMF_DEFAULT_TIMEOUT_MS + 300);
+	n = chan(f, 1)->slot.cap + 1;
+	KUNIT_ASSERT_LE(test, n, sizeof(big));
+	fake_inject(f, 1, OBMF_HDR_RQRESP, big, n);
+	KUNIT_EXPECT_EQ(test,
+			test_log_wait(test, log, "dropped 4 bytes: -EPROTO", 1,
+				      1000),
+			1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_BAD_RESPONSE), bad + 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 1);
+}
+
+enum { TTY_OWED_CLOSE, TTY_OWED_HANGUP, TTY_OWED_FLUSH };
+
+/*
+ * TTY_TX_LEN characters written to a device that does not answer: the
+ * first TTY_TX_MAX go out and their answer is owed. A close (after
+ * closing_wait), a hangup or a flush then forgets them, as a USB serial
+ * driver kills a write in flight: counted as dropped, with no line,
+ * never sent again; a close also drops and logs the rest, as always.
+ * Nothing is sent after; the device's late answer ends the core's hold
+ * and counts nothing. After the flush, the port's next write goes out
+ * and is answered.
+ */
+static void tty_owed_forgotten(struct kunit *test, int how)
+{
+	static const char closed[] = "characters not sent at close";
+	struct fake_step s = tty_ack;
+	u8 buf[TTY_TX_LEN];
+	struct obmf_fake *f;
+	struct test_log *log;
+	unsigned int sends;
+	struct tty_k *k;
+	char want[48];
+
+	memset(buf, 'x', sizeof(buf));
+	k = tty_tx_setup(test, &f);
+	log = tty_log_start(f);
+	tty_dflt(f, &tty_ack);
+	s.how = FAKE_NEVER;
+	fake_push(f, &s);
+	sends = READ_ONCE(f->sends);
+	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, TTY_TX_LEN),
+			TTY_TX_LEN);
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + 1));
+	msleep(OBMF_DEFAULT_TIMEOUT_MS + 300);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(chan(f, 1)->slot.held));
+	KUNIT_EXPECT_EQ(test, k->tty->ops->chars_in_buffer(k->tty), TTY_TX_LEN);
+
+	if (how == TTY_OWED_CLOSE) {
+		k->tty->port->closing_wait = msecs_to_jiffies(100);
+		tty_lock(k->tty);
+		k->tty->ops->close(k->tty, NULL);
+		k->open = false;
+		tty_unlock(k->tty);
+	} else if (how == TTY_OWED_HANGUP) {
+		tty_vhangup(k->tty);
+		k->open = false;
+	} else {
+		k->tty->ops->flush_buffer(k->tty);
+	}
+	KUNIT_EXPECT_EQ_MSG(test, k->tty->ops->chars_in_buffer(k->tty), 0,
+			    "how %d", how);
+	KUNIT_EXPECT_EQ_MSG(test, tty_k_cnt(k).dropped,
+			    how == TTY_OWED_CLOSE ? TTY_TX_LEN : TTY_TX_MAX,
+			    "how %d", how);
+	snprintf(want, sizeof(want), ": %d %s", TTY_TX_LEN - TTY_TX_MAX,
+		 closed);
+	KUNIT_EXPECT_EQ_MSG(test, test_log_lines(test, log, want),
+			    how == TTY_OWED_CLOSE, "how %d", how);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "dropped"), 0);
+	msleep(3 * TTY_RETRY_MS);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 1);
+
+	fake_inject(f, 1, OBMF_HDR_RQRESP, (u8[]){ 0, 0, 0 }, 3);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(chan(f, 1)->slot.held));
+	msleep(3 * TTY_RETRY_MS);
+	KUNIT_EXPECT_EQ(test, tty_k_icount(test, k).tx, 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 1);
+	if (how != TTY_OWED_FLUSH)
+		return;
+	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
+	tty_tx_wait(test, k, 4);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 2);
+	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, TTY_TX_MAX);
+}
+
+static void obmf_test_tty_owed_forgotten(struct kunit *test)
+{
+	tty_owed_forgotten(test, TTY_OWED_CLOSE);
+	tty_owed_forgotten(test, TTY_OWED_HANGUP);
+	tty_owed_forgotten(test, TTY_OWED_FLUSH);
+}
+
+enum {
+	TTY_GONE_UNPLUG,
+	TTY_GONE_UNPLUG_IDLE,
+	TTY_GONE_FAILED,
+	TTY_GONE_UNBIND
+};
+
+/*
+ * A write's answer owed when the device goes: an unplug with the transmit
+ * work inside its wait for the answer, one with the work stopped (the
+ * hangup first), a transport failure, the core's unbind. Each forgets
+ * the characters, counted in tx_dropped, with no line, as a hangup does,
+ * and the unbind waits for no owed answer.
+ */
+static void tty_owed_gone(struct kunit *test, int how)
+{
+	static const u8 buf[] = "abcd";
+	struct fake_step s = tty_ack;
+	const struct dev_pm_ops *pm;
+	struct test_log *log;
+	struct obmf_fake *f;
+	unsigned int sends;
+	struct device *dev;
+	struct tty_k *k;
+	ktime_t t;
+
+	k = tty_tx_setup(test, &f);
+	log = tty_log_start(f);
+	dev = &chan(f, 1)->fdev->adev.dev;
+	tty_dflt(f, &tty_ack);
+	s.how = FAKE_NEVER;
+	fake_push(f, &s);
+	sends = READ_ONCE(f->sends);
+	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + 1));
+	msleep(OBMF_DEFAULT_TIMEOUT_MS + 300);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(chan(f, 1)->slot.held));
+	if (how == TTY_GONE_UNPLUG_IDLE) {
+		pm = dev->driver->pm;
+		KUNIT_ASSERT_NOT_NULL(test, pm);
+		KUNIT_ASSERT_EQ(test, pm->suspend(dev), 0);
+	}
+	if (how == TTY_GONE_FAILED) {
+		obmf_core_fatal(f->core, -EIO);
+		flush_workqueue(f->core->wq);
+		msleep(200);
+	} else {
+		if (how != TTY_GONE_UNBIND)
+			f->attached = false;
+		t = ktime_get();
+		fake_unbind(f);
+		KUNIT_EXPECT_LT_MSG(test, ktime_ms_delta(ktime_get(), t),
+				    OBMF_DEFAULT_TIMEOUT_MS / 2, "how %d", how);
+	}
+	KUNIT_EXPECT_EQ_MSG(test, test_log_lines(test, log, "dropped"), 0,
+			    "how %d", how);
+	KUNIT_EXPECT_EQ_MSG(test, tty_k_cnt(k).dropped, 4, "how %d", how);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 1);
+}
+
+static void obmf_test_tty_owed_gone(struct kunit *test)
+{
+	tty_owed_gone(test, TTY_GONE_UNPLUG);
+	if (IS_ENABLED(CONFIG_PM_SLEEP))
+		tty_owed_gone(test, TTY_GONE_UNPLUG_IDLE);
+	tty_owed_gone(test, TTY_GONE_FAILED);
+	tty_owed_gone(test, TTY_GONE_UNBIND);
+}
+
+/*
+ * No request carries a tag. The request of "abcd" is answered
+ * after its timeout; it is not sent again, the next try waits for that
+ * answer, which is counted late and takes the characters. The device
+ * NACKs the first try of "efgh" in time, and it is sent again. Each
+ * block counts in tx once and nothing is lost.
  */
 static void obmf_test_tty_shift(struct kunit *test)
 {
@@ -10729,8 +17530,6 @@ static void obmf_test_tty_shift(struct kunit *test)
 	s.how = FAKE_WORK;
 	s.delay_ms = OBMF_DEFAULT_TIMEOUT_MS + 300;
 	fake_push(f, &s);
-	s.delay_ms = 300;
-	fake_push(f, &s);
 	s = tty_nack;
 	s.how = FAKE_WORK;
 	s.delay_ms = 300;
@@ -10741,19 +17540,20 @@ static void obmf_test_tty_shift(struct kunit *test)
 	i = fake_nlog(f) - 1;
 	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
 	tty_tx_wait_ms(test, k, 4, 3 * OBMF_DEFAULT_TIMEOUT_MS);
-	KUNIT_ASSERT_EQ(test, READ_ONCE(f->sends), sends + 2);
+	msleep(50);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(f->sends), sends + 1);
 	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RX_LATE), late + 1);
 	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf + 4, 4), 4);
 	tty_tx_wait_ms(test, k, 8, 2 * OBMF_DEFAULT_TIMEOUT_MS);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 4);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 3);
 	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_TIMEOUTS), to + 1);
 	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RX_LATE), late + 1);
 	KUNIT_EXPECT_EQ(test, tty_k_icount(test, k).tx, 8);
 	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, 0);
-	for (n = 0; n < 4; n++) {
+	for (n = 0; n < 3; n++) {
 		i = fake_find(f, i + 1, FAKE_SEND, 1, 0);
 		KUNIT_ASSERT_GE(test, i, 0);
-		tty_tx_check(test, &f->log[i], buf + (n / 2) * 4, 4, n);
+		tty_tx_check(test, &f->log[i], buf + (n ? 4 : 0), 4, n);
 	}
 }
 
@@ -10761,13 +17561,13 @@ static void obmf_test_tty_shift(struct kunit *test)
 #define TTY_SLOW_MS 1500
 
 /*
- * Each timeout doubles the wait for the answer of the
- * requests after it, which keep it: a device that answers TTY_SLOW_MS
- * late gets one repeat of the first request, which waits for the late
- * answer, and none of the next; a break waits as long. The late answer
- * is counted late, and nothing counts as dropped.
+ * Two timeouts in a row: a device that answers every write TTY_SLOW_MS
+ * late gets no repeat of either request, each late answer takes its
+ * characters, and the second request waits as long as the first, which
+ * a timeout does not lengthen; a break then waits the default. Each late
+ * answer is counted late, and nothing counts as dropped.
  */
-static void obmf_test_tty_wait_double(struct kunit *test)
+static void obmf_test_tty_wait_timeouts(struct kunit *test)
 {
 	static const u8 buf[] = "abcdefgh";
 	struct fake_step s = tty_ack;
@@ -10776,7 +17576,6 @@ static void obmf_test_tty_wait_double(struct kunit *test)
 	struct tty_k *k;
 	long to, late;
 	int i, j;
-	s64 gap;
 
 	k = tty_tx_setup(test, &f);
 	s.how = FAKE_WORK;
@@ -10784,51 +17583,41 @@ static void obmf_test_tty_wait_double(struct kunit *test)
 	tty_dflt(f, &s);
 	to = ch_cnt(chan(f, 1), OBMF_CH_TIMEOUTS);
 	late = ch_cnt(chan(f, 1), OBMF_CH_RX_LATE);
-	sends = READ_ONCE(f->sends);
-	i = fake_nlog(f) - 1;
-	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
-	tty_tx_wait_ms(test, k, 4, 3 * TTY_SLOW_MS);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 2);
-	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_TIMEOUTS), to + 1);
-	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RX_LATE), late + 1);
-	i = fake_find(f, i + 1, FAKE_SEND, 1, 0);
-	KUNIT_ASSERT_GE(test, i, 0);
-	j = fake_find(f, i + 1, FAKE_SEND, 1, 0);
-	KUNIT_ASSERT_GE(test, j, 0);
-	KUNIT_EXPECT_EQ(test, f->log[i].timeout_ms,
-			OBMF_DEFAULT_TIMEOUT_MS + TTY_WIRE4_MS);
-	KUNIT_EXPECT_EQ(test, f->log[j].timeout_ms,
-			2 * OBMF_DEFAULT_TIMEOUT_MS + TTY_WIRE4_MS);
-	/* The repeat waited for the late answer, not the whole hold */
-	gap = ktime_ms_delta(f->log[j].t, f->log[i].t);
-	KUNIT_EXPECT_GE(test, gap, TTY_SLOW_MS - jiffies_to_msecs(2));
-	KUNIT_EXPECT_LT(test, gap, 2 * OBMF_DEFAULT_TIMEOUT_MS);
+	for (j = 0; j < 2; j++) {
+		sends = READ_ONCE(f->sends);
+		i = fake_nlog(f) - 1;
+		KUNIT_ASSERT_EQ(test,
+				k->tty->ops->write(k->tty, buf + 4 * j, 4), 4);
+		tty_tx_wait_ms(test, k, 4 * (j + 1), 3 * TTY_SLOW_MS);
+		msleep(50);
+		KUNIT_EXPECT_EQ_MSG(test, READ_ONCE(f->sends), sends + 1,
+				    "write %d", j);
+		KUNIT_EXPECT_EQ_MSG(test, ch_cnt(chan(f, 1), OBMF_CH_TIMEOUTS),
+				    to + j + 1, "write %d", j);
+		KUNIT_EXPECT_EQ_MSG(test, ch_cnt(chan(f, 1), OBMF_CH_RX_LATE),
+				    late + j + 1, "write %d", j);
+		i = fake_find(f, i + 1, FAKE_SEND, 1, 0);
+		KUNIT_ASSERT_GE(test, i, 0);
+		KUNIT_EXPECT_EQ_MSG(test, f->log[i].timeout_ms,
+				    OBMF_DEFAULT_TIMEOUT_MS + TTY_WIRE4_MS,
+				    "write %d", j);
+		KUNIT_EXPECT_LT(test, fake_find(f, i + 1, FAKE_SEND, 1, 0), 0);
+	}
 
-	sends = READ_ONCE(f->sends);
-	i = fake_nlog(f) - 1;
-	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf + 4, 4), 4);
-	tty_tx_wait_ms(test, k, 8, 2 * TTY_SLOW_MS);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + 1);
-	i = fake_find(f, i + 1, FAKE_SEND, 1, 0);
-	KUNIT_ASSERT_GE(test, i, 0);
-	KUNIT_EXPECT_EQ(test, f->log[i].timeout_ms,
-			2 * OBMF_DEFAULT_TIMEOUT_MS + TTY_WIRE4_MS);
-
+	tty_dflt(f, &tty_ack);
 	i = fake_nlog(f) - 1;
 	KUNIT_EXPECT_EQ(test, k->tty->ops->break_ctl(k->tty, 1), 0);
 	i = fake_find(f, i + 1, FAKE_SEND, 1, 0);
 	KUNIT_ASSERT_GE(test, i, 0);
-	KUNIT_EXPECT_EQ(test, f->log[i].timeout_ms,
-			2 * OBMF_DEFAULT_TIMEOUT_MS);
-	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_TIMEOUTS), to + 1);
+	KUNIT_EXPECT_EQ(test, f->log[i].timeout_ms, OBMF_DEFAULT_TIMEOUT_MS);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_TIMEOUTS), to + 2);
 	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, 0);
 }
 
 /*
  * Five other channels whose sends each take their whole timeout and
  * fail, as on a device that takes no data for them: the port's writes
- * go out and are answered, and only its own timeouts would double its
- * wait, so the wait stays the default one
+ * go out and are answered, each with the default wait
  */
 static void obmf_test_tty_wait_busy(struct kunit *test)
 {
@@ -10867,9 +17656,9 @@ static void obmf_test_tty_wait_busy(struct kunit *test)
 }
 
 /*
- * The wait a timeout doubled stays for the writes after it
- * until the port is closed; the next open starts again from
- * OBMF_DEFAULT_TIMEOUT_MS
+ * After a timeout the writes that follow wait the default, and after
+ * the port is closed and opened again too. The late answer takes the
+ * characters.
  */
 static void obmf_test_tty_wait_reopen(struct kunit *test)
 {
@@ -10881,7 +17670,8 @@ static void obmf_test_tty_wait_reopen(struct kunit *test)
 
 	k = tty_tx_setup(test, &f);
 	tty_dflt(f, &tty_ack);
-	s.how = FAKE_NEVER;
+	s.how = FAKE_WORK;
+	s.delay_ms = OBMF_DEFAULT_TIMEOUT_MS + 300;
 	fake_push(f, &s);
 	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
 	tty_tx_wait_ms(test, k, 4, 4 * OBMF_DEFAULT_TIMEOUT_MS);
@@ -10891,7 +17681,7 @@ static void obmf_test_tty_wait_reopen(struct kunit *test)
 	i = fake_find(f, i + 1, FAKE_SEND, 1, 0);
 	KUNIT_ASSERT_GE(test, i, 0);
 	KUNIT_EXPECT_EQ(test, f->log[i].timeout_ms,
-			2 * OBMF_DEFAULT_TIMEOUT_MS + TTY_WIRE4_MS);
+			OBMF_DEFAULT_TIMEOUT_MS + TTY_WIRE4_MS);
 
 	tty_k_reopen(test, k);
 	i = fake_nlog(f) - 1;
@@ -10904,7 +17694,7 @@ static void obmf_test_tty_wait_reopen(struct kunit *test)
 	KUNIT_EXPECT_LT(test, fake_find(f, i + 1, FAKE_SEND, 1, 0), 0);
 }
 
-/* More tries than the doublings from the default wait to the limit */
+/* Tries the device answers with a timeout status */
 #define TTY_STATUS_TRIES 8
 
 /*
@@ -10952,81 +17742,31 @@ static void obmf_test_tty_wait_status(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, 0);
 }
 
-/*
- * How long after the host's wait the device below answers: past the
- * timer wheel's slack on that wait, within the core's hold after it
- */
-#define TTY_LATE_MS 500
-
-/*
- * A device that answers every try only after the host has stopped
- * waiting doubles the wait each time, up to OBMF_MAX_TIMEOUT_MS: each
- * late answer is counted late and ends the hold, and the try after the
- * fourth timeout waits the limit and is answered
- */
-static void obmf_test_tty_wait_cap(struct kunit *test)
-{
-	static const u8 buf[] = "abcd";
-	struct fake_step s = tty_ack;
-	unsigned int sends, wait;
-	struct obmf_fake *f;
-	struct tty_k *k;
-	long to, late;
-	int i, n = 0;
-
-	k = tty_tx_setup(test, &f);
-	tty_dflt(f, &tty_ack);
-	s.how = FAKE_WORK;
-	for (wait = OBMF_DEFAULT_TIMEOUT_MS; wait < OBMF_MAX_TIMEOUT_MS;
-	     wait *= 2) {
-		s.delay_ms = wait + TTY_WIRE4_MS + TTY_LATE_MS;
-		fake_push(f, &s);
-		n++;
-	}
-	to = ch_cnt(chan(f, 1), OBMF_CH_TIMEOUTS);
-	late = ch_cnt(chan(f, 1), OBMF_CH_RX_LATE);
-	sends = READ_ONCE(f->sends);
-	i = fake_nlog(f) - 1;
-	KUNIT_ASSERT_EQ(test, k->tty->ops->write(k->tty, buf, 4), 4);
-	tty_tx_wait_ms(test, k, 4, 2 * wait);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), sends + n + 1);
-	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_TIMEOUTS), to + n);
-	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RX_LATE), late + n);
-	for (wait = OBMF_DEFAULT_TIMEOUT_MS; n >= 0; n--, wait *= 2) {
-		i = fake_find(f, i + 1, FAKE_SEND, 1, 0);
-		KUNIT_ASSERT_GE(test, i, 0);
-		KUNIT_EXPECT_EQ(test, f->log[i].timeout_ms,
-				min(wait + TTY_WIRE4_MS, OBMF_MAX_TIMEOUT_MS));
-	}
-	KUNIT_EXPECT_EQ(test, tty_k_cnt(k).dropped, 0);
-}
-
 /* A slow line, and a write that spends 2 s on it */
 #define TTY_CAP_HZ 1200
 #define TTY_CAP_CHARS 240
 #define TTY_CAP_WIRE_MS \
 	(2 * DIV_ROUND_UP(TTY_CAP_CHARS * 10 * MSEC_PER_SEC, TTY_CAP_HZ))
 /*
- * Timeouts in a row: the wait doubles from OBMF_DEFAULT_TIMEOUT_MS, so
- * an unsigned int that is not held at the limit is 0 after 29 of them
+ * Send timeouts in a row: more than the four doublings that would take
+ * the default wait to OBMF_MAX_TIMEOUT_MS, so a wait that grew with
+ * each try would reach the core's limit within them
  */
-#define TTY_CAP_TIMEOUTS 30
+#define TTY_CAP_TIMEOUTS 8
 
+/* A limit that takes the TTY_CAP_CHARS write in one request, either layout */
 static const struct test_chan tty_cap_chans[] = {
-	{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "uart",
-	  OBMF_HDR_LEN + 3 + TTY_CAP_CHARS, 0, TTY_CFG_LEN },
+	{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "uart", 247, 0, TTY_CFG_LEN },
 };
 
 /*
- * On a slow line the wait of a long write passes OBMF_MAX_TIMEOUT_MS
- * before the doubled wait does. The transport times out the first
- * TTY_CAP_TIMEOUTS tries or more at once; each doubles the wait, which
- * the core caps for the long write from the fourth on, and which stays
- * at the limit, which a break then waits.
+ * On a slow line a long write waits twice its time on the wire beyond
+ * the default, within the core's limit. The transport times out the
+ * first TTY_CAP_TIMEOUTS tries or more at once; every try waits as long
+ * as the first, and a break then waits the default.
  */
 static void obmf_test_tty_wait_slow(struct kunit *test)
 {
-	static const unsigned int want[] = { 5000, 6000, 8000 };
 	struct fake_step out = { .send_ret = -ETIMEDOUT };
 	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
 	unsigned int sends, n;
@@ -11066,8 +17806,7 @@ static void obmf_test_tty_wait_slow(struct kunit *test)
 		i = fake_find(f, i + 1, FAKE_SEND, 1, 0);
 		KUNIT_ASSERT_GE(test, i, 0);
 		KUNIT_EXPECT_EQ_MSG(test, f->log[i].timeout_ms,
-				    n < ARRAY_SIZE(want) ? want[n] :
-							   OBMF_MAX_TIMEOUT_MS,
+				    OBMF_DEFAULT_TIMEOUT_MS + TTY_CAP_WIRE_MS,
 				    "try %u", n);
 	}
 	KUNIT_EXPECT_LT(test, fake_find(f, i + 1, FAKE_SEND, 1, 0), 0);
@@ -11079,7 +17818,7 @@ static void obmf_test_tty_wait_slow(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, k->tty->ops->break_ctl(k->tty, 1), 0);
 	i = fake_find(f, i + 1, FAKE_SEND, 1, 0);
 	KUNIT_ASSERT_GE(test, i, 0);
-	KUNIT_EXPECT_EQ(test, f->log[i].timeout_ms, OBMF_MAX_TIMEOUT_MS);
+	KUNIT_EXPECT_EQ(test, f->log[i].timeout_ms, OBMF_DEFAULT_TIMEOUT_MS);
 }
 
 /*
@@ -11143,10 +17882,10 @@ static void obmf_test_tty_closed_quiet(struct kunit *test)
 static void obmf_test_tty_limit(struct kunit *test)
 {
 	static const struct test_chan c[] = {
-		{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "s1", OBMF_HDR_LEN + 3,
-		  0, TTY_CFG_LEN },
-		{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "s2", OBMF_HDR_LEN + 4,
-		  0, TTY_CFG_LEN },
+		{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "s1",
+		  FAKE_LIMIT_HDR + 3, 0, TTY_CFG_LEN },
+		{ OBMF_TYPE_SERIAL, OBMF_ROLE_PRODUCER, "s2",
+		  FAKE_LIMIT_HDR + 4, 0, TTY_CFG_LEN },
 	};
 	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
 	int i;
@@ -11163,15 +17902,18 @@ static struct kunit_case obmf_tty_cases[] = {
 	KUNIT_CASE(obmf_test_tty_line),
 	KUNIT_CASE(obmf_test_tty_flow),
 	KUNIT_CASE(obmf_test_tty_full),
+	KUNIT_CASE(obmf_test_tty_early),
 	KUNIT_CASE(obmf_test_tty_hangup),
 	KUNIT_CASE(obmf_test_tty_queue_full),
 	KUNIT_CASE(obmf_test_tty_failed),
 	KUNIT_CASE(obmf_test_tty_closed),
 	KUNIT_CASE(obmf_test_tty_break),
 	KUNIT_CASE(obmf_test_tty_break_timeout),
+	KUNIT_CASE(obmf_test_tty_break_gone),
 	KUNIT_CASE(obmf_test_tty_slow),
 	KUNIT_CASE(obmf_test_tty_node),
 	KUNIT_CASE(obmf_test_tty_tx),
+	KUNIT_CASE(obmf_test_tty_longer),
 	KUNIT_CASE(obmf_test_tty_tx_flush),
 	KUNIT_CASE(obmf_test_tty_tx_flush_twice),
 	KUNIT_CASE(obmf_test_tty_tx_flush_partial),
@@ -11179,6 +17921,7 @@ static struct kunit_case obmf_tty_cases[] = {
 	KUNIT_CASE_SLOW(obmf_test_tty_nack_long),
 	KUNIT_CASE_SLOW(obmf_test_tty_timeout),
 	KUNIT_CASE(obmf_test_tty_drop_report),
+	KUNIT_CASE(obmf_test_tty_drop_gone),
 	KUNIT_CASE(obmf_test_tty_debugfs),
 	KUNIT_CASE(obmf_test_tty_unbind_open),
 	KUNIT_CASE(obmf_test_tty_refused_room),
@@ -11190,11 +17933,18 @@ static struct kunit_case obmf_tty_cases[] = {
 	KUNIT_CASE(obmf_test_tty_backoff),
 	KUNIT_CASE(obmf_test_tty_suspend),
 	KUNIT_CASE(obmf_test_tty_unbind_backoff),
+	KUNIT_CASE_SLOW(obmf_test_tty_unbind_silent),
+	KUNIT_CASE_SLOW(obmf_test_tty_owed_forgotten),
+	KUNIT_CASE_SLOW(obmf_test_tty_owed_gone),
+	KUNIT_CASE_SLOW(obmf_test_tty_forget_silent),
+	KUNIT_CASE_SLOW(obmf_test_tty_owed_long),
+	KUNIT_CASE_SLOW(obmf_test_tty_owed_sleep),
+	KUNIT_CASE(obmf_test_tty_send_timeout),
+	KUNIT_CASE_SLOW(obmf_test_tty_owed_bad),
 	KUNIT_CASE_SLOW(obmf_test_tty_shift),
-	KUNIT_CASE_SLOW(obmf_test_tty_wait_double),
+	KUNIT_CASE_SLOW(obmf_test_tty_wait_timeouts),
 	KUNIT_CASE_SLOW(obmf_test_tty_wait_busy),
 	KUNIT_CASE_SLOW(obmf_test_tty_wait_reopen),
-	KUNIT_CASE_SLOW(obmf_test_tty_wait_cap),
 	KUNIT_CASE(obmf_test_tty_wait_status),
 	KUNIT_CASE(obmf_test_tty_wait_slow),
 	KUNIT_CASE(obmf_test_tty_overrun),
@@ -11215,6 +17965,5319 @@ static struct kunit_suite obmf_tty_suite = {
 kunit_test_suite(obmf_tty_suite);
 
 #endif /* IS_BUILTIN(CONFIG_OBMF_TTY) */
+
+/* The memory device driver on the fake transport; only when built in */
+#if IS_BUILTIN(CONFIG_USB_OBMF_MEMDEV_HOST)
+
+#include <linux/mtd/mtd.h>
+#include <linux/mtd/partitions.h>
+
+#define MD_SIZE SZ_4K
+#define MD_RD 64
+
+/* What channel 1's MEM_DEV_CFG (Table 87) and header declare */
+/*
+ * @resp_limit: MAX_RESPONSE_PAYLOAD_SIZE when not 0, else @limit too
+ * @tx_msg: the transport's send size when not 0
+ * @rx_msg: the transport's receive size when not 0
+ *
+ * The channels share one transport: @tx_msg and @rx_msg are taken from
+ * the first entry only and must be 0 in the others.
+ */
+struct md_cfg {
+	u32 caps;
+	u32 size;
+	u16 erase_kb;
+	u16 rd;
+	u16 limit;
+	u32 len;
+	u16 resp_limit;
+	u16 tx_msg;
+	u16 rx_msg;
+};
+
+static const struct md_cfg md_dflt = { 0, MD_SIZE, 1, MD_RD, 516, 16 };
+
+/* The most memory device channels a case makes */
+#define MD_CHANS 2
+
+/*
+ * Channels 1 to @n: memory devices the device consumes, off as a device
+ * has them until the host switches them on, channel i + 1 named @name[i]
+ * (none for NULL) and declared as @c[i]; the transport takes messages
+ * of the largest limit, at least FAKE_MAX_MSG, where @c[0] sets no size
+ */
+static struct obmf_fake *md_create_ops(struct kunit *test,
+				       const struct md_cfg *c,
+				       const char *const *name, int n,
+				       const struct obmf_transport_ops *ops)
+{
+	struct test_chan ch[MD_CHANS] = {};
+	size_t max = FAKE_MAX_MSG;
+	struct obmf_fake *f;
+	int i;
+
+	KUNIT_ASSERT_LE(test, n, MD_CHANS);
+	for (i = 0; i < n; i++) {
+		ch[i].type = OBMF_TYPE_MEMDEV;
+		ch[i].role = OBMF_ROLE_CONSUMER;
+		ch[i].name = name[i];
+		ch[i].limit = c[i].limit;
+		ch[i].resp_limit = c[i].resp_limit;
+		ch[i].off = FAKE_OFF_ENABLE;
+		ch[i].config_len = c[i].len;
+		max = max_t(size_t, max, max(c[i].limit, c[i].resp_limit));
+	}
+	for (i = 1; i < n; i++) {
+		KUNIT_ASSERT_EQ(test, c[i].tx_msg, 0);
+		KUNIT_ASSERT_EQ(test, c[i].rx_msg, 0);
+	}
+	f = fake_create(test, max, 0);
+	f->tp.ops = ops;
+	if (c[0].tx_msg)
+		f->tp.max_tx_msg = c[0].tx_msg;
+	if (c[0].rx_msg)
+		f->tp.max_rx_msg = c[0].rx_msg;
+	fake_layout(f, ch, n);
+	for (i = 0; i < n; i++) {
+		struct obmf_memdev_cfg cfg = {
+			.capabilities = cpu_to_le32(c[i].caps),
+			.device_size = cpu_to_le32(c[i].size),
+			.erase_size = cpu_to_le16(c[i].erase_kb),
+			.max_read_size = cpu_to_le16(c[i].rd),
+		};
+
+		memcpy(f->mem + fake_ch_off(f, i + 1) + FAKE_CH_HDR_LEN, &cfg,
+		       min_t(size_t, c[i].len, sizeof(cfg)));
+	}
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	for (i = 1; i <= n; i++)
+		KUNIT_ASSERT_NOT_NULL(test, chan(f, i)->fdev);
+	return f;
+}
+
+static struct obmf_fake *md_create_n(struct kunit *test, const struct md_cfg *c,
+				     const char *const *name, int n)
+{
+	return md_create_ops(test, c, name, n, &fake_ops);
+}
+
+/* Channel 1: a memory device the device consumes, "fru", as @c declares */
+static struct obmf_fake *md_create(struct kunit *test, const struct md_cfg *c)
+{
+	static const char *const fru[] = { "fru" };
+
+	return md_create_n(test, c, fru, 1);
+}
+
+/* Channel @nr's memory device configuration as @c declares it */
+static void md_set_cfg(struct obmf_fake *f, int nr, const struct md_cfg *c)
+{
+	struct obmf_memdev_cfg cfg = {
+		.capabilities = cpu_to_le32(c->caps),
+		.device_size = cpu_to_le32(c->size),
+		.erase_size = cpu_to_le16(c->erase_kb),
+		.max_read_size = cpu_to_le16(c->rd),
+	};
+
+	memcpy(f->mem + fake_ch_off(f, nr) + FAKE_CH_HDR_LEN, &cfg,
+	       min_t(size_t, c->len, sizeof(cfg)));
+}
+
+/* From now on, keep the log lines that contain @text, of any device */
+static struct test_log *md_log_text(struct kunit *test, struct obmf_fake *f,
+				    const char *text)
+{
+	struct test_log *log = test_log_case(test, f->tp.dev);
+
+	scoped_guard(raw_spinlock_irqsave, &log->lock)
+		strscpy(log->dev2, text);
+	return log;
+}
+
+static bool md_bound_on(struct obmf_fake *f, int nr)
+{
+	return chan(f, nr)->fdev->adev.dev.driver;
+}
+
+static bool md_bound(struct obmf_fake *f)
+{
+	return md_bound_on(f, 1);
+}
+
+/* A request on channel @nr, delivered; its answer */
+static struct fake_rec *md_req_on(struct obmf_fake *f, int nr, u8 cmd, u32 addr,
+				  u16 size)
+{
+	u8 req[7];
+
+	fake_inject(f, nr, 0, req, memdev_read_req(req, cmd, addr, size));
+	flush_workqueue(f->core->wq);
+	return last_answer(f, nr);
+}
+
+/* A request on channel 1, delivered; its answer */
+static struct fake_rec *md_req(struct obmf_fake *f, u8 cmd, u32 addr, u16 size)
+{
+	return md_req_on(f, 1, cmd, addr, size);
+}
+
+static u8 md_status(const struct fake_rec *r)
+{
+	return r->msg[1] & OBMF_HDR_STATUS;
+}
+
+static u16 md_len(const struct fake_rec *r)
+{
+	return get_unaligned_le16(r->msg + 2);
+}
+
+/* Channel @nr's MTD device while the driver is bound */
+static struct mtd_info *md_mtd_on(struct obmf_fake *f, int nr)
+{
+	return obmf_memdev_host_kunit_mtd(chan(f, nr)->fdev);
+}
+
+/* Channel 1's MTD device while the driver is bound */
+static struct mtd_info *md_mtd(struct obmf_fake *f)
+{
+	return md_mtd_on(f, 1);
+}
+
+/*
+ * A read or write of channel @nr's MTD device, as user space's; bytes or
+ * an errno
+ */
+static ssize_t md_rw_on(struct obmf_fake *f, int nr, bool write, void *buf,
+			loff_t off, size_t n)
+{
+	struct mtd_info *mtd = md_mtd_on(f, nr);
+	size_t done = 0;
+	int ret;
+
+	if (!mtd)
+		return -ENODEV;
+	if (write)
+		ret = mtd_write(mtd, off, n, &done, buf);
+	else
+		ret = mtd_read(mtd, off, n, &done, buf);
+	return ret ?: done;
+}
+
+/* The same, of channel 1's MTD device */
+static ssize_t md_rw(struct obmf_fake *f, bool write, void *buf, loff_t off,
+		     size_t n)
+{
+	return md_rw_on(f, 1, write, buf, off, n);
+}
+
+/* A writer of channel @nr's MTD device closes it */
+static void md_close_on(struct obmf_fake *f, int nr)
+{
+	mtd_sync(md_mtd_on(f, nr));
+}
+
+/*
+ * A whole image for channel @nr: @head at its start, @val in the rest,
+ * written and closed, so committed
+ */
+static void md_load_on(struct obmf_fake *f, int nr, const void *head,
+		       size_t len, u8 val)
+{
+	struct mtd_info *mtd = md_mtd_on(f, nr);
+	u8 *img;
+
+	KUNIT_ASSERT_NOT_NULL(f->test, mtd);
+	img = kunit_kmalloc(f->test, mtd->size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(f->test, img);
+	memset(img, val, mtd->size);
+	if (len)
+		memcpy(img, head, len);
+	KUNIT_ASSERT_EQ(f->test, md_rw_on(f, nr, true, img, 0, mtd->size),
+			mtd->size);
+	md_close_on(f, nr);
+	kunit_kfree(f->test, img);
+}
+
+/*
+ * Whether the device has channel @nr on: its CHANNEL_ENABLE as the host
+ * last wrote it in the 1.0.0 layout, its CHANNEL_ENABLED in
+ * Errata 1 (3 Dec 2026)
+ */
+static bool md_enabled(struct obmf_fake *f, int nr)
+{
+	guard(spinlock_irqsave)(&f->lock);
+	if (!IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		return fake_enabled(f, nr);
+	return f->mem[fake_ch_off(f, nr) + FAKE_CH_CONTROL] &
+	       OBMF_CH_CONTROL_ENABLE;
+}
+
+/*
+ * OBMF-ICP 1.0.0, 5.15.2, Table 87: a configuration the driver cannot
+ * serve fails its probe, so the channel is not switched on: too short,
+ * ERASE_SIZE 0 or not a power of two, DEVICE_SIZE 0 or not a multiple of
+ * ERASE_SIZE, MAX_READ_SIZE 0, DEVICE_SIZE above the driver's 1 MiB. One
+ * without the reserved bytes, and one that declares the memory
+ * writeable (served read only, with the warning "memory declared
+ * writeable, served read only"), bind, and stay off: no image yet.
+ */
+static void obmf_test_md_cfg_refused(struct kunit *test)
+{
+	static const struct {
+		struct md_cfg c;
+		const char *what;
+	} bad[] = {
+		{ { 0, MD_SIZE, 1, MD_RD, 516, 13 }, "short" },
+		{ { 0, MD_SIZE, 0, MD_RD, 516, 16 }, "erase 0" },
+		{ { 0, 3 * SZ_1K, 3, MD_RD, 516, 16 }, "erase 3 KB" },
+		{ { 0, 0, 1, MD_RD, 516, 16 }, "size 0" },
+		{ { 0, 3 * SZ_1K, 2, MD_RD, 516, 16 }, "size not a multiple" },
+		{ { 0, MD_SIZE, 1, 0, 516, 16 }, "read size 0" },
+		{ { 0, 2 * SZ_1M, 1, MD_RD, 516, 16 }, "size above 1 MiB" },
+	};
+	static const struct md_cfg ok[] = {
+		{ 0, MD_SIZE, 1, MD_RD, 516, 14 },
+		{ OBMF_MEMDEV_CAP_WRITEABLE, SZ_1M, 64, MD_RD, 516, 16 },
+	};
+	static const char wr[] = "memory declared writeable, served read only";
+	struct test_log *log = NULL;
+	struct obmf_fake *f;
+	struct fake_rec *r;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(bad); i++) {
+		f = md_create(test, &bad[i].c);
+		KUNIT_EXPECT_FALSE_MSG(test, md_bound(f), "%s", bad[i].what);
+		KUNIT_EXPECT_EQ_MSG(test, ch0_writes(f), 0, "%s", bad[i].what);
+		fake_unbind(f);
+	}
+	for (i = 0; i < ARRAY_SIZE(ok); i++) {
+		f = md_create(test, &ok[i]);
+		KUNIT_EXPECT_TRUE_MSG(test, md_bound(f), "config %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, ch0_writes(f), 0, "config %d", i);
+		r = md_req(f, OBMF_MEMDEV_WRITE, 0, 4);
+		KUNIT_EXPECT_EQ(test, md_status(r),
+				OBMF_STATUS_MEMDEV_WRITE_PROTECTED);
+		fake_unbind(f);
+		/* from the second on, which declares the memory writeable */
+		if (!log)
+			log = md_log_text(test, f, wr);
+	}
+	KUNIT_EXPECT_EQ(test, test_log_wait(test, log, wr, 1, 1000), 1);
+}
+
+/*
+ * Until an image is committed after the driver binds, the channel stays
+ * off, and a read the image could answer gets busy (0x03) with no
+ * payload, counted; the MTD device reads 0xff. A write of part of the
+ * image, closed, commits nothing. The whole image written and closed is
+ * committed, and the channel switched on: a read gets Data Size bytes,
+ * 0xff where written so, up to the last byte. A new binding starts with
+ * a new image, off and busy again; reads and writes past the end are
+ * refused.
+ */
+static void obmf_test_md_not_ready_then_data(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct obmf_channel *ch = chan(f, 1);
+	struct device *dev = &ch->fdev->adev.dev;
+	u8 buf[64], pat[16], head[32];
+	struct fake_rec *r;
+	int i;
+
+	KUNIT_ASSERT_TRUE(test, md_bound(f));
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 0);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	r = md_req(f, OBMF_MEMDEV_READ, 0, 16);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_BUSY);
+	KUNIT_EXPECT_EQ(test, md_len(r), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MEMDEV_NOT_READY), 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MEMDEV_REFUSED), 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEFAULT_ANSWERS), 0);
+
+	memset(buf, 0, sizeof(buf));
+	KUNIT_EXPECT_EQ(test, md_rw(f, false, buf, 0, sizeof(buf)), 64);
+	KUNIT_EXPECT_NULL(test, memchr_inv(buf, 0xff, sizeof(buf)));
+	r = md_req(f, OBMF_MEMDEV_READ, 0, 16);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_BUSY);
+
+	for (i = 0; i < sizeof(pat); i++)
+		pat[i] = 0xa0 + i;
+	KUNIT_EXPECT_EQ(test, md_rw(f, true, pat, 0x10, sizeof(pat)), 16);
+	md_close_on(f, 1);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 0);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, 16);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_BUSY);
+	memset(head, 0xff, 16);
+	memcpy(head + 16, pat, sizeof(pat));
+	md_load_on(f, 1, head, sizeof(head), 0xff);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 1);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, 32);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_ASSERT_EQ(test, md_len(r), 32);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xff, 16));
+	KUNIT_EXPECT_EQ(test, memcmp(r->msg + 20, pat, sizeof(pat)), 0);
+	r = md_req(f, OBMF_MEMDEV_READ, MD_SIZE - 4, 4);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_EQ(test, md_len(r), 4);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xff, 4));
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MEMDEV_NOT_READY), 3);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_TX_ANSWERS), 5);
+
+	device_release_driver(dev);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	KUNIT_ASSERT_EQ(test, device_attach(dev), 1);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 2);
+	r = md_req(f, OBMF_MEMDEV_READ, 0x10, 16);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_BUSY);
+	KUNIT_EXPECT_EQ(test, md_rw(f, false, buf, 0x10, 16), 16);
+	KUNIT_EXPECT_NULL(test, memchr_inv(buf, 0xff, 16));
+	/* the MTD core keeps to the size, a write too */
+	KUNIT_EXPECT_EQ(test, md_rw(f, false, buf, MD_SIZE - 8, 16), -EINVAL);
+	KUNIT_EXPECT_EQ(test, md_rw(f, true, buf, MD_SIZE - 8, 16), -EINVAL);
+	r = md_req(f, OBMF_MEMDEV_READ, 0x10, 16);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_BUSY);
+}
+
+/*
+ * Data Size 0 or above MAX_READ_SIZE: 0x41; an address range past
+ * DEVICE_SIZE, the u32 wrap included: 0x40 (Table 60); no payload, no
+ * partial read; each counted and warned. A channel whose answer limit
+ * is below MAX_READ_SIZE serves up to its answer limit.
+ */
+static void obmf_test_md_sizes(struct kunit *test)
+{
+	static const struct {
+		u32 addr;
+		u16 size;
+		u8 status;
+	} t[] = {
+		{ 0, 0, OBMF_STATUS_MEMDEV_SIZE_UNSUPPORTED },
+		{ 0, MD_RD + 1, OBMF_STATUS_MEMDEV_SIZE_UNSUPPORTED },
+		{ MD_SIZE, 1, OBMF_STATUS_MEMDEV_ACCESS_DENIED },
+		{ MD_SIZE - 4, 8, OBMF_STATUS_MEMDEV_ACCESS_DENIED },
+		{ 0xfffffff0, 32, OBMF_STATUS_MEMDEV_ACCESS_DENIED },
+		{ 0xffffffff, 1, OBMF_STATUS_MEMDEV_ACCESS_DENIED },
+		{ 0, MD_RD, OBMF_STATUS_SUCCESS },
+		{ MD_SIZE - MD_RD, MD_RD, OBMF_STATUS_SUCCESS },
+	};
+	struct md_cfg cut = md_dflt;
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct test_log *log;
+	struct fake_rec *r;
+	u8 one = 0x5a;
+	int i;
+
+	md_load_on(f, 1, &one, 1, 0xff);
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		r = md_req(f, OBMF_MEMDEV_READ, t[i].addr, t[i].size);
+		KUNIT_EXPECT_EQ_MSG(test, md_status(r), t[i].status, "row %d",
+				    i);
+		KUNIT_EXPECT_EQ_MSG(test, md_len(r),
+				    t[i].status ? 0 : t[i].size, "row %d", i);
+	}
+	KUNIT_EXPECT_EQ(test, r->msg[4 + MD_RD - 1], 0xff);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MEMDEV_REFUSED), 6);
+
+	/*
+	 * a request limit that allows 64-byte reads (68 in the 1.0.0 layout,
+	 * which counts the header; 64 in Errata 1), below 128
+	 */
+	cut.rd = 128;
+	cut.limit = FAKE_LIMIT_HDR + 64;
+	log = md_log_text(test, f,
+			  "reads limited to 64 bytes, MAX_READ_SIZE 128");
+	f = md_create(test, &cut);
+	KUNIT_ASSERT_TRUE(test, md_bound(f));
+	KUNIT_EXPECT_EQ(test,
+			test_log_wait(test, log, "reads limited", 1, 1000), 1);
+	md_load_on(f, 1, &one, 1, 0xff);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, 65);
+	KUNIT_EXPECT_EQ(test, md_status(r),
+			OBMF_STATUS_MEMDEV_SIZE_UNSUPPORTED);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, 64);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_EQ(test, md_len(r), 64);
+	KUNIT_EXPECT_EQ(test, r->msg[4], 0x5a);
+}
+
+/*
+ * At the largest message: a channel limit of OBMF_MAX_MSG, 4096 bytes and
+ * the header, and MAX_READ_SIZE 4096 bind without the "reads limited"
+ * warning. A 4096-byte read is answered in full, in one message of
+ * OBMF_MAX_MSG bytes; a 4097-byte read gets 0x41 (Table 60).
+ */
+static void obmf_test_md_max_read(struct kunit *test)
+{
+	static const struct md_cfg max = {
+		0, SZ_8K, 1, OBMF_MAX_PAYLOAD, OBMF_MAX_MSG, 16
+	};
+	struct device *dev = kunit_device_register(test, "obmf-md-max");
+	struct test_log *log;
+	struct obmf_fake *f;
+	struct fake_rec *r;
+	u8 *img;
+	int i;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	img = kunit_kmalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	for (i = 0; i < SZ_4K; i++)
+		img[i] = i ^ (i >> 8);
+	log = test_log_case(test, dev);
+	scoped_guard(raw_spinlock_irqsave, &log->lock)
+		strscpy(log->dev2, "reads limited");
+	f = md_create(test, &max);
+	KUNIT_ASSERT_TRUE(test, md_bound(f));
+	KUNIT_EXPECT_EQ(test, chan(f, 1)->info.max_answer, OBMF_MAX_PAYLOAD);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "reads limited"), 0);
+	md_load_on(f, 1, img, SZ_4K, 0xff);
+
+	r = md_req(f, OBMF_MEMDEV_READ, 0, OBMF_MAX_PAYLOAD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_EQ(test, md_len(r), OBMF_MAX_PAYLOAD);
+	KUNIT_EXPECT_EQ(test, r->len, OBMF_MAX_MSG);
+	KUNIT_EXPECT_EQ(test,
+			memcmp(r->msg + OBMF_HDR_LEN, img,
+			       FAKE_KEEP - OBMF_HDR_LEN),
+			0);
+	r = md_req(f, OBMF_MEMDEV_READ, SZ_4K, OBMF_MAX_PAYLOAD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_EQ(test, r->len, OBMF_MAX_MSG);
+	KUNIT_EXPECT_EQ(test, r->msg[OBMF_HDR_LEN], 0xff);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, OBMF_MAX_PAYLOAD + 1);
+	KUNIT_EXPECT_EQ(test, md_status(r),
+			OBMF_STATUS_MEMDEV_SIZE_UNSUPPORTED);
+	KUNIT_EXPECT_EQ(test, md_len(r), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MEMDEV_REFUSED), 1);
+}
+
+/*
+ * A read's answer is a Response: MAX_RESPONSE_PAYLOAD_SIZE, cut to what
+ * the transport sends, cuts MAX_READ_SIZE, whatever
+ * MAX_REQUEST_PAYLOAD_SIZE (Table 65). Rows: a response limit that
+ * allows 64-byte reads (68 in the 1.0.0 layout, whose limits are read as
+ * counting the message header; 64 in Errata 1) and a request limit of
+ * 200: reads limited to 64, warned; a response limit of 200 and a request
+ * limit of 68: reads of MAX_READ_SIZE, 128, served whole, no warning;
+ * limits of 200 and a send size of 68 bytes: reads limited to 64, warned;
+ * limits of 200 and a receive size of 68 bytes: reads of 128 served
+ * whole, no warning, as an answer does not pass through the receive size.
+ * One byte more gets 0x41 (Table 60).
+ */
+static void obmf_test_md_resp_limit(struct kunit *test)
+{
+	static const struct {
+		u16 req;
+		u16 resp;
+		u16 tx_msg;
+		u16 rx_msg;
+		u16 rd_max;
+		/* "reads limited" lines so far */
+		int lines;
+	} t[] = {
+		{ 200, FAKE_LIMIT_HDR + 64, 0, 0, 64, 1 },
+		{ 68, 200, 0, 0, 128, 1 },
+		{ 200, 200, 68, 0, 64, 2 },
+		{ 200, 200, 0, 68, 128, 2 },
+	};
+	static const char warn[] =
+		"reads limited to 64 bytes, MAX_READ_SIZE 128";
+	struct device *dev = kunit_device_register(test, "obmf-md-resp");
+	struct md_cfg c = md_dflt;
+	struct test_log *log;
+	struct obmf_fake *f;
+	struct fake_rec *r;
+	u8 one = 0x5a;
+	int i;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	log = test_log_case(test, dev);
+	scoped_guard(raw_spinlock_irqsave, &log->lock)
+		strscpy(log->dev2, "reads limited");
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		c.rd = 128;
+		c.limit = t[i].req;
+		c.resp_limit = t[i].resp;
+		c.tx_msg = t[i].tx_msg;
+		c.rx_msg = t[i].rx_msg;
+		f = md_create(test, &c);
+		KUNIT_ASSERT_TRUE(test, md_bound(f));
+		KUNIT_EXPECT_EQ_MSG(test,
+				    test_log_wait(test, log, "reads limited",
+						  t[i].lines, 1000),
+				    t[i].lines, "row %d", i);
+		md_load_on(f, 1, &one, 1, 0xff);
+		r = md_req(f, OBMF_MEMDEV_READ, 0, t[i].rd_max + 1);
+		KUNIT_EXPECT_EQ_MSG(test, md_status(r),
+				    OBMF_STATUS_MEMDEV_SIZE_UNSUPPORTED,
+				    "row %d", i);
+		r = md_req(f, OBMF_MEMDEV_READ, 0, t[i].rd_max);
+		KUNIT_EXPECT_EQ_MSG(test, md_status(r), OBMF_STATUS_SUCCESS,
+				    "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, md_len(r), t[i].rd_max, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, r->msg[OBMF_HDR_LEN], 0x5a, "row %d",
+				    i);
+	}
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, warn), 2);
+}
+
+/*
+ * The memory is read only on the wire: Write and Erase get 0x43 (Table
+ * 87, WRITEABLE 0) and change nothing, the reserved command 3 gets 0x01
+ * (Table 61); the reserved bits 7:2 of the command byte are masked. No
+ * answer carries a payload but a read's.
+ */
+static void obmf_test_md_commands(struct kunit *test)
+{
+	static const struct {
+		u8 cmd;
+		u8 status;
+	} t[] = {
+		{ OBMF_MEMDEV_WRITE, OBMF_STATUS_MEMDEV_WRITE_PROTECTED },
+		{ OBMF_MEMDEV_ERASE, OBMF_STATUS_MEMDEV_WRITE_PROTECTED },
+		{ 3, OBMF_STATUS_INVALID },
+		{ 0xfc, OBMF_STATUS_SUCCESS },
+		{ 0xfd, OBMF_STATUS_MEMDEV_WRITE_PROTECTED },
+		{ 0xff, OBMF_STATUS_INVALID },
+	};
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	u8 wr[11], buf[4];
+	struct fake_rec *r;
+	int i;
+
+	md_load_on(f, 1, (u8[]){ 1, 2, 3, 4 }, 4, 0xff);
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		r = md_req(f, t[i].cmd, 0, 4);
+		KUNIT_EXPECT_EQ_MSG(test, md_status(r), t[i].status,
+				    "command %#x", t[i].cmd);
+		KUNIT_EXPECT_EQ_MSG(test, md_len(r), t[i].status ? 0 : 4,
+				    "command %#x", t[i].cmd);
+	}
+	/* a Write with its data */
+	memdev_read_req(wr, OBMF_MEMDEV_WRITE, 0, 4);
+	memset(wr + 7, 0xee, 4);
+	fake_inject(f, 1, 0, wr, sizeof(wr));
+	flush_workqueue(f->core->wq);
+	r = last_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_MEMDEV_WRITE_PROTECTED);
+	KUNIT_EXPECT_EQ(test, md_rw(f, false, buf, 0, 4), 4);
+	KUNIT_EXPECT_EQ(test, memcmp(buf, (u8[]){ 1, 2, 3, 4 }, 4), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MEMDEV_REFUSED), 6);
+	KUNIT_EXPECT_EQ(test, if_cnt(f->core, OBMF_IF_RX_MALFORMED), 0);
+}
+
+/*
+ * A device that polls before user space loads the image: each read is
+ * answered busy and counted, logged at debug level only and with no rate
+ * limit, so 20 of them and one more past a rate limit's interval leave no
+ * line of the device and no "callbacks suppressed" line
+ */
+static void obmf_test_md_not_ready_quiet(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct device *dev = &chan(f, 1)->fdev->adev.dev;
+	struct test_log *log = test_log_case(test, dev);
+	struct fake_rec *r;
+	int i, busy = 0;
+
+	scoped_guard(raw_spinlock_irqsave, &log->lock)
+		strscpy(log->dev2, "callbacks suppressed");
+	for (i = 0; i < 20; i++) {
+		r = md_req(f, OBMF_MEMDEV_READ, 0, 16);
+		busy += md_status(r) == OBMF_STATUS_BUSY;
+	}
+	msleep(jiffies_to_msecs(DEFAULT_RATELIMIT_INTERVAL) + 200);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, 16);
+	busy += md_status(r) == OBMF_STATUS_BUSY;
+	KUNIT_EXPECT_EQ(test, busy, 21);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MEMDEV_NOT_READY), 21);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "callbacks suppressed"),
+			0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, ""), 0);
+}
+
+/*
+ * Reads queued when the driver unbinds: each gets one answer, its data
+ * or, once unpublished, the default busy; the channel is switched off
+ * once, and the image goes only after the last read of it (KASAN)
+ */
+static void obmf_test_md_unbind_reads(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct device *dev = &chan(f, 1)->fdev->adev.dev;
+	u8 req[7], one = 0x5a;
+	int i, ok, busy;
+
+	md_load_on(f, 1, &one, 1, 0xff);
+	memdev_read_req(req, OBMF_MEMDEV_READ, 0, MD_RD);
+	for (i = 0; i < 8; i++)
+		fake_inject(f, 1, 0, req, sizeof(req));
+	device_release_driver(dev);
+	flush_workqueue(f->core->wq);
+	ok = answers_with(f, 1, OBMF_STATUS_SUCCESS);
+	busy = answers_with(f, 1, OBMF_STATUS_BUSY);
+	KUNIT_EXPECT_EQ(test, ok + busy, 8);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), 8);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 2);
+	KUNIT_EXPECT_NULL(test, dev->driver);
+}
+
+/*
+ * An MTD device named @name is registered; the first in index order, as
+ * a lookup by name finds it, is @mtd if given
+ */
+static bool md_registered(struct kunit *test, const char *name,
+			  struct mtd_info *mtd)
+{
+	struct mtd_info *m = get_mtd_device_nm(name);
+
+	if (IS_ERR(m))
+		return false;
+	if (mtd)
+		KUNIT_EXPECT_PTR_EQ(test, m, mtd);
+	put_mtd_device(m);
+	return true;
+}
+
+/*
+ * One RAM-backed MTD device per channel while the driver is bound:
+ * MTD_RAM, MTD_CAP_RAM, DEVICE_SIZE and ERASE_SIZE of the binding's
+ * configuration, named by the channel, the function device its parent
+ */
+static void obmf_test_md_mtd(struct kunit *test)
+{
+	static const struct md_cfg big = { 0, SZ_1M, 64, MD_RD, 516, 16 };
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct device *dev = &chan(f, 1)->fdev->adev.dev;
+	struct mtd_info *mtd = md_mtd(f);
+
+	KUNIT_ASSERT_TRUE(test, md_bound(f));
+	KUNIT_ASSERT_NOT_NULL(test, mtd);
+	KUNIT_EXPECT_EQ(test, mtd->type, MTD_RAM);
+	KUNIT_EXPECT_EQ(test, mtd->flags, MTD_CAP_RAM);
+	KUNIT_EXPECT_EQ(test, mtd->size, MD_SIZE);
+	KUNIT_EXPECT_EQ(test, mtd->erasesize, SZ_1K);
+	KUNIT_EXPECT_EQ(test, mtd->writesize, 1);
+	KUNIT_EXPECT_STREQ(test, mtd->name, "fru");
+	KUNIT_EXPECT_PTR_EQ(test, mtd->dev.parent, dev);
+	KUNIT_EXPECT_TRUE(test, md_registered(test, "fru", mtd));
+	device_release_driver(dev);
+	KUNIT_EXPECT_FALSE(test, md_registered(test, "fru", NULL));
+	KUNIT_ASSERT_EQ(test, device_attach(dev), 1);
+	KUNIT_EXPECT_TRUE(test, md_registered(test, "fru", md_mtd(f)));
+	fake_unbind(f);
+
+	f = md_create(test, &big);
+	KUNIT_ASSERT_TRUE(test, md_bound(f));
+	mtd = md_mtd(f);
+	KUNIT_EXPECT_EQ(test, mtd->size, SZ_1M);
+	KUNIT_EXPECT_EQ(test, mtd->erasesize, SZ_64K);
+	KUNIT_EXPECT_TRUE(test, md_registered(test, "fru", mtd));
+}
+
+/*
+ * An erase fills whole erase blocks of the MTD device with 0xff, as
+ * flash; a misaligned one is refused. Erased is not written: an erase of
+ * the whole device, closed, commits nothing, and the channel stays off.
+ * Over a committed image, an erased block reads 0xff on the MTD device
+ * while the device is still served the image; closed, it commits
+ * nothing, as part of the image is not written again.
+ */
+static void obmf_test_md_erase(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct erase_info ei = { .addr = 0, .len = MD_SIZE };
+	struct mtd_info *mtd = md_mtd(f);
+	struct fake_rec *r;
+	u8 *img;
+
+	KUNIT_ASSERT_NOT_NULL(test, mtd);
+	img = kunit_kmalloc(test, 2 * SZ_1K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	KUNIT_EXPECT_EQ(test, mtd_erase(mtd, &ei), 0);
+	md_close_on(f, 1);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	r = md_req(f, OBMF_MEMDEV_READ, 0, 16);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_BUSY);
+
+	md_load_on(f, 1, NULL, 0, 0x3c);
+	ei.addr = SZ_1K;
+	ei.len = SZ_1K;
+	KUNIT_EXPECT_EQ(test, mtd_erase(mtd, &ei), 0);
+	KUNIT_EXPECT_EQ(test, md_rw(f, false, img, SZ_1K - 32, 64), 64);
+	KUNIT_EXPECT_NULL(test, memchr_inv(img, 0x3c, 32));
+	KUNIT_EXPECT_NULL(test, memchr_inv(img + 32, 0xff, 32));
+	md_close_on(f, 1);
+	r = md_req(f, OBMF_MEMDEV_READ, SZ_1K - 32, 64);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_ASSERT_EQ(test, md_len(r), 64);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0x3c, 64));
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 1);
+
+	ei.addr = 512;
+	KUNIT_EXPECT_EQ(test, mtd_erase(mtd, &ei), -EINVAL);
+	ei.addr = MD_SIZE - SZ_1K;
+	ei.len = 2 * SZ_1K;
+	KUNIT_EXPECT_EQ(test, mtd_erase(mtd, &ei), -EINVAL);
+	KUNIT_EXPECT_EQ(test, md_rw(f, false, img, 0, 4), 4);
+	KUNIT_EXPECT_NULL(test, memchr_inv(img, 0x3c, 4));
+}
+
+static int md_child(struct device *dev, void *data)
+{
+	int *n = data;
+
+	if (dev->type && !strcmp(dev->type->name, "mtd"))
+		(*n)++;
+	return 0;
+}
+
+/* The MTD devices under @dev, as user space finds them under it */
+static int md_children(struct device *dev)
+{
+	int n = 0;
+
+	device_for_each_child(dev, &n, md_child);
+	return n;
+}
+
+/*
+ * Unbound while a user holds the MTD device and the device reads: each
+ * read gets one answer; the user's reads and writes fail with -ENODEV,
+ * and the last put frees the image (KASAN). Without
+ * CONFIG_MTD_PARTITIONED_MASTER the held device is unregistered at once;
+ * with it, it stays under the function device and its name until the
+ * last put, beside the new one once the driver binds again.
+ */
+static void obmf_test_md_mtd_held(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct device *dev = &chan(f, 1)->fdev->adev.dev;
+	bool pm = IS_ENABLED(CONFIG_MTD_PARTITIONED_MASTER);
+	struct mtd_info *mtd;
+	u8 req[7], buf[4] = { 1, 2, 3, 4 };
+	size_t done = 0;
+	int i;
+
+	mtd = get_mtd_device(md_mtd(f), -1);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mtd);
+	KUNIT_ASSERT_EQ(test, md_rw(f, true, buf, 0, 4), 4);
+	KUNIT_EXPECT_EQ(test, md_children(dev), 1);
+	memdev_read_req(req, OBMF_MEMDEV_READ, 0, MD_RD);
+	for (i = 0; i < 8; i++)
+		fake_inject(f, 1, 0, req, sizeof(req));
+	device_release_driver(dev);
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test,
+			answers_with(f, 1, OBMF_STATUS_SUCCESS) +
+				answers_with(f, 1, OBMF_STATUS_BUSY),
+			8);
+	KUNIT_EXPECT_EQ(test, md_registered(test, "fru", mtd), pm);
+	KUNIT_EXPECT_EQ(test, md_children(dev), pm ? 1 : 0);
+	KUNIT_EXPECT_EQ(test, mtd_read(mtd, 0, 4, &done, buf), -ENODEV);
+	KUNIT_EXPECT_EQ(test, mtd_write(mtd, 0, 4, &done, buf), -ENODEV);
+	KUNIT_EXPECT_EQ(test, done, 0);
+
+	/* Bound again while held: the new device serves, the old one not */
+	KUNIT_ASSERT_EQ(test, device_attach(dev), 1);
+	KUNIT_EXPECT_EQ(test, md_children(dev), pm ? 2 : 1);
+	KUNIT_EXPECT_EQ(test, md_rw(f, true, buf, 0, 4), 4);
+	KUNIT_EXPECT_EQ(test, mtd_read(mtd, 0, 4, &done, buf), -ENODEV);
+
+	/* The last put: only the new one is left */
+	put_mtd_device(mtd);
+	KUNIT_EXPECT_EQ(test, md_children(dev), 1);
+	KUNIT_EXPECT_TRUE(test, md_registered(test, "fru", md_mtd(f)));
+}
+
+/*
+ * A partition of the MTD device, opened as /dev/mtdN would be: the image
+ * is held through the master, whatever the core passes; a write through
+ * the partition lands at its offset
+ */
+static void obmf_test_md_partition(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct mtd_info *mtd = md_mtd(f), *p;
+	u8 buf[4] = { 1, 2, 3, 4 }, img[4] = {};
+	size_t done = 0;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, mtd);
+	ret = mtd_add_partition(mtd, "obmf_test_md_part", SZ_1K, SZ_1K);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	p = list_first_entry(&mtd->partitions, struct mtd_info, part.node);
+	KUNIT_ASSERT_STREQ(test, p->name, "obmf_test_md_part");
+	KUNIT_ASSERT_EQ(test, __get_mtd_device(p), 0);
+	KUNIT_EXPECT_EQ(test, mtd_write(p, 0, 4, &done, buf), 0);
+	__put_mtd_device(p);
+	KUNIT_EXPECT_EQ(test, md_rw(f, false, img, SZ_1K, 4), 4);
+	KUNIT_EXPECT_MEMEQ(test, img, buf, 4);
+}
+
+/*
+ * The MTD device not registered: the probe fails, the channel is not
+ * switched on again, and the image is freed (KASAN). The probe runs in
+ * the case's thread, which the stand-in needs.
+ */
+static void obmf_test_md_mtd_fails(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct device *dev = &chan(f, 1)->fdev->adev.dev;
+	int writes;
+
+	KUNIT_ASSERT_TRUE(test, md_bound(f));
+	device_release_driver(dev);
+	writes = ch0_writes(f);
+	obmf_memdev_host_kunit_register_fails(test);
+	KUNIT_EXPECT_LE(test, device_attach(dev), 0);
+	KUNIT_EXPECT_FALSE(test, md_bound(f));
+	KUNIT_EXPECT_NULL(test, md_mtd(f));
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), writes);
+	KUNIT_EXPECT_EQ(test, md_children(dev), 0);
+}
+
+/* Two channels the device consumes: 4 KiB "fru" and 8 KiB "cart" */
+static const struct md_cfg md_two[] = {
+	{ 0, MD_SIZE, 1, MD_RD, 516, 16 },
+	{ 0, 2 * MD_SIZE, 2, MD_RD, 516, 16 },
+};
+
+static const char *const md_two_names[] = { "fru", "cart" };
+
+/*
+ * Commit an image of @val for channel @nr, which switches the channel on,
+ * and check a read of it on the wire
+ */
+static void md_fill(struct kunit *test, struct obmf_fake *f, int nr, u8 val)
+{
+	struct fake_rec *r;
+
+	md_load_on(f, nr, NULL, 0, val);
+	KUNIT_EXPECT_TRUE_MSG(test, md_enabled(f, nr), "ch%d", nr);
+	r = md_req_on(f, nr, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ_MSG(test, md_status(r), OBMF_STATUS_SUCCESS, "ch%d",
+			    nr);
+	KUNIT_ASSERT_EQ_MSG(test, md_len(r), MD_RD, "ch%d", nr);
+	KUNIT_EXPECT_NULL_MSG(test, memchr_inv(r->msg + 4, val, MD_RD), "ch%d",
+			      nr);
+}
+
+/*
+ * Two memory device channels the device consumes, of two sizes: each has
+ * its own function device, with its channel name and number, off until
+ * its image is committed, and its own MTD device of its own size under
+ * it; the device's reads on each channel are answered from that
+ * channel's image only, and a range only the larger image has is refused
+ * on the smaller one
+ */
+static void obmf_test_md_two_chans(struct kunit *test)
+{
+	struct obmf_fake *f = md_create_n(test, md_two, md_two_names, 2);
+	struct mtd_info *mtd[2];
+	struct fake_rec *r;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		struct device *dev = &chan(f, i + 1)->fdev->adev.dev;
+		char name[8], nr[8];
+
+		KUNIT_ASSERT_TRUE_MSG(test, md_bound_on(f, i + 1), "ch%d",
+				      i + 1);
+		KUNIT_EXPECT_FALSE_MSG(test, md_enabled(f, i + 1), "ch%d",
+				       i + 1);
+		snprintf(name, sizeof(name), "%s\n", md_two_names[i]);
+		snprintf(nr, sizeof(nr), "%d\n", i + 1);
+		sysfs_check(test, dev, dev->groups, "name", name);
+		sysfs_check(test, dev, dev->groups, "channel", nr);
+		KUNIT_EXPECT_EQ(test, md_children(dev), 1);
+		mtd[i] = md_mtd_on(f, i + 1);
+		KUNIT_ASSERT_NOT_NULL(test, mtd[i]);
+		KUNIT_EXPECT_PTR_EQ(test, mtd[i]->dev.parent, dev);
+		KUNIT_EXPECT_EQ(test, mtd[i]->size, md_two[i].size);
+		KUNIT_EXPECT_EQ(test, mtd[i]->erasesize,
+				md_two[i].erase_kb * SZ_1K);
+	}
+	KUNIT_EXPECT_PTR_NE(test, mtd[0], mtd[1]);
+
+	md_fill(test, f, 1, 0xa1);
+	md_fill(test, f, 2, 0xb2);
+	md_fill(test, f, 1, 0xc3);
+	r = md_req_on(f, 2, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xb2, MD_RD));
+	r = md_req_on(f, 2, OBMF_MEMDEV_READ, MD_SIZE, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xb2, MD_RD));
+	r = md_req_on(f, 1, OBMF_MEMDEV_READ, MD_SIZE, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_MEMDEV_ACCESS_DENIED);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MEMDEV_NOT_READY), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MEMDEV_REFUSED), 1);
+}
+
+/*
+ * Channel 1's driver unbound and bound again while the device reads
+ * channel 2: every read of channel 2 is answered from its image, its
+ * driver, MTD device and CHANNEL_ENABLE stay; channel 1 alone is
+ * switched off, answered busy by default, and comes back off, with a new
+ * MTD device whose image is not committed yet, until one is
+ */
+static void obmf_test_md_rebind_one(struct kunit *test)
+{
+	struct obmf_fake *f = md_create_n(test, md_two, md_two_names, 2);
+	struct device *dev1 = &chan(f, 1)->fdev->adev.dev;
+	struct device *dev2 = &chan(f, 2)->fdev->adev.dev;
+	struct mtd_info *mtd2 = md_mtd_on(f, 2);
+	int i, writes, ok;
+	struct fake_rec *r;
+	u8 req[7];
+
+	md_fill(test, f, 1, 0xa1);
+	md_fill(test, f, 2, 0xb2);
+	ok = answers_with(f, 2, OBMF_STATUS_SUCCESS);
+	writes = ch0_writes(f);
+	memdev_read_req(req, OBMF_MEMDEV_READ, 0, MD_RD);
+	for (i = 0; i < 8; i++)
+		fake_inject(f, 2, 0, req, sizeof(req));
+	device_release_driver(dev1);
+	for (i = 0; i < 8; i++)
+		fake_inject(f, 2, 0, req, sizeof(req));
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, answers_with(f, 2, OBMF_STATUS_SUCCESS), ok + 16);
+	KUNIT_EXPECT_EQ(test, answers_with(f, 2, OBMF_STATUS_BUSY), 0);
+	r = last_answer(f, 2);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xb2, MD_RD));
+
+	KUNIT_EXPECT_NULL(test, dev1->driver);
+	KUNIT_EXPECT_EQ(test, md_children(dev1), 0);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_TRUE(test, md_bound_on(f, 2));
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 2));
+	KUNIT_EXPECT_PTR_EQ(test, md_mtd_on(f, 2), mtd2);
+	KUNIT_EXPECT_EQ(test, md_children(dev2), 1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), writes + 1);
+	r = md_req_on(f, 1, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_BUSY);
+
+	KUNIT_ASSERT_EQ(test, device_attach(dev1), 1);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), writes + 1);
+	KUNIT_EXPECT_EQ(test, md_children(dev1), 1);
+	r = md_req_on(f, 1, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_BUSY);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MEMDEV_NOT_READY), 1);
+	r = md_req_on(f, 2, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xb2, MD_RD));
+	KUNIT_EXPECT_PTR_EQ(test, md_mtd_on(f, 2), mtd2);
+	md_fill(test, f, 1, 0xc3);
+}
+
+/*
+ * Each channel's MTD device is named by its channel, and a lookup by name
+ * finds it, not by its function device's name; a name of the field's
+ * full 16 bytes is kept whole
+ */
+static void obmf_test_md_names(struct kunit *test)
+{
+	static const char *const name[] = { "fru", "cart-0123456789a" };
+	struct obmf_fake *f = md_create_n(test, md_two, name, 2);
+	int i;
+
+	for (i = 1; i <= 2; i++) {
+		struct device *dev = &chan(f, i)->fdev->adev.dev;
+		struct mtd_info *mtd = md_mtd_on(f, i);
+
+		KUNIT_ASSERT_NOT_NULL(test, mtd);
+		KUNIT_EXPECT_STREQ(test, chan(f, i)->info.name, name[i - 1]);
+		KUNIT_EXPECT_STREQ(test, mtd->name, name[i - 1]);
+		KUNIT_EXPECT_TRUE(test, md_registered(test, name[i - 1], mtd));
+		KUNIT_EXPECT_FALSE(test,
+				   md_registered(test, dev_name(dev), NULL));
+	}
+}
+
+/*
+ * The name of an MTD device held past the unbind and past the removal of
+ * the device stays readable until the last put (KASAN). Bound again while
+ * held, the new MTD device has the same name; with
+ * CONFIG_MTD_PARTITIONED_MASTER the held one is still registered, and a
+ * lookup by name finds it first.
+ */
+static void obmf_test_md_name_held(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct device *dev = &chan(f, 1)->fdev->adev.dev;
+	bool pm = IS_ENABLED(CONFIG_MTD_PARTITIONED_MASTER);
+	struct mtd_info *mtd;
+
+	mtd = get_mtd_device(md_mtd(f), -1);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mtd);
+	device_release_driver(dev);
+	KUNIT_EXPECT_STREQ(test, mtd->name, "fru");
+	KUNIT_ASSERT_EQ(test, device_attach(dev), 1);
+	KUNIT_ASSERT_NOT_NULL(test, md_mtd(f));
+	KUNIT_EXPECT_STREQ(test, md_mtd(f)->name, "fru");
+	KUNIT_EXPECT_TRUE(test,
+			  md_registered(test, "fru", pm ? mtd : md_mtd(f)));
+	fake_unbind(f);
+	KUNIT_EXPECT_STREQ(test, mtd->name, "fru");
+	put_mtd_device(mtd);
+}
+
+/*
+ * A channel without a name, none given or one the host does not take
+ * (not UTF-8), leaves the MTD core's default, its function device's
+ * name: never an empty one
+ */
+static void obmf_test_md_no_name(struct kunit *test)
+{
+	static const char *const name[] = { NULL, "\xc3\x28" };
+	struct obmf_fake *f = md_create_n(test, md_two, name, 2);
+	int i;
+
+	for (i = 1; i <= 2; i++) {
+		struct device *dev = &chan(f, i)->fdev->adev.dev;
+		struct mtd_info *mtd = md_mtd_on(f, i);
+
+		KUNIT_EXPECT_STREQ(test, chan(f, i)->info.name, "");
+		KUNIT_ASSERT_NOT_NULL(test, mtd);
+		KUNIT_EXPECT_STREQ(test, mtd->name, dev_name(dev));
+		KUNIT_EXPECT_TRUE(test,
+				  md_registered(test, dev_name(dev), mtd));
+	}
+}
+
+/* The value of channel 0 write @k (from 0), U8_MAX if none */
+static u8 md_write_val(struct obmf_fake *f, int k)
+{
+	int i = -1;
+
+	while ((i = fake_find(f, i + 1, FAKE_SEND, 0, 0)) >= 0) {
+		if (f->log[i].msg[4] != FAKE_SHORT_WRITE || k--)
+			continue;
+		return f->log[i].msg[10];
+	}
+	return U8_MAX;
+}
+
+/*
+ * What a close commits: the record of bytes written is the device's, not
+ * a writer's. Half the image, closed, commits nothing; the other half,
+ * closed, commits the whole, as two writers each writing half would.
+ * While a new image is only staged, the device is served the committed
+ * one, and the MTD device reads back the staged bytes.
+ */
+static void obmf_test_md_commit_rules(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct fake_rec *r;
+	u8 *img;
+
+	img = kunit_kmalloc(test, MD_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	memset(img, 0xa1, MD_SIZE / 2);
+	memset(img + MD_SIZE / 2, 0xb2, MD_SIZE / 2);
+	KUNIT_ASSERT_EQ(test, md_rw(f, true, img, 0, MD_SIZE / 2), MD_SIZE / 2);
+	md_close_on(f, 1);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	KUNIT_ASSERT_EQ(test,
+			md_rw(f, true, img + MD_SIZE / 2, MD_SIZE / 2,
+			      MD_SIZE / 2),
+			MD_SIZE / 2);
+	md_close_on(f, 1);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	r = md_req(f, OBMF_MEMDEV_READ, MD_SIZE / 2 - 32, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xa1, 32));
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 36, 0xb2, 32));
+
+	/* a new image staged, not closed: the device reads the old one */
+	memset(img, 0xc3, MD_SIZE);
+	KUNIT_ASSERT_EQ(test, md_rw(f, true, img, 0, MD_SIZE), MD_SIZE);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xa1, MD_RD));
+	memset(img, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_rw(f, false, img, 0, MD_RD), MD_RD);
+	KUNIT_EXPECT_NULL(test, memchr_inv(img, 0xc3, MD_RD));
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 1);
+}
+
+/*
+ * A new image, committed while the channel is on: the channel goes off,
+ * the image is put in place, the channel goes on again, so the device
+ * sees a new device; the same bytes committed again change nothing on
+ * the device
+ */
+static void obmf_test_md_recommit(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct fake_rec *r;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 1);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, 0), FAKE_SW_ON);
+	md_load_on(f, 1, NULL, 0, 0xb2);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 3);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, 1), FAKE_SW_OFF);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, 2), FAKE_SW_ON);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xb2, MD_RD));
+	md_load_on(f, 1, NULL, 0, 0xb2);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 3);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xb2, MD_RD));
+}
+
+/*
+ * Reads of the old image the device sent before a new one is committed:
+ * each is answered from the old image, the last after the channel went
+ * off and all before it goes on again; the commit returns once they are,
+ * and the device's reads after it get the new image
+ */
+static void obmf_test_md_swap_drains(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	int i, k, off = -1, on = -1, last = -1, sent;
+	u8 req[7], *img;
+	struct fake_rec *r;
+	ktime_t t;
+
+	img = kunit_kmalloc(test, MD_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	sent = fake_count(f, FAKE_SEND, 1, 1);
+	WRITE_ONCE(f->send_sleep_chans, BIT(1));
+	WRITE_ONCE(f->send_sleep_ms, 150);
+	memdev_read_req(req, OBMF_MEMDEV_READ, 0, MD_RD);
+	for (i = 0; i < 3; i++)
+		fake_inject(f, 1, 0, req, sizeof(req));
+	memset(img, 0xb2, MD_SIZE);
+	KUNIT_ASSERT_EQ(test, md_rw(f, true, img, 0, MD_SIZE), MD_SIZE);
+	t = ktime_get();
+	md_close_on(f, 1);
+	KUNIT_EXPECT_GE(test, ktime_ms_delta(ktime_get(), t), 300);
+	WRITE_ONCE(f->send_sleep_ms, 0);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), sent + 3);
+	for (i = -1, k = 0;
+	     (i = fake_find(f, i + 1, FAKE_SEND, -1, -1)) >= 0;) {
+		if (f->log[i].msg[0] == 1 &&
+		    (f->log[i].msg[1] & OBMF_HDR_RQRESP)) {
+			if (k++ >= sent) {
+				KUNIT_EXPECT_NULL(test,
+						  memchr_inv(f->log[i].msg + 4,
+							     0xa1, 16));
+				last = i;
+			}
+		} else if (!f->log[i].msg[0] &&
+			   f->log[i].msg[4] == FAKE_SHORT_WRITE) {
+			if (f->log[i].msg[10] == FAKE_SW_ON)
+				on = i;
+			else if (f->log[i].msg[10] == FAKE_SW_OFF && off < 0)
+				off = i;
+		}
+	}
+	KUNIT_EXPECT_GT(test, off, 0);
+	KUNIT_EXPECT_GT(test, last, off);
+	KUNIT_EXPECT_GT(test, on, last);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xb2, MD_RD));
+}
+
+/*
+ * A switch-on the device does not take is tried again, apart, up to its
+ * bound, then reported once and counted, the channel left off; the next
+ * commit, of the same bytes, tries again and switches it on
+ */
+static void obmf_test_md_switch_retry(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	long n;
+
+	WRITE_ONCE(f->ch0_write_ret, -EIO);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_ASSERT_EQ(test,
+			read_poll_timeout(ev_cnt, n, n >= 1, 10000,
+					  FAKE_WAIT_MS * 1000, false, f->core,
+					  OBMF_EV_SWITCH_FAILED),
+			0);
+	msleep(500);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 5);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	WRITE_ONCE(f->ch0_write_ret, 0);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 6);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+}
+
+/*
+ * The device takes every switch-on but its answers are lost (the send
+ * fails -ETIMEDOUT: "the device may have taken it"): the channel is on
+ * with the first image though no switch-on was answered. A new image
+ * still goes in with the channel off: off, then on.
+ */
+static void obmf_test_md_on_unknown(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	long n;
+
+	WRITE_ONCE(f->ch0_taken_ret, -ETIMEDOUT);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_ASSERT_EQ(test,
+			read_poll_timeout(ev_cnt, n, n >= 1, 10000,
+					  FAKE_WAIT_MS * 1000, false, f->core,
+					  OBMF_EV_SWITCH_FAILED),
+			0);
+	msleep(500);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 5);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	WRITE_ONCE(f->ch0_taken_ret, 0);
+	md_load_on(f, 1, NULL, 0, 0xb2);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 7);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, 5), FAKE_SW_OFF);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, 6), FAKE_SW_ON);
+}
+
+/*
+ * The device takes the switch-on but its answer is lost on the way:
+ * channel 0 is held for that answer. The four retries each wait for the
+ * answer and are refused, nothing sent, one "reply owed" line; the switch
+ * is then reported once and the retries stop. Nothing is reset, the core
+ * stays live and the hold stays.
+ */
+static void obmf_test_md_switch_answer_lost_held(struct kunit *test)
+{
+	static const char *const fru[] = { "fru" };
+	struct obmf_fake *f;
+	struct obmf_channel *ch0;
+	long n;
+
+	f = md_create_ops(test, &md_dflt, fru, 1, &fake_ops);
+	ch0 = f->core->ch0;
+	WRITE_ONCE(f->ch0_lost, true);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_ASSERT_EQ(test,
+			read_poll_timeout(ev_cnt, n, n >= 1, 10000,
+					  2 * FAKE_WAIT_MS * 1000, false,
+					  f->core, OBMF_EV_SWITCH_FAILED),
+			0);
+	/* A sixth try would be refused one retry delay and one wait later */
+	msleep(1500);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch0, OBMF_CH_TIMEOUTS), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch0, OBMF_CH_HELD_REFUSED), 4);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_HELD), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch0, OBMF_CH_RX_LATE), 0);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESETS), 0);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch0->slot.held));
+}
+
+/*
+ * A channel an earlier binding left on, whose switch-off at this probe
+ * fails too: reported, and the first commit then switches it off before
+ * the image goes in place, and on again
+ */
+static void obmf_test_md_left_on(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct obmf_channel *ch = chan(f, 1);
+	struct device *dev = &ch->fdev->adev.dev;
+
+	device_release_driver(dev);
+	WRITE_ONCE(ch->may_be_on, true);
+	WRITE_ONCE(f->ch0_write_ret, -EIO);
+	KUNIT_ASSERT_EQ(test, device_attach(dev), 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 1);
+	WRITE_ONCE(f->ch0_write_ret, 0);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 3);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, 1), FAKE_SW_OFF);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, 2), FAKE_SW_ON);
+}
+
+/*
+ * A writer still holding the MTD device closes it after the driver
+ * unbound, a whole new image written: nothing is committed and no
+ * channel 0 write follows the unbind's switch-off
+ */
+static void obmf_test_md_unbind_fence(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct device *dev = &chan(f, 1)->fdev->adev.dev;
+	struct mtd_info *mtd;
+	size_t done;
+	u8 *img;
+
+	img = kunit_kmalloc(test, MD_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	mtd = get_mtd_device(md_mtd(f), -1);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mtd);
+	memset(img, 0xb2, MD_SIZE);
+	KUNIT_EXPECT_EQ(test, mtd_write(mtd, 0, MD_SIZE, &done, img), 0);
+	device_release_driver(dev);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 2);
+	mtd_sync(mtd);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 2);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	put_mtd_device(mtd);
+}
+
+/* The switch_failed count when the function device's driver had unbound */
+static struct {
+	struct device *dev;
+	struct obmf_core *core;
+	bool seen;
+	long switch_failed;
+} md_unbound;
+
+static int md_unbound_notify(struct notifier_block *nb, unsigned long action,
+			     void *data)
+{
+	if (action == BUS_NOTIFY_UNBOUND_DRIVER && data == md_unbound.dev) {
+		md_unbound.switch_failed =
+			ev_cnt(md_unbound.core, OBMF_EV_SWITCH_FAILED);
+		md_unbound.seen = true;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block md_unbound_nb = {
+	.notifier_call = md_unbound_notify,
+};
+
+static void md_unbound_unwatch(void *bus)
+{
+	bus_unregister_notifier(bus, &md_unbound_nb);
+}
+
+/*
+ * Unbinds the core, the device still there (@attached) or gone. The bus
+ * notifies BUS_NOTIFY_UNBOUND_DRIVER after the driver's devres actions,
+ * the switch-off among them, and before the core is freed.
+ */
+static void md_unbind_core(struct obmf_fake *f, bool attached)
+{
+	struct device *dev = &chan(f, 1)->fdev->adev.dev;
+	const struct bus_type *bus = dev->bus;
+
+	memset(&md_unbound, 0, sizeof(md_unbound));
+	md_unbound.dev = dev;
+	md_unbound.core = f->core;
+	KUNIT_ASSERT_EQ(f->test, bus_register_notifier(bus, &md_unbound_nb), 0);
+	KUNIT_ASSERT_EQ(f->test,
+			kunit_add_action_or_reset(f->test, md_unbound_unwatch,
+						  (void *)bus),
+			0);
+	f->attached = attached;
+	fake_unbind(f);
+	kunit_release_action(f->test, md_unbound_unwatch, (void *)bus);
+	KUNIT_EXPECT_TRUE(f->test, md_unbound.seen);
+}
+
+/*
+ * A USB disconnect with the channel on: the unbind's switch-off fails
+ * -ENODEV, the device being gone, and is neither logged nor counted
+ */
+static void obmf_test_md_unplug_on(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct test_log *log = md_log_text(test, f, "not switched");
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_ASSERT_TRUE(test, md_enabled(f, 1));
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(chan(f, 1)->may_be_on));
+	md_unbind_core(f, false);
+	KUNIT_EXPECT_EQ(test, md_unbound.switch_failed, 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "not switched"), 0);
+}
+
+/*
+ * A software unbind with the channel on, the device there: the device
+ * refuses the switch-off and keeps the channel on, which is logged and
+ * counted
+ */
+static void obmf_test_md_unbind_off_refused(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct test_log *log = md_log_text(test, f, "not switched");
+	int writes;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_ASSERT_TRUE(test, md_enabled(f, 1));
+	writes = ch0_writes(f);
+	WRITE_ONCE(f->ch0_write_status, OBMF_STATUS_BUSY);
+	md_unbind_core(f, true);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), writes + 1);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_EQ(test, md_unbound.switch_failed, 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "not switched off"), 1);
+}
+
+/*
+ * A software unbind with the channel on, the switch-off failing as the
+ * device goes (-ENODEV) or as the stop ends it (-ESHUTDOWN): neither is
+ * logged nor counted
+ */
+static void obmf_test_md_unbind_off_gone(struct kunit *test, int err)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct test_log *log = md_log_text(test, f, "not switched");
+	int writes;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_ASSERT_TRUE(test, md_enabled(f, 1));
+	writes = ch0_writes(f);
+	WRITE_ONCE(f->ch0_write_ret, err);
+	md_unbind_core(f, true);
+	KUNIT_EXPECT_EQ(test, md_unbound.switch_failed, 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "not switched"), 0);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), writes + 1);
+}
+
+static void obmf_test_md_unbind_off_enodev(struct kunit *test)
+{
+	obmf_test_md_unbind_off_gone(test, -ENODEV);
+}
+
+static void obmf_test_md_unbind_off_ended(struct kunit *test)
+{
+	obmf_test_md_unbind_off_gone(test, -ESHUTDOWN);
+}
+
+/*
+ * A software unbind with the channel on, the device there but stopped by
+ * a transport failure, which the core reported: the unbind stops the
+ * transport first, so the switch-off fails -ENODEV with nothing sent and
+ * is neither logged nor counted
+ */
+static void obmf_test_md_unbind_failed_on(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct test_log *log = md_log_text(test, f, "not switched");
+	int writes;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(chan(f, 1)->may_be_on));
+	obmf_core_fatal(f->core, -EIO);
+	KUNIT_ASSERT_EQ(test, obmf_core_state(f->core), OBMF_FAILED);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_FATAL), 1);
+	writes = ch0_writes(f);
+	md_unbind_core(f, true);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), writes);
+	KUNIT_EXPECT_EQ(test, md_unbound.switch_failed, 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "not switched"), 0);
+}
+
+/*
+ * The memory device's driver unbound alone, the channel on, after a
+ * transport failure stopped the device: the switch-off fails -EIO, which
+ * is logged once and counted
+ */
+static void obmf_test_md_unbind_driver_failed(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct test_log *log = md_log_text(test, f, "not switched");
+	struct device *dev = &chan(f, 1)->fdev->adev.dev;
+	int writes;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(chan(f, 1)->may_be_on));
+	obmf_core_fatal(f->core, -EIO);
+	KUNIT_ASSERT_EQ(test, obmf_core_state(f->core), OBMF_FAILED);
+	writes = ch0_writes(f);
+	device_release_driver(dev);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), writes);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 1);
+	KUNIT_EXPECT_EQ(test,
+			test_log_lines(test, log, "not switched off: -EIO"), 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "not switched"), 1);
+}
+
+/*
+ * The first commit, with the channel off, while the send of an answer is
+ * blocked: the commit takes the image's lock for the copy only and does
+ * not wait for the send
+ */
+static void obmf_test_md_commit_blocked_send(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	unsigned int sends = READ_ONCE(f->sends);
+	u8 req[7];
+	ktime_t t;
+
+	WRITE_ONCE(f->send_sleep_chans, BIT(1));
+	WRITE_ONCE(f->send_sleep_ms, 1000);
+	fake_inject(f, 1, 0, req, memdev_read_req(req, OBMF_MEMDEV_READ, 0, 8));
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + 1));
+	t = ktime_get();
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), t), 500);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	WRITE_ONCE(f->send_sleep_ms, 0);
+	flush_workqueue(f->core->wq);
+}
+
+/*
+ * A commit while the device is suspended: the switch-on is refused, is
+ * not counted as a failed try, and goes out after the resume
+ */
+static void obmf_test_md_commit_suspended(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	bool on;
+
+	KUNIT_ASSERT_EQ(test, obmf_core_quiesce(f->core), 0);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	msleep(1500);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 0);
+	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
+	KUNIT_EXPECT_EQ(test,
+			read_poll_timeout(md_enabled, on, on, 10000,
+					  FAKE_WAIT_MS * 1000, false, f, 1),
+			0);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 1);
+}
+
+/* A read on channel @nr whose answer's send fails, then its reset */
+static void md_lose_answer(struct obmf_fake *f, int nr)
+{
+	u8 req[7];
+
+	WRITE_ONCE(f->answer_once, true);
+	WRITE_ONCE(f->answer_ret, -EIO);
+	fake_inject(f, nr, 0, req,
+		    memdev_read_req(req, OBMF_MEMDEV_READ, 0, 8));
+	flush_workqueue(f->core->wq);
+	flush_work(&chan(f, nr)->reset_work);
+}
+
+/*
+ * An answer whose send fails resets the channel alone, by CHANNEL_RESET:
+ * the driver's write keeps CHANNEL_ENABLE set and is the only write,
+ * RESET_DONE is read, the reset is counted and logged once, and the next
+ * read is answered from the image. Channel 2's requests are answered
+ * meanwhile.
+ */
+static void obmf_test_md_ch_reset(struct kunit *test)
+{
+	static const char *const names[] = { "fru", "fru2" };
+	const struct md_cfg c[2] = { md_dflt, md_dflt };
+	struct obmf_fake *f;
+	struct test_log *log;
+	struct fake_rec *r;
+	int n, m, w;
+	long errs, e;
+	u8 req[7];
+
+	f = md_create_ops(test, c, names, 2, &fake_ops);
+	log = md_log_text(test, f, "reset");
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	md_load_on(f, 2, NULL, 0, 0xb2);
+	WRITE_ONCE(f->chreset_nr, 1);
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, f->chresets, 1);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, 2), FAKE_RESET_ON);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESETS), 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET), 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "channel 1: reset"), 1);
+	KUNIT_EXPECT_EQ(test,
+			test_log_lines(test, log,
+				       "reset: 0 device requests discarded"),
+			1);
+	/* the channel stayed on, or was switched on again (Errata 1) */
+	obmf_memdev_host_kunit_flush(chan(f, 1)->fdev);
+	w = ch0_writes(f);
+	KUNIT_EXPECT_EQ(test, w, 3 + FAKE_RESWITCH);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(chan(f, 1)->may_be_on));
+	KUNIT_EXPECT_FALSE(test, chan(f, 1)->reset_drop);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xa1, MD_RD));
+
+	/* RESET_DONE late: channel 2 is served during the reset */
+	WRITE_ONCE(f->chreset_never, true);
+	WRITE_ONCE(f->answer_once, true);
+	WRITE_ONCE(f->answer_ret, -EIO);
+	errs = ch_cnt(chan(f, 1), OBMF_CH_TX_ERRORS);
+	fake_inject(f, 1, 0, req, memdev_read_req(req, OBMF_MEMDEV_READ, 0, 8));
+	KUNIT_ASSERT_EQ(test,
+			read_poll_timeout(ch_cnt, e, e > errs, 1000, 500 * 1000,
+					  false, chan(f, 1), OBMF_CH_TX_ERRORS),
+			0);
+	n = fake_count(f, FAKE_SEND, 2, 1);
+	fake_inject(f, 2, 0, req,
+		    memdev_read_req(req, OBMF_MEMDEV_READ, 0, MD_RD));
+	KUNIT_EXPECT_EQ(test,
+			read_poll_timeout(fake_count, m, m > n, 1000,
+					  500 * 1000, false, f, FAKE_SEND, 2,
+					  1),
+			0);
+	KUNIT_EXPECT_TRUE(test, work_busy(&chan(f, 1)->reset_work));
+	r = last_answer(f, 2);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	WRITE_ONCE(f->chreset_never, false);
+	scoped_guard(spinlock_irqsave, &f->lock)
+		f->mem[fake_ch_off(f, 1) + FAKE_CH_STATUS] |=
+			OBMF_CH_STATUS_RESET_DONE;
+	flush_work(&chan(f, 1)->reset_work);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESETS), 2);
+}
+
+/*
+ * The device's read sent before it took the reset reaches the host
+ * before the reset's answer: dropped and counted, not answered; the next
+ * read, after the answer, is answered, the channel on throughout.
+ */
+static void obmf_test_md_ch_reset_stale(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct fake_rec *r;
+	int answers, w;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	f->chreset_stale_len =
+		memdev_read_req(f->chreset_stale, OBMF_MEMDEV_READ, 8, 8);
+	answers = fake_count(f, FAKE_SEND, 1, 1);
+	md_lose_answer(f, 1);
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, f->chresets, 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESET_DROPPED), 1);
+	/* the lost answer's send only */
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), answers + 1);
+	obmf_memdev_host_kunit_flush(chan(f, 1)->fdev);
+	w = ch0_writes(f);
+	KUNIT_EXPECT_EQ(test, w, 2 + FAKE_RESWITCH);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_EQ(test, md_write_val(f, 1), FAKE_RESET_ON);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESET_DROPPED), 1);
+}
+
+/*
+ * A commit whose drain loses an answer, against the channel reset that
+ * starts: the hooks that try to put the reset's write before the
+ * commit's switch on, and after it, and what the device and the host had
+ * at each step
+ */
+static struct {
+	bool after;
+	struct completion reset_seen, on_seen, op_seen;
+	u8 seq[8];
+	unsigned int nseq, unrecorded;
+	bool reset, polled, maybe_at_poll, on_at_poll, locked_at_reset;
+	bool reset_in_drain, op_called;
+} md_ord;
+
+static void md_order_ch0(struct obmf_fake *f, bool write, u32 addr, u8 val)
+{
+	struct obmf_channel *ch = chan(f, 1);
+	u32 ctl = fake_ch_off(f, 1) + FAKE_CH_CONTROL;
+
+	if (!write) {
+		/* the reset's first poll after its write */
+		if (addr == fake_ch_off(f, 1) + FAKE_CH_STATUS &&
+		    md_ord.reset && !md_ord.polled) {
+			md_ord.polled = true;
+			md_ord.maybe_at_poll = READ_ONCE(ch->may_be_on);
+			md_ord.on_at_poll = md_enabled(f, 1);
+		}
+		return;
+	}
+	if (addr != ctl)
+		return;
+	if (md_ord.nseq < ARRAY_SIZE(md_ord.seq))
+		md_ord.seq[md_ord.nseq++] = val;
+	/* the record is set before the device can take an on */
+	if (val & OBMF_CH_CONTROL_ENABLE && !READ_ONCE(ch->may_be_on))
+		md_ord.unrecorded++;
+	if (val & OBMF_CH_CONTROL_RESET) {
+		md_ord.reset = true;
+		md_ord.locked_at_reset =
+			obmf_memdev_host_kunit_committing(ch->fdev);
+		complete(&md_ord.reset_seen);
+	} else if (val & OBMF_CH_CONTROL_ENABLE) {
+		complete(&md_ord.on_seen);
+	}
+}
+
+/* After: the channel reset starts once the commit switched the channel on */
+static void md_order_reset_hook(struct obmf_core *core)
+{
+	wait_for_completion_timeout(&md_ord.on_seen,
+				    msecs_to_jiffies(FAKE_WAIT_MS));
+}
+
+static void md_order_op(struct obmf_channel *ch)
+{
+	WRITE_ONCE(md_ord.op_called, true);
+	complete(&md_ord.op_seen);
+}
+
+/*
+ * Before: in the commit's drain, with the channel off and the commit
+ * lock held, the reset is let run up to its driver's operation, then
+ * given 300 ms to reach the device before the commit goes on
+ */
+static void md_order_flush(struct obmf_fdev *fdev)
+{
+	flush_work(&fdev->ch->work);
+	wait_for_completion_timeout(&md_ord.op_seen,
+				    msecs_to_jiffies(FAKE_WAIT_MS));
+	md_ord.reset_in_drain =
+		wait_for_completion_timeout(&md_ord.reset_seen, HZ * 3 / 10);
+}
+
+static void md_order_off(void *data)
+{
+	struct obmf_fake *f = data;
+
+	WRITE_ONCE(obmf_core_kunit_ch_reset_start_hook, NULL);
+	WRITE_ONCE(obmf_core_kunit_ch_reset_op_hook, NULL);
+	f->ch0_hook = NULL;
+}
+
+static void md_order_run(struct obmf_fake *f, bool after, u8 val)
+{
+	static const u8 seq[] = { FAKE_SW_OFF, FAKE_SW_ON, FAKE_RESET_ON,
+				  FAKE_SW_ON };
+	const unsigned int nseq = 3 + FAKE_RESWITCH;
+	struct kunit *test = f->test;
+	struct obmf_channel *ch = chan(f, 1);
+	unsigned int sends = READ_ONCE(f->sends);
+	struct fake_rec *r;
+	long resets = ch_cnt(ch, OBMF_CH_RESETS);
+	u8 req[7];
+
+	memset(&md_ord, 0, sizeof(md_ord));
+	md_ord.after = after;
+	init_completion(&md_ord.reset_seen);
+	init_completion(&md_ord.on_seen);
+	init_completion(&md_ord.op_seen);
+	WRITE_ONCE(obmf_core_kunit_ch_reset_op_hook, md_order_op);
+	if (after)
+		WRITE_ONCE(obmf_core_kunit_ch_reset_start_hook,
+			   md_order_reset_hook);
+	else
+		kunit_activate_static_stub(test, obmf_fdev_flush,
+					   md_order_flush);
+	/* a read whose answer fails while the commit's drain waits for it */
+	WRITE_ONCE(f->send_sleep_chans, BIT(1));
+	WRITE_ONCE(f->send_sleep_ret, -EIO);
+	WRITE_ONCE(f->send_sleep_ms, 200);
+	fake_inject(f, 1, 0, req, memdev_read_req(req, OBMF_MEMDEV_READ, 0, 8));
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + 1));
+	md_load_on(f, 1, NULL, 0, val);
+	WRITE_ONCE(f->send_sleep_ms, 0);
+	WRITE_ONCE(f->send_sleep_ret, 0);
+	WRITE_ONCE(f->send_sleep_chans, 0);
+	if (!after)
+		kunit_deactivate_static_stub(test, obmf_fdev_flush);
+	flush_work(&ch->reset_work);
+	WRITE_ONCE(obmf_core_kunit_ch_reset_start_hook, NULL);
+	WRITE_ONCE(obmf_core_kunit_ch_reset_op_hook, NULL);
+	/* the flush of the order before took the completion */
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(md_ord.op_called));
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), resets + 1);
+	/*
+	 * the commit's off and on, then the reset with ENABLE, nothing else;
+	 * in Errata 1 (3 Dec 2026) the reset alone, then the on again
+	 */
+	KUNIT_EXPECT_EQ(test, md_ord.nseq, nseq);
+	KUNIT_EXPECT_MEMEQ(test, md_ord.seq, seq, nseq);
+	/* the reset waited for the commit's lock: not in the image change */
+	KUNIT_EXPECT_FALSE(test, md_ord.reset_in_drain);
+	KUNIT_EXPECT_TRUE(test, md_ord.locked_at_reset);
+	KUNIT_EXPECT_TRUE(test, md_ord.polled);
+	KUNIT_EXPECT_EQ(test, md_ord.on_at_poll, !FAKE_RESWITCH);
+	KUNIT_EXPECT_TRUE(test, md_ord.maybe_at_poll);
+	KUNIT_EXPECT_EQ(test, md_ord.unrecorded, 0);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->may_be_on));
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, val, MD_RD));
+}
+
+/*
+ * A commit whose drain loses an answer resets the channel while the
+ * commit puts the new image in place and switches the channel on. The
+ * reset's write is made under the commit lock: let run in the commit's
+ * drain, it waits for the commit's on, and started after that on it
+ * comes after it too. Each time the device sees the commit's off and on,
+ * then CHANNEL_RESET with CHANNEL_ENABLE, and ends with the channel on
+ * and the new image; the host's record of the switch is set before each
+ * write that switches the channel on.
+ */
+static void obmf_test_md_ch_reset_commit_order(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	f->ch0_hook = md_order_ch0;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, md_order_off, f),
+			0);
+	md_order_run(f, false, 0xb1);
+	md_order_run(f, true, 0xb2);
+}
+
+/* A lost answer on channel 1, its reset left running */
+static void md_lose_answer_nowait(struct obmf_fake *f)
+{
+	struct kunit *test = f->test;
+	u8 req[7];
+	long errs = ch_cnt(chan(f, 1), OBMF_CH_TX_ERRORS), e;
+
+	WRITE_ONCE(f->answer_once, true);
+	WRITE_ONCE(f->answer_ret, -EIO);
+	fake_inject(f, 1, 0, req, memdev_read_req(req, OBMF_MEMDEV_READ, 0, 8));
+	KUNIT_ASSERT_EQ(test,
+			read_poll_timeout(ch_cnt, e, e > errs, 1000, 500 * 1000,
+					  false, chan(f, 1), OBMF_CH_TX_ERRORS),
+			0);
+	msleep(50);
+	KUNIT_ASSERT_TRUE(test, work_busy(&chan(f, 1)->reset_work));
+}
+
+/*
+ * A suspend during a channel reset ends it at its next channel 0
+ * request, nothing reported; the resume runs it again, whole. An unbind
+ * during one waits for its end, within its bound.
+ */
+static void obmf_test_md_ch_reset_fences(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	ktime_t t;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->chreset_never, true);
+	md_lose_answer_nowait(f);
+	KUNIT_ASSERT_EQ(test, obmf_core_quiesce(f->core), 0);
+	KUNIT_EXPECT_FALSE(test, work_busy(&chan(f, 1)->reset_work));
+	KUNIT_EXPECT_EQ(test, f->chresets, 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESETS), 0);
+	WRITE_ONCE(f->chreset_never, false);
+	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
+	flush_workqueue(f->core->wq);
+	flush_work(&chan(f, 1)->reset_work);
+	KUNIT_EXPECT_EQ(test, f->chresets, 2);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESETS), 1);
+	KUNIT_EXPECT_FALSE(test, chan(f, 1)->reset_drop);
+
+	WRITE_ONCE(f->chreset_never, true);
+	md_lose_answer_nowait(f);
+	t = ktime_get();
+	fake_unbind(f);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), t),
+			2 * OBMF_DEFAULT_TIMEOUT_MS + 500);
+	KUNIT_EXPECT_EQ(test, f->chresets, 3);
+}
+
+/* The channel reset writes seen on channel 1, and the commit lock then */
+static struct {
+	unsigned int resets;
+	bool locked;
+} md_held;
+
+static void md_held_ch0(struct obmf_fake *f, bool write, u32 addr, u8 val)
+{
+	if (!write || addr != fake_ch_off(f, 1) + FAKE_CH_CONTROL ||
+	    !(val & OBMF_CH_CONTROL_RESET))
+		return;
+	md_held.resets++;
+	md_held.locked = obmf_memdev_host_kunit_committing(chan(f, 1)->fdev);
+}
+
+static void md_held_off(void *data)
+{
+	struct obmf_fake *f = data;
+
+	f->ch0_hook = NULL;
+}
+
+/*
+ * The channel reset's write carries CHANNEL_ENABLE as the driver holds
+ * it, made under its commit lock: before the first image, the channel
+ * off, CHANNEL_RESET alone, and the channel stays off; with an image,
+ * the channel on, CHANNEL_RESET with CHANNEL_ENABLE, and it stays on. No
+ * write follows either.
+ */
+static void obmf_test_md_ch_reset_held_enable(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct obmf_channel *ch = chan(f, 1);
+	int w;
+
+	WRITE_ONCE(f->chreset_nr, 1);
+	memset(&md_held, 0, sizeof(md_held));
+	f->ch0_hook = md_held_ch0;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, md_held_off, f),
+			0);
+	w = ch0_writes(f);
+	md_lose_answer(f, 1);
+	obmf_memdev_host_kunit_flush(chan(f, 1)->fdev);
+	KUNIT_EXPECT_EQ(test, md_held.resets, 1);
+	KUNIT_EXPECT_TRUE(test, md_held.locked);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), OBMF_CH_CONTROL_RESET);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->may_be_on));
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	md_held.locked = false;
+	w = ch0_writes(f);
+	md_lose_answer(f, 1);
+	obmf_memdev_host_kunit_flush(chan(f, 1)->fdev);
+	KUNIT_EXPECT_EQ(test, md_held.resets, 2);
+	KUNIT_EXPECT_TRUE(test, md_held.locked);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1 + FAKE_RESWITCH);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), FAKE_RESET_ON);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->may_be_on));
+}
+
+/*
+ * A channel reset while the host is switching its channel off writes
+ * CHANNEL_RESET alone, and the host then has the channel off: (a) a
+ * channel an earlier binding left on, whose switch-off at this probe
+ * failed, reset before the first image: the first commit makes no
+ * switch-off; (b) an image change whose switch-off failed every try,
+ * reported, then reset: the restore puts the new image in place and
+ * switches the channel on, with no switch-off and no new commit.
+ */
+static void obmf_test_md_ch_reset_switching_off(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct obmf_channel *ch = chan(f, 1);
+	struct device *dev = &ch->fdev->adev.dev;
+	struct fake_rec *r;
+	long e, n;
+	int w;
+
+	device_release_driver(dev);
+	WRITE_ONCE(ch->may_be_on, true);
+	WRITE_ONCE(f->ch0_write_ret, -EIO);
+	KUNIT_ASSERT_EQ(test, device_attach(dev), 1);
+	WRITE_ONCE(f->ch0_write_ret, 0);
+	WRITE_ONCE(f->chreset_nr, 1);
+	w = ch0_writes(f);
+	md_lose_answer(f, 1);
+	obmf_memdev_host_kunit_flush(chan(f, 1)->fdev);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), OBMF_CH_CONTROL_RESET);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->may_be_on));
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 2);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w + 1), FAKE_SW_ON);
+
+	e = ev_cnt(f->core, OBMF_EV_SWITCH_FAILED);
+	WRITE_ONCE(f->ch0_write_ret, -EIO);
+	md_load_on(f, 1, NULL, 0, 0xb2);
+	KUNIT_ASSERT_EQ(test,
+			read_poll_timeout(ev_cnt, n, n > e, 10000,
+					  FAKE_WAIT_MS * 1000, false, f->core,
+					  OBMF_EV_SWITCH_FAILED),
+			0);
+	msleep(500);
+	WRITE_ONCE(f->ch0_write_ret, 0);
+	w = ch0_writes(f);
+	md_lose_answer(f, 1);
+	obmf_memdev_host_kunit_flush(chan(f, 1)->fdev);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 2);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 2);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), OBMF_CH_CONTROL_RESET);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w + 1), FAKE_SW_ON);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->may_be_on));
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xb2, MD_RD));
+}
+
+/*
+ * The offset of the first byte of channel 1's image served that is not
+ * @val, -1 if none; the device's read at @at is answered from it
+ */
+static int md_served_not(struct obmf_fake *f, u8 val, u32 at)
+{
+	struct kunit *test = f->test;
+	struct fake_rec *r;
+	const u8 *p;
+	u8 *img;
+	int off;
+
+	img = kunit_kmalloc(test, MD_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	KUNIT_ASSERT_EQ(test,
+			obmf_memdev_host_kunit_served(chan(f, 1)->fdev, img,
+						      MD_SIZE),
+			MD_SIZE);
+	r = md_req(f, OBMF_MEMDEV_READ, at, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_EQ(test, memcmp(r->msg + 4, img + at, MD_RD), 0);
+	p = memchr_inv(img, val, MD_SIZE);
+	off = p ? p - img : -1;
+	kunit_kfree(test, img);
+	return off;
+}
+
+/* Whether channel 0's last write since write @w switched a channel on */
+static bool md_on_since(struct obmf_fake *f, int w)
+{
+	int n = ch0_writes(f);
+
+	return n > w && md_write_val(f, n - 1) == FAKE_SW_ON;
+}
+
+/*
+ * Commit an image of @val for channel 1 whose switch-off the device
+ * refuses every try, and wait for the report; the device keeps the image
+ * before
+ */
+static void md_load_refused(struct obmf_fake *f, u8 val)
+{
+	long e = ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), n;
+
+	WRITE_ONCE(f->ch0_write_ret, -EIO);
+	md_load_on(f, 1, NULL, 0, val);
+	KUNIT_ASSERT_EQ(f->test,
+			read_poll_timeout(ev_cnt, n, n > e, 10000,
+					  FAKE_WAIT_MS * 1000, false, f->core,
+					  OBMF_EV_SWITCH_FAILED),
+			0);
+	WRITE_ONCE(f->ch0_write_ret, 0);
+}
+
+/*
+ * An image goes in place as it was committed, whatever the MTD device's
+ * writers do after the commit. The next image is half written, or a
+ * block erased, while the commit's switch-off is tried again (a), or
+ * once its failure was reported, before a channel reset switches the
+ * channel on (b): the device is served the committed image whole, and
+ * the MTD device reads back what was written. (c) After a reported
+ * failure, a commit of the same image again puts it in place; one of a
+ * third image puts that in place; one of the image served drops the one
+ * pending, with no switch, and a reset keeps the image served.
+ */
+static void obmf_test_md_swap_committed(struct kunit *test)
+{
+	static const u8 val[] = { 0xb2, 0xd4, 0xe5, 0xf6 };
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct erase_info ei = { .addr = SZ_1K, .len = SZ_1K };
+	u8 *half, buf[MD_RD];
+	bool erase, ok;
+	int i, w;
+
+	half = kunit_kmalloc(test, MD_SIZE / 2, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, half);
+	memset(half, 0xc3, MD_SIZE / 2);
+	WRITE_ONCE(f->chreset_nr, 1);
+	md_fill(test, f, 1, 0xa1);
+	for (i = 0; i < ARRAY_SIZE(val); i++) {
+		erase = i & 1;
+		if (i < 2) {
+			WRITE_ONCE(f->ch0_write_ret, -EIO);
+			md_load_on(f, 1, NULL, 0, val[i]);
+		} else {
+			md_load_refused(f, val[i]);
+		}
+		if (erase)
+			KUNIT_EXPECT_EQ(test, mtd_erase(md_mtd(f), &ei), 0);
+		else
+			KUNIT_EXPECT_EQ(test,
+					md_rw(f, true, half, 0, MD_SIZE / 2),
+					MD_SIZE / 2);
+		w = ch0_writes(f);
+		WRITE_ONCE(f->ch0_write_ret, 0);
+		if (i < 2) {
+			KUNIT_ASSERT_EQ(test,
+					read_poll_timeout(md_on_since, ok, ok,
+							  10000,
+							  FAKE_WAIT_MS * 1000,
+							  false, f, w),
+					0);
+		} else {
+			md_lose_answer(f, 1);
+			obmf_memdev_host_kunit_flush(chan(f, 1)->fdev);
+			KUNIT_EXPECT_EQ(test, md_write_val(f, w),
+					OBMF_CH_CONTROL_RESET);
+			KUNIT_EXPECT_TRUE(test, md_on_since(f, w));
+		}
+		KUNIT_EXPECT_EQ_MSG(test,
+				    md_served_not(f, val[i], erase ? SZ_1K : 0),
+				    -1, "image %#x", val[i]);
+		KUNIT_EXPECT_EQ(test,
+				md_rw(f, false, buf, erase ? SZ_1K : 0, MD_RD),
+				MD_RD);
+		KUNIT_EXPECT_NULL(test,
+				  memchr_inv(buf, erase ? 0xff : 0xc3, MD_RD));
+	}
+
+	md_load_refused(f, 0x17);
+	md_load_on(f, 1, NULL, 0, 0x17);
+	KUNIT_EXPECT_EQ(test, md_served_not(f, 0x17, 0), -1);
+	md_load_refused(f, 0x28);
+	md_load_on(f, 1, NULL, 0, 0x39);
+	KUNIT_EXPECT_EQ(test, md_served_not(f, 0x39, 0), -1);
+	md_load_refused(f, 0x4a);
+	w = ch0_writes(f);
+	md_load_on(f, 1, NULL, 0, 0x39);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w);
+	md_lose_answer(f, 1);
+	obmf_memdev_host_kunit_flush(chan(f, 1)->fdev);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1 + FAKE_RESWITCH);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), FAKE_RESET_ON);
+	KUNIT_EXPECT_EQ(test, md_served_not(f, 0x39, 0), -1);
+	KUNIT_EXPECT_LT(test, fake_nlog(f), FAKE_LOG_LEN);
+}
+
+/* An unbind of the memory device's driver against its channel reset */
+static struct {
+	struct completion in, go, unbound;
+	struct work_struct unbind;
+	struct device *dev;
+} md_ub;
+
+static void md_ub_op(struct obmf_channel *ch)
+{
+	complete(&md_ub.in);
+	wait_for_completion_timeout(&md_ub.go, msecs_to_jiffies(FAKE_WAIT_MS));
+}
+
+static void md_ub_work(struct work_struct *work)
+{
+	device_release_driver(md_ub.dev);
+	complete(&md_ub.unbound);
+}
+
+static void md_ub_off(void *data)
+{
+	WRITE_ONCE(obmf_core_kunit_ch_reset_op_hook, NULL);
+	complete(&md_ub.go);
+	flush_work(&md_ub.unbind);
+}
+
+/*
+ * The driver unbound while its channel reset is about to call its
+ * channel_reset operation: the unbind switches the channel off, then
+ * waits for the reset, which writes CHANNEL_RESET alone, the unbind
+ * having begun, and ends only after it
+ */
+static void obmf_test_md_ch_reset_unbind_op(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct obmf_channel *ch = chan(f, 1);
+	unsigned long wait = msecs_to_jiffies(FAKE_WAIT_MS);
+	int w, n;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	init_completion(&md_ub.in);
+	init_completion(&md_ub.go);
+	init_completion(&md_ub.unbound);
+	INIT_WORK(&md_ub.unbind, md_ub_work);
+	md_ub.dev = &ch->fdev->adev.dev;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, md_ub_off, NULL),
+			0);
+	WRITE_ONCE(obmf_core_kunit_ch_reset_op_hook, md_ub_op);
+	md_lose_answer_nowait(f);
+	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&md_ub.in, wait));
+	w = ch0_writes(f);
+	queue_work(system_unbound_wq, &md_ub.unbind);
+	/* the unbind's switch-off, then its wait for the reset */
+	KUNIT_ASSERT_EQ(test,
+			read_poll_timeout(ch0_writes, n, n > w, 1000,
+					  FAKE_WAIT_MS * 1000, false, f),
+			0);
+	msleep(200);
+	KUNIT_EXPECT_FALSE(test, completion_done(&md_ub.unbound));
+	complete(&md_ub.go);
+	KUNIT_ASSERT_TRUE(test,
+			  wait_for_completion_timeout(&md_ub.unbound, wait));
+	WRITE_ONCE(obmf_core_kunit_ch_reset_op_hook, NULL);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 2);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), FAKE_SW_OFF);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w + 1), OBMF_CH_CONTROL_RESET);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 1);
+}
+
+/*
+ * A suspend after the channel reset's write was answered, in its
+ * RESET_DONE poll, leaves the reset due with the drop ended; the resume
+ * runs it again. A read the device sends before it takes that second
+ * CHANNEL_RESET reaches the host before the write's answer: dropped and
+ * counted, not answered after the reset.
+ */
+static void obmf_test_md_ch_reset_rerun_drop(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	int answers;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->chreset_never, true);
+	md_lose_answer_nowait(f);
+	KUNIT_ASSERT_EQ(test, obmf_core_quiesce(f->core), 0);
+	KUNIT_EXPECT_EQ(test, f->chresets, 1);
+	/* the first write's answer ended the drop */
+	KUNIT_EXPECT_FALSE(test, chan(f, 1)->reset_drop);
+	KUNIT_EXPECT_TRUE(test, chan(f, 1)->reset_due);
+	WRITE_ONCE(f->chreset_never, false);
+	f->chreset_stale_len =
+		memdev_read_req(f->chreset_stale, OBMF_MEMDEV_READ, 8, 8);
+	answers = fake_count(f, FAKE_SEND, 1, 1);
+	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
+	flush_workqueue(f->core->wq);
+	flush_work(&chan(f, 1)->reset_work);
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_EQ(test, f->chresets, 2);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESETS), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESET_DROPPED), 1);
+	/* no answer to the read the device dropped with the reset */
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), answers);
+}
+
+/*
+ * The same window for the channel reset: an unplug that checks just
+ * before the channel reset starts stops it there, no CHANNEL_RESET
+ * written to the gone device
+ */
+static void obmf_test_md_ch_reset_unplug_race(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	test_gone_hooks(test, chan(f, 1));
+	md_lose_answer_nowait(f);
+	KUNIT_ASSERT_TRUE(test, test_wait(&test_gone_in));
+	f->attached = false;
+	fake_unbind(f);
+	KUNIT_EXPECT_EQ(test, f->chresets, 0);
+}
+
+/*
+ * A channel reset whose RESET_DONE never comes: the failure is reported
+ * and counted once, as the channel's reset failed, nothing wider follows,
+ * and the channel is served as it is, its next read answered
+ */
+static void obmf_test_md_ch_reset_failed_served(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct test_log *log = md_log_text(test, f, "reset failed");
+	struct fake_rec *r;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->chreset_never, true);
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "reset failed"), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESETS), 0);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+	KUNIT_EXPECT_FALSE(test, chan(f, 1)->reset_drop);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+}
+
+/*
+ * A channel reset the device does not confirm needs a reset, one
+ * change; an answer the channel sends after
+ * it ends it, one change. A suspend and a resume between keep it and
+ * send nothing.
+ */
+static void obmf_test_md_state_reset_failed(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct device *dev = state_dev(test, f);
+	struct fake_rec *r;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	flush_work(&f->core->state_work);
+	state_watch(test, f);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->chreset_never, true);
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 1);
+	state_check(test, dev, "needs_reset");
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+
+	KUNIT_EXPECT_EQ(test, obmf_core_quiesce(f->core), 0);
+	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
+	flush_workqueue(f->core->wq);
+	state_check(test, dev, "needs_reset");
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	state_wait_n(test, 2);
+	state_check(test, dev, "live");
+	state_sent(test, f->core, "OBMF_STATE=needs_reset OBMF_STATE=live");
+}
+
+/* A later channel reset the device confirms ends a failed one */
+static void obmf_test_md_state_reset_ok(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct device *dev = state_dev(test, f);
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	flush_work(&f->core->state_work);
+	state_watch(test, f);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->chreset_never, true);
+	md_lose_answer(f, 1);
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+	WRITE_ONCE(f->chreset_never, false);
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESETS), 1);
+	state_check(test, dev, "live");
+	state_sent(test, f->core, "OBMF_STATE=needs_reset OBMF_STATE=live");
+}
+
+/*
+ * With channel 0 held the channel reset fails at its channel 0 read,
+ * refused: one change to "needs_reset"; the late reply ends the hold and
+ * the failed reset keeps the value, so nothing is sent; an answer on the
+ * channel then ends it
+ */
+static void obmf_test_md_state_held_over_reset(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct device *dev = state_dev(test, f);
+	struct fake_rec *r;
+	int held;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	flush_work(&f->core->state_work);
+	state_watch(test, f);
+	WRITE_ONCE(f->chreset_nr, 1);
+	state_hold_ch0(test, f, 3 * OBMF_DEFAULT_TIMEOUT_MS, false);
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 1);
+	KUNIT_EXPECT_TRUE(test, state_held(f->core));
+	state_check(test, dev, "needs_reset");
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+
+	KUNIT_ASSERT_EQ(test,
+			read_poll_timeout(state_held, held, !held, 1000,
+					  FAKE_WAIT_MS * 1000, false, f->core),
+			0);
+	state_check(test, dev, "needs_reset");
+	state_sent(test, f->core, "OBMF_STATE=needs_reset");
+
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	state_wait_n(test, 2);
+	state_check(test, dev, "live");
+	state_sent(test, f->core, "OBMF_STATE=needs_reset OBMF_STATE=live");
+}
+
+static struct obmf_fake *md_state_win_f;
+static struct obmf_channel *md_state_win_ch;
+static long md_state_win_answers;
+
+static long md_state_answers(struct obmf_channel *ch)
+{
+	return atomic_long_read(&ch->cnt[OBMF_CH_TX_ANSWERS]);
+}
+
+/*
+ * Between the reset's enable of the request work and its result: a read
+ * the device sends after the reset, answered there
+ */
+static void md_state_win_hook(struct obmf_channel *ch)
+{
+	struct obmf_fake *f = md_state_win_f;
+	long n;
+	u8 req[7];
+
+	if (!f || ch != md_state_win_ch)
+		return;
+	md_state_win_f = NULL;
+	n = md_state_answers(ch);
+	fake_inject(f, ch->info.number, 0, req,
+		    memdev_read_req(req, OBMF_MEMDEV_READ, 0, 8));
+	read_poll_timeout(md_state_answers, md_state_win_answers,
+			  md_state_win_answers > n, 1000, FAKE_WAIT_MS * 1000,
+			  false, ch);
+	md_state_win_answers -= n;
+}
+
+static void md_state_win_off(void *data)
+{
+	WRITE_ONCE(obmf_core_kunit_ch_reset_hook, NULL);
+	md_state_win_f = NULL;
+}
+
+/*
+ * An answer sent while the failed reset still runs, after it let the
+ * request work run again, ends the failure: the reset records it before
+ * that, so the value is "live", and a change sent ends with it
+ */
+static void obmf_test_md_state_reset_window(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct device *dev = state_dev(test, f);
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	flush_work(&f->core->state_work);
+	state_watch(test, f);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->chreset_never, true);
+	md_state_win_ch = chan(f, 1);
+	md_state_win_answers = 0;
+	md_state_win_f = f;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, md_state_win_off, NULL),
+			0);
+	WRITE_ONCE(obmf_core_kunit_ch_reset_hook, md_state_win_hook);
+	md_lose_answer(f, 1);
+	WRITE_ONCE(obmf_core_kunit_ch_reset_hook, NULL);
+	KUNIT_EXPECT_NULL(test, md_state_win_f);
+	KUNIT_EXPECT_EQ(test, md_state_win_answers, 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 1);
+	state_check(test, dev, "live");
+	/* The failure may be sent before the answer ends it */
+	flush_work(&f->core->state_work);
+	state_seen_either(test, "", "OBMF_STATE=needs_reset OBMF_STATE=live");
+}
+
+/*
+ * A channel reset whose RESET_DONE never comes fails after its bound,
+ * logged, and the channel is served as it is: the write kept
+ * CHANNEL_ENABLE (in Errata 1 (3 Dec 2026), the switch-on after it), so whether
+ * the device took it or not the channel is on, nothing else is written,
+ * and the image is kept
+ */
+static void obmf_test_md_reset_restore(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct fake_rec *r;
+	int writes, i;
+	ktime_t t;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->chreset_never, true);
+	t = ktime_get();
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_GE(test, ktime_ms_delta(ktime_get(), t),
+			OBMF_DEFAULT_TIMEOUT_MS - 20);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), t),
+			2 * OBMF_DEFAULT_TIMEOUT_MS);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 1);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+	obmf_memdev_host_kunit_flush(chan(f, 1)->fdev);
+	writes = ch0_writes(f);
+	/*
+	 * the switch-on, then the reset write, ENABLE kept; in
+	 * Errata 1 (3 Dec 2026) the reset alone and the switch-on again, as the
+	 * device may have taken the reset
+	 */
+	KUNIT_EXPECT_EQ(test, writes, 2 + FAKE_RESWITCH);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, 1), FAKE_RESET_ON);
+	for (i = 0; i < writes; i++)
+		KUNIT_EXPECT_NE(test, md_write_val(f, i), FAKE_SW_OFF);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xa1, MD_RD));
+}
+
+/*
+ * Channel resets that did not cure the channel give way to nothing wider:
+ * each lost answer resets the channel again (four in a row here, no
+ * answer sent whole between), which releases the device's read, and the
+ * next read is answered
+ */
+static void obmf_test_md_ch_reset_no_escalate(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct fake_rec *r;
+	int i, on;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	for (i = 0; i < 4; i++)
+		md_lose_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, f->chresets, 4);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESETS), 4);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET), 4);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+	KUNIT_ASSERT_EQ(test,
+			read_poll_timeout(md_enabled, on, on, 1000,
+					  FAKE_WAIT_MS * 1000, false, f, 1),
+			0);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xa1, MD_RD));
+}
+
+/*
+ * A RESET_DONE left set from before, as by an earlier reset whose wait
+ * ended first, is cleared before the write: the wait does not take it
+ * for this reset's, which the device never completes here. The reset
+ * fails after its bound and is not counted done.
+ */
+static void obmf_test_md_ch_reset_stale_done(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	ktime_t t;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->chreset_never, true);
+	scoped_guard(spinlock_irqsave, &f->lock)
+		f->mem[fake_ch_off(f, 1) + FAKE_CH_STATUS] |=
+			OBMF_CH_STATUS_RESET_DONE;
+	t = ktime_get();
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_GE(test, ktime_ms_delta(ktime_get(), t),
+			OBMF_DEFAULT_TIMEOUT_MS - 20);
+	KUNIT_EXPECT_EQ(test, f->chresets, 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESETS), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 1);
+}
+
+/*
+ * The start of the drop window: the reset work's test hook stands in for
+ * a read the device sends between the lost answer and the work's start
+ */
+static struct obmf_fake *md_start_f;
+
+static void md_start_hook(struct obmf_core *core)
+{
+	struct obmf_fake *f = md_start_f;
+	u8 req[7];
+
+	if (!f || f->core != core)
+		return;
+	md_start_f = NULL;
+	fake_inject(f, 1, 0, req, memdev_read_req(req, OBMF_MEMDEV_READ, 8, 8));
+}
+
+static void md_start_off(void *data)
+{
+	WRITE_ONCE(obmf_core_kunit_ch_reset_start_hook, NULL);
+	md_start_f = NULL;
+}
+
+/*
+ * A read the device sends after the lost answer, before the reset work
+ * starts, reaches the host with the drop on: dropped and counted, neither
+ * answered ahead of the CHANNEL_RESET nor left for the discard
+ */
+static void obmf_test_md_ch_reset_start_drop(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	int answers;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	md_start_f = f;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, md_start_off, NULL), 0);
+	WRITE_ONCE(obmf_core_kunit_ch_reset_start_hook, md_start_hook);
+	answers = fake_count(f, FAKE_SEND, 1, 1);
+	md_lose_answer(f, 1);
+	flush_workqueue(f->core->wq);
+	KUNIT_EXPECT_NULL(test, md_start_f);
+	KUNIT_EXPECT_EQ(test, f->chresets, 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESET_DROPPED), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_DISCARDED), 0);
+	/* the lost answer's send only */
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), answers + 1);
+}
+
+/*
+ * Two reads queued before the first answer fails: the second is not
+ * answered ahead of the reset, which the device would take for the lost
+ * one's answer; the reset discards it, as the device drops it. One send,
+ * one reset.
+ */
+static void obmf_test_md_ch_reset_queued_left(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct obmf_channel *ch = chan(f, 1);
+	unsigned int sends;
+	long errs, disc;
+	int answers;
+	u8 req[7];
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	errs = ch_cnt(ch, OBMF_CH_TX_ERRORS);
+	disc = ch_cnt(ch, OBMF_CH_DISCARDED);
+	answers = fake_count(f, FAKE_SEND, 1, 1);
+	sends = READ_ONCE(f->sends);
+	WRITE_ONCE(f->send_sleep_chans, BIT(1));
+	WRITE_ONCE(f->send_sleep_ret, -EIO);
+	WRITE_ONCE(f->send_sleep_ms, 200);
+	fake_inject(f, 1, 0, req, memdev_read_req(req, OBMF_MEMDEV_READ, 0, 8));
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + 1));
+	fake_inject(f, 1, 0, req, memdev_read_req(req, OBMF_MEMDEV_READ, 8, 8));
+	flush_workqueue(f->core->wq);
+	flush_work(&ch->reset_work);
+	flush_workqueue(f->core->wq);
+	WRITE_ONCE(f->send_sleep_ms, 0);
+	WRITE_ONCE(f->send_sleep_ret, 0);
+	WRITE_ONCE(f->send_sleep_chans, 0);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), answers + 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_TX_ERRORS), errs + 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DISCARDED), disc + 1);
+	KUNIT_EXPECT_EQ(test, f->chresets, 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 1);
+}
+
+/*
+ * A device that refuses the CHANNEL_RESET write with an error status:
+ * the drop ends at that answer, the reset fails at once, not after the
+ * RESET_DONE bound, and the channel is served as it is, its next read
+ * answered
+ */
+static void obmf_test_md_ch_reset_refused(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct fake_rec *r;
+	ktime_t t;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->chreset_status, OBMF_STATUS_INVALID);
+	t = ktime_get();
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), t),
+			OBMF_DEFAULT_TIMEOUT_MS / 2);
+	KUNIT_EXPECT_EQ(test, f->chresets, 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESETS), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 1);
+	KUNIT_EXPECT_FALSE(test, chan(f, 1)->reset_drop);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+}
+
+/*
+ * The end of a channel reset: a read the device sends during the
+ * RESET_DONE poll, after the write's answer, waits for the request work;
+ * its answer is lost once the reset work lets that work run again. The
+ * reset work's test-only hook there waits until the loss set the drop.
+ */
+static struct obmf_fake *md_end_f;
+static bool md_end_sent;
+
+static void md_end_ch0(struct obmf_fake *f, bool write, u32 addr, u8 val)
+{
+	u8 req[7];
+
+	if (write || md_end_sent || !READ_ONCE(f->chresets) ||
+	    addr != fake_ch_off(f, 1) + FAKE_CH_STATUS)
+		return;
+	md_end_sent = true;
+	WRITE_ONCE(f->answer_once, true);
+	WRITE_ONCE(f->answer_ret, -EIO);
+	fake_inject(f, 1, 0, req, memdev_read_req(req, OBMF_MEMDEV_READ, 8, 8));
+}
+
+static bool md_drop_on(struct obmf_channel *ch)
+{
+	return READ_ONCE(ch->reset_drop);
+}
+
+static void md_end_hook(struct obmf_channel *ch)
+{
+	struct obmf_fake *f = md_end_f;
+	bool drop;
+
+	if (!f || chan(f, 1) != ch)
+		return;
+	md_end_f = NULL;
+	read_poll_timeout(md_drop_on, drop, drop, 1000, FAKE_WAIT_MS * 1000,
+			  false, ch);
+}
+
+static void md_end_off(void *data)
+{
+	struct obmf_fake *f = data;
+
+	WRITE_ONCE(obmf_core_kunit_ch_reset_hook, NULL);
+	f->ch0_hook = NULL;
+	md_end_f = NULL;
+}
+
+/*
+ * An answer lost just as the channel reset lets the request work run
+ * again is a trigger of its own: a second reset, which ends the drop the
+ * loss set; the next read is answered
+ */
+static void obmf_test_md_ch_reset_coalesce_end(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct obmf_channel *ch = chan(f, 1);
+	struct fake_rec *r;
+	long drops;
+	int answers, on;
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	drops = ch_cnt(ch, OBMF_CH_RESET_DROPPED);
+	md_end_f = f;
+	md_end_sent = false;
+	f->ch0_hook = md_end_ch0;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, md_end_off, f),
+			0);
+	WRITE_ONCE(obmf_core_kunit_ch_reset_hook, md_end_hook);
+	md_lose_answer(f, 1);
+	flush_work(&ch->reset_work);
+	flush_workqueue(f->core->wq);
+	WRITE_ONCE(obmf_core_kunit_ch_reset_hook, NULL);
+	f->ch0_hook = NULL;
+	KUNIT_EXPECT_TRUE(test, md_end_sent);
+	KUNIT_EXPECT_NULL(test, md_end_f);
+	KUNIT_EXPECT_EQ(test, f->chresets, 2);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 2);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->reset_due));
+	KUNIT_EXPECT_FALSE(test, md_drop_on(ch));
+	KUNIT_ASSERT_EQ(test,
+			read_poll_timeout(md_enabled, on, on, 1000,
+					  FAKE_WAIT_MS * 1000, false, f, 1),
+			0);
+	answers = fake_count(f, FAKE_SEND, 1, 1);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), answers + 1);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESET_DROPPED), drops);
+}
+
+/*
+ * A read left for a channel reset that the unbind stops before it starts
+ * is answered at the unbind, with the default answer. The test disables
+ * the reset work first, as the unbind's own disable_work_sync() stops a
+ * reset queued and not started.
+ */
+static void obmf_test_md_ch_reset_unbind_left(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct obmf_channel *ch = chan(f, 1);
+	unsigned int sends;
+	long errs, e;
+	int answers;
+	u8 req[7];
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	disable_work_sync(&ch->reset_work);
+	errs = ch_cnt(ch, OBMF_CH_TX_ERRORS);
+	answers = fake_count(f, FAKE_SEND, 1, 1);
+	sends = READ_ONCE(f->sends);
+	WRITE_ONCE(f->send_sleep_chans, BIT(1));
+	WRITE_ONCE(f->send_sleep_ret, -EIO);
+	WRITE_ONCE(f->send_sleep_ms, 200);
+	fake_inject(f, 1, 0, req, memdev_read_req(req, OBMF_MEMDEV_READ, 0, 8));
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + 1));
+	fake_inject(f, 1, 0, req, memdev_read_req(req, OBMF_MEMDEV_READ, 8, 8));
+	KUNIT_ASSERT_EQ(test,
+			read_poll_timeout(ch_cnt, e, e > errs, 1000,
+					  FAKE_WAIT_MS * 1000, false, ch,
+					  OBMF_CH_TX_ERRORS),
+			0);
+	flush_workqueue(f->core->wq);
+	WRITE_ONCE(f->send_sleep_ms, 0);
+	WRITE_ONCE(f->send_sleep_ret, 0);
+	WRITE_ONCE(f->send_sleep_chans, 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->reset_due));
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), answers + 1);
+	fake_unbind(f);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), answers + 2);
+	KUNIT_EXPECT_EQ(test, md_status(last_answer(f, 1)), OBMF_STATUS_BUSY);
+}
+
+/*
+ * The reads of _queued_left, the second one too short to decode: its
+ * invalid answer, owed, is not sent ahead of the reset either; the reset
+ * discards it
+ */
+static void obmf_test_md_ch_reset_invalid_left(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct obmf_channel *ch = chan(f, 1);
+	long errs, disc, bad, dflt;
+	unsigned int sends;
+	int answers;
+	u8 req[7];
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	bad = if_cnt(f->core, OBMF_IF_RX_MALFORMED);
+	errs = ch_cnt(ch, OBMF_CH_TX_ERRORS);
+	disc = ch_cnt(ch, OBMF_CH_DISCARDED);
+	dflt = ch_cnt(ch, OBMF_CH_DEFAULT_ANSWERS);
+	answers = fake_count(f, FAKE_SEND, 1, 1);
+	sends = READ_ONCE(f->sends);
+	WRITE_ONCE(f->send_sleep_chans, BIT(1));
+	WRITE_ONCE(f->send_sleep_ret, -EIO);
+	WRITE_ONCE(f->send_sleep_ms, 200);
+	fake_inject(f, 1, 0, req, memdev_read_req(req, OBMF_MEMDEV_READ, 0, 8));
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + 1));
+	fake_inject(f, 1, 0, req,
+		    memdev_read_req(req, OBMF_MEMDEV_READ, 8, 8) - 1);
+	flush_workqueue(f->core->wq);
+	flush_work(&ch->reset_work);
+	flush_workqueue(f->core->wq);
+	WRITE_ONCE(f->send_sleep_ms, 0);
+	WRITE_ONCE(f->send_sleep_ret, 0);
+	WRITE_ONCE(f->send_sleep_chans, 0);
+	KUNIT_EXPECT_EQ(test, if_cnt(f->core, OBMF_IF_RX_MALFORMED), bad + 1);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), answers + 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_TX_ERRORS), errs + 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEFAULT_ANSWERS), dflt);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DISCARDED), disc + 1);
+	KUNIT_EXPECT_EQ(test, f->chresets, 1);
+}
+
+/*
+ * The reads of _queued_left, then as many more as fill the queue: the
+ * last one's answer is owed, the default answer, and is not sent ahead
+ * of the reset either; the reset discards every one
+ */
+static void obmf_test_md_ch_reset_owed_left(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct obmf_channel *ch = chan(f, 1);
+	int n = OBMF_DREQ_RESERVE + OBMF_DREQ_QUEUE_MAX, i;
+	long errs, disc, drops, dflt;
+	unsigned int sends;
+	int answers;
+	u8 req[7];
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	errs = ch_cnt(ch, OBMF_CH_TX_ERRORS);
+	disc = ch_cnt(ch, OBMF_CH_DISCARDED);
+	drops = ch_cnt(ch, OBMF_CH_RX_DROPPED);
+	dflt = ch_cnt(ch, OBMF_CH_DEFAULT_ANSWERS);
+	answers = fake_count(f, FAKE_SEND, 1, 1);
+	sends = READ_ONCE(f->sends);
+	WRITE_ONCE(f->send_sleep_chans, BIT(1));
+	WRITE_ONCE(f->send_sleep_ret, -EIO);
+	WRITE_ONCE(f->send_sleep_ms, 200);
+	fake_inject(f, 1, 0, req, memdev_read_req(req, OBMF_MEMDEV_READ, 0, 8));
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, sends + 1));
+	/* The first read holds a record of the reserve */
+	for (i = 0; i < n; i++)
+		fake_inject(f, 1, 0, req,
+			    memdev_read_req(req, OBMF_MEMDEV_READ, 8 * i, 8));
+	flush_workqueue(f->core->wq);
+	flush_work(&ch->reset_work);
+	flush_workqueue(f->core->wq);
+	WRITE_ONCE(f->send_sleep_ms, 0);
+	WRITE_ONCE(f->send_sleep_ret, 0);
+	WRITE_ONCE(f->send_sleep_chans, 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RX_DROPPED), drops + 1);
+	KUNIT_EXPECT_EQ(test, fake_count(f, FAKE_SEND, 1, 1), answers + 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_TX_ERRORS), errs + 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEFAULT_ANSWERS), dflt);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DISCARDED), disc + n);
+	KUNIT_EXPECT_EQ(test, f->chresets, 1);
+}
+
+/*
+ * A channel with no image committed long after bind (100 ms here) is
+ * reported, once; one whose image came in time is not
+ */
+static void obmf_test_md_no_image(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct device *dev = &chan(f, 1)->fdev->adev.dev;
+
+	obmf_memdev_host_kunit_image_wait(test);
+	device_release_driver(dev);
+	KUNIT_ASSERT_EQ(test, device_attach(dev), 1);
+	msleep(300);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MEMDEV_NO_IMAGE), 1);
+	device_release_driver(dev);
+	KUNIT_ASSERT_EQ(test, device_attach(dev), 1);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	msleep(300);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_MEMDEV_NO_IMAGE), 1);
+}
+
+/*
+ * The spec-literal fake (SLF): a memory device the device consumes and an
+ * I2C controller it produces, at @l's offsets, entries @md and @i2c of a
+ * table of @n (0: absent). Its bytes are chosen so that a register read
+ * one byte off its place is refused: each limit a multiple of 256 with a
+ * 0 byte after it, so read one byte on it is 2 or 3; each CONFIG_SIZE
+ * below 256 with a first configuration byte of 0, so read one byte on it
+ * is 0; the memory device's ERASE_SIZE 4 followed by a MAX_READ_SIZE of
+ * 512 (04 00 00 02), so read one byte on its ERASE_SIZE is 0; the byte
+ * after CHANNEL_CONTROL's low byte 0.
+ */
+static const u8 lay_md_cfg[16] = {
+	/* Table 87: CAPABILITIES 0, DEVICE_SIZE 4 KiB */
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x10,
+	0x00,
+	0x00,
+	/* ERASE_SIZE 4 KiB, MAX_READ_SIZE 512, MAX_WRITE_SIZE, reserved */
+	0x04,
+	0x00,
+	0x00,
+	0x02,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+};
+
+#define LAY_MD_REQ 512
+#define LAY_MD_RESP 768
+#define LAY_I2C_REQ 768
+#define LAY_I2C_RESP 512
+
+static struct obmf_fake *lay_slf(struct kunit *test, const struct lay_lit *l,
+				 int n, u8 md, u8 i2c)
+{
+	const struct lay_ch c[] = {
+		{ md, OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, LAY_OK, 0,
+		  LAY_MD_REQ, LAY_MD_RESP, lay_md_cfg, sizeof(lay_md_cfg) },
+		{ i2c, OBMF_TYPE_I2C_CONTROLLER, OBMF_ROLE_PRODUCER, LAY_OK,
+		  0x01, LAY_I2C_REQ, LAY_I2C_RESP, lay_i2c_cfg,
+		  sizeof(lay_i2c_cfg) },
+	};
+	/* no transport cut below the limits */
+	struct obmf_fake *f = fake_create(test, 1024, 0);
+
+	lay_image(f, l, n, c, ARRAY_SIZE(c), 0);
+	return f;
+}
+
+/*
+ * The SLF of the build's layout, bound: channel 1 the memory device. In
+ * Errata 1 (3 Dec 2026) both channels report RUNTIME_CONFIG_SUPPORTED, as our
+ * gadget's memory device channel does (lay_image()), and the I2C
+ * channel's enable is taken: CHANNEL_ENABLED set, nothing pending in
+ * CHANNEL_CONTROL
+ */
+static struct obmf_fake *lay_slf_bound(struct kunit *test)
+{
+	struct obmf_fake *f = lay_slf(test, lay_built(), 2, 1, 2);
+	const bool e1 = !IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	KUNIT_ASSERT_TRUE(test, md_bound_on(f, 1));
+	if (e1) {
+		guard(spinlock_irqsave)(&f->lock);
+		*fake_ctl(f, 2) &= ~OBMF_CH_CONTROL_ENABLE;
+	}
+	return f;
+}
+
+/*
+ * Discovery of the SLF: one channel; two; two with the first entry 0,
+ * absent; the table's last two of 255 entries, the index at the field's
+ * maximum. Each channel as its header gives it, the limits less what the
+ * text counts beyond the payload, the configuration from
+ * CONFIGURATION_DATA's start; each header and each configuration read
+ * once, where the text puts them, and the table read from its start
+ * once.
+ */
+static void obmf_test_layout_discover(struct kunit *test)
+{
+	static const struct {
+		int n;
+		u8 md, i2c;
+	} rows[] = {
+		{ 1, 1, 0 },
+		{ 2, 1, 2 },
+		{ 2, 0, 2 },
+		{ 255, 254, 255 },
+	};
+	const struct lay_lit *l = lay_built();
+	struct obmf_channel *ch;
+	struct obmf_fake *f;
+	int i, nr, found;
+	u16 md_st = LAY_OK;
+	u32 off;
+
+	/* Errata 1 (3 Dec 2026): RUNTIME_CONFIG_SUPPORTED too (lay_image()) */
+	if (l->status_len == 2)
+		md_st |= OBMF_CH_STATUS_RUNTIME_SUPPORTED;
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		f = lay_slf(test, l, rows[i].n, rows[i].md, rows[i].i2c);
+		KUNIT_ASSERT_EQ_MSG(test, fake_bind(f), 0, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, disc_reads_at(f, l->table), 1,
+				    "row %d", i);
+		found = 0;
+		for (nr = 1; nr < OBMF_NR_CHANNELS; nr++)
+			found += !!f->core->chans[nr];
+		KUNIT_EXPECT_EQ_MSG(test, found, !!rows[i].md + !!rows[i].i2c,
+				    "row %d", i);
+		if (rows[i].md) {
+			nr = rows[i].md;
+			ch = f->core->chans[nr];
+			KUNIT_ASSERT_NOT_NULL_MSG(test, ch, "row %d", i);
+			off = lay_off(f, l, nr);
+			KUNIT_EXPECT_EQ(test, ch->hdr_off, off);
+			KUNIT_EXPECT_EQ(test, ch->info.type, OBMF_TYPE_MEMDEV);
+			KUNIT_EXPECT_STREQ(test, ch->info.name, "sl-ch");
+			KUNIT_EXPECT_EQ(test, ch->status, md_st);
+			KUNIT_EXPECT_EQ(test, ch->control, 0);
+			KUNIT_EXPECT_EQ(test, ch->info.max_req,
+					LAY_MD_REQ - l->limit_hdr);
+			KUNIT_EXPECT_EQ(test, ch->info.max_resp,
+					LAY_MD_RESP - l->limit_hdr);
+			KUNIT_EXPECT_EQ(test, ch->info.config_len,
+					sizeof(lay_md_cfg));
+			KUNIT_EXPECT_MEMEQ(test, ch->info.config, lay_md_cfg,
+					   sizeof(lay_md_cfg));
+			KUNIT_EXPECT_EQ(test, lay_reads(f, off, l->hdr_len), 1);
+			KUNIT_EXPECT_EQ(test,
+					lay_reads(f, off + l->hdr_len,
+						  sizeof(lay_md_cfg)),
+					1);
+			KUNIT_EXPECT_TRUE_MSG(test, md_bound_on(f, nr),
+					      "row %d", i);
+		}
+		if (rows[i].i2c) {
+			nr = rows[i].i2c;
+			ch = f->core->chans[nr];
+			KUNIT_ASSERT_NOT_NULL_MSG(test, ch, "row %d", i);
+			off = lay_off(f, l, nr);
+			KUNIT_EXPECT_EQ(test, ch->hdr_off, off);
+			KUNIT_EXPECT_EQ(test, ch->info.type,
+					OBMF_TYPE_I2C_CONTROLLER);
+			KUNIT_EXPECT_EQ(test, ch->control, 0x01);
+			KUNIT_EXPECT_EQ(test, ch->info.max_req,
+					LAY_I2C_REQ - l->limit_hdr);
+			KUNIT_EXPECT_EQ(test, ch->info.max_resp,
+					LAY_I2C_RESP - l->limit_hdr);
+			KUNIT_EXPECT_MEMEQ(test, ch->info.config, lay_i2c_cfg,
+					   sizeof(lay_i2c_cfg));
+			KUNIT_EXPECT_EQ(test, lay_reads(f, off, l->hdr_len), 1);
+			KUNIT_EXPECT_EQ(test,
+					lay_reads(f, off + l->hdr_len,
+						  sizeof(lay_i2c_cfg)),
+					1);
+		}
+	}
+}
+
+/*
+ * CHANNEL_STATUS and CHANNEL_CONTROL kept whole, each read by its own
+ * width, and CONFIG_STATUS's lock bits: in Errata 1 the high byte of
+ * each register is kept (CHANNEL_STATUS[8] and [9]), and the lock
+ * capability and the lock come from CONFIG_STATUS's low byte, not its
+ * high one. In the 1.0.0 layout each register is one byte: CHANNEL_CONTROL
+ * is not read as CHANNEL_STATUS's high byte, nor CHANNEL_SPECIFIC_STATUS
+ * as CHANNEL_CONTROL's, so the discovery's debug line prints the bytes
+ * it printed before; and CONFIG_STATUS is not kept.
+ */
+static void obmf_test_layout_status_bits(struct kunit *test)
+{
+	static const struct {
+		u16 cfg_st;
+		bool supported, locked;
+	} rows[] = {
+		{ 0x0003, true, true },	  { 0x0001, true, false },
+		{ 0x0002, false, true },  { 0x0300, false, false },
+		{ 0xfffc, false, false },
+	};
+	const u16 st = LAY_OK | OBMF_CH_STATUS_ENABLED |
+		       OBMF_CH_STATUS_RUNTIME_SUPPORTED;
+	const u16 ctl = OBMF_CH_CONTROL_ENABLE | BIT(8);
+	const struct lay_lit *l = lay_built();
+	const bool v100 = IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+	struct obmf_channel *ch;
+	struct obmf_fake *f;
+	u8 *h;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		f = lay_slf(test, l, 2, 1, 2);
+		/* channel 2, the I2C channel the device switches on */
+		h = f->mem + lay_off(f, l, 2);
+		h[l->spec_status] = 0x5a;
+		if (v100) {
+			/* one byte, VENDOR_CONFIGURATION_OFFSET after it */
+			f->mem[l->config_status] = (u8)rows[i].cfg_st;
+		} else {
+			put_unaligned_le16(rows[i].cfg_st,
+					   f->mem + l->config_status);
+			put_unaligned_le16(st, h + l->status);
+			put_unaligned_le16(ctl, h + l->control);
+		}
+		KUNIT_ASSERT_EQ_MSG(test, fake_bind(f), 0, "row %d", i);
+		ch = f->core->chans[2];
+		KUNIT_ASSERT_NOT_NULL_MSG(test, ch, "row %d", i);
+		if (v100) {
+			KUNIT_EXPECT_EQ_MSG(test, ch->status, h[l->status],
+					    "row %d", i);
+			KUNIT_EXPECT_EQ_MSG(test, ch->status, LAY_OK, "row %d",
+					    i);
+			KUNIT_EXPECT_EQ_MSG(test, ch->control, h[l->control],
+					    "row %d", i);
+			KUNIT_EXPECT_EQ_MSG(test, ch->control,
+					    OBMF_CH_CONTROL_ENABLE, "row %d",
+					    i);
+			KUNIT_EXPECT_FALSE_MSG(test, f->core->lock_supported,
+					       "row %d", i);
+			KUNIT_EXPECT_FALSE_MSG(test, f->core->manuf_locked,
+					       "row %d", i);
+			continue;
+		}
+		KUNIT_EXPECT_EQ_MSG(test, ch->status, st, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, ch->control, ctl, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, f->core->lock_supported,
+				    rows[i].supported, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, f->core->manuf_locked, rows[i].locked,
+				    "row %d", i);
+	}
+}
+
+/*
+ * The switch of a channel the host switches: in the 1.0.0 layout one
+ * write of CHANNEL_ENABLE; in Errata 1 (3 Dec 2026), Issues 6 and 7, an apply,
+ * checked first and confirmed after. ap_seq() writes channel 0's
+ * requests from log record @from on as text, each address relative to
+ * channel @nr's header: "R<off>/<len>" a read, "W<off>:<bytes>" a write;
+ * one outside the header "A<addr>".
+ */
+static void ap_seq(struct obmf_fake *f, int nr, int from, char *buf,
+		   size_t size)
+{
+	u32 hdr = fake_ch_off(f, nr), addr;
+	const char *sep = "";
+	struct fake_rec *r;
+	size_t n = 0, len;
+	int i = from - 1;
+	bool w;
+
+	buf[0] = '\0';
+	while ((i = fake_find(f, i + 1, FAKE_SEND, 0, 0)) >= 0 && n < size) {
+		r = &f->log[i];
+		addr = get_unaligned_le32(r->msg + 6);
+		w = r->msg[4] == FAKE_SHORT_WRITE;
+		if (addr < hdr || addr >= hdr + FAKE_CH_HDR_LEN)
+			n += scnprintf(buf + n, size - n, "%sA%x", sep, addr);
+		else
+			n += scnprintf(buf + n, size - n, "%s%c%x", sep,
+				       w ? 'W' : 'R', addr - hdr);
+		sep = " ";
+		if (w) {
+			len = min_t(size_t, get_unaligned_le16(r->msg + 2) - 6,
+				    8);
+			n += scnprintf(buf + n, size - n, ":%*phN", (int)len,
+				       r->msg + 10);
+		} else {
+			n += scnprintf(buf + n, size - n, "/%u",
+				       get_unaligned_le16(r->msg + 10));
+		}
+	}
+}
+
+/* The requests one switch on (@on) or off sends, as ap_seq() writes them */
+static void ap_sw(char *buf, size_t size, bool on)
+{
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		snprintf(buf, size, "W%x:%02x", OBMF_CH_CONTROL, on ? 1 : 0);
+	else
+		snprintf(buf, size, "R%x/4 W%x:%02x00 R%x/2 R%x/2",
+			 OBMF_CH_STATUS, OBMF_CH_CONTROL, on ? 5 : 4,
+			 OBMF_CH_CONTROL, OBMF_CH_STATUS);
+}
+
+/* ap_seq() from @from on equals @n switches, each on as @on[k] says */
+static void ap_expect(struct kunit *test, struct obmf_fake *f, int from,
+		      const bool *on, int n, const char *what)
+{
+	char got[256], want[256], one[64];
+	size_t k = 0;
+	int i;
+
+	want[0] = '\0';
+	for (i = 0; i < n; i++) {
+		ap_sw(one, sizeof(one), on[i]);
+		k += scnprintf(want + k, sizeof(want) - k, "%s%s", i ? " " : "",
+			       one);
+	}
+	ap_seq(f, 1, from, got, sizeof(got));
+	KUNIT_EXPECT_STREQ_MSG(test, got, want, "%s", what);
+}
+
+/* Another party's CHANNEL_CONTROL bits of channel @nr, set and cleared */
+static void ap_ctl(struct obmf_fake *f, int nr, u16 set, u16 clear)
+{
+	u8 *c;
+
+	guard(spinlock_irqsave)(&f->lock);
+	c = fake_ctl(f, nr);
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		*c = (*c & ~clear) | set;
+	else
+		put_unaligned_le16((get_unaligned_le16(c) & ~clear) | set, c);
+}
+
+/* Channel @nr's CHANNEL_STATUS bits, set and cleared (Errata 1) */
+static void ap_st(struct obmf_fake *f, int nr, u16 set, u16 clear)
+{
+	guard(spinlock_irqsave)(&f->lock);
+	fake_st_bits(f, nr, set, clear);
+}
+
+/* The next retrying switch of @ch checks the device, the interval kept */
+static void ap_due(struct obmf_channel *ch)
+{
+	guard(mutex)(&ch->ctl_lock);
+	ch->defer_next = jiffies;
+}
+
+static unsigned int ap_defer_ms(struct obmf_channel *ch)
+{
+	guard(mutex)(&ch->ctl_lock);
+	return ch->deferring ? ch->defer_ms : 0;
+}
+
+/*
+ * The device checks of switches of channel @nr: reads of its
+ * CHANNEL_STATUS and CHANNEL_CONTROL in one, which only an
+ * Errata 1 (3 Dec 2026) switch makes
+ */
+static int ap_checks(struct obmf_fake *f, int nr)
+{
+	return lay_reads(f, fake_ch_off(f, nr) + FAKE_CH_STATUS,
+			 OBMF_CH_STATUS_LEN + OBMF_CH_CONTROL_LEN);
+}
+
+#define AP_FIRST "switch deferred, other"
+#define AP_STILL "still deferred after"
+#define AP_UNBIND "left on, other party"
+#define AP_DEMOTED "runtime configuration not available"
+
+/*
+ * The memory device host's switches on the wire: on at the first commit,
+ * off and on around the next one, off at unbind, each as ap_sw() gives
+ * it; the device has the channel on after each on and serves the new
+ * image after the swap. No write sets CHANNEL_RESET with
+ * APPLY_CONFIGURATION, and on a device that cannot lock its
+ * configuration CONFIG_CONTROL is never read.
+ */
+static void obmf_test_apply_wire(struct kunit *test)
+{
+	static const bool on[] = { true }, swap[] = { false, true },
+			  off[] = { false };
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct fake_rec *r;
+	int from, i;
+	u8 v;
+
+	from = fake_nlog(f);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	ap_expect(test, f, from, on, 1, "first commit");
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(chan(f, 1)->may_be_on));
+	from = fake_nlog(f);
+	md_load_on(f, 1, NULL, 0, 0xa2);
+	ap_expect(test, f, from, swap, 2, "swap");
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xa2, MD_RD));
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_SWITCH_DEFERRED), 0);
+	from = fake_nlog(f);
+	fake_unbind(f);
+	ap_expect(test, f, from, off, 1, "unbind");
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	for (i = 0; i < ch0_writes(f); i++) {
+		v = md_write_val(f, i);
+		KUNIT_EXPECT_NE_MSG(test,
+				    v & OBMF_CH_CONTROL_RESET &&
+					    v & OBMF_CH_CONTROL_APPLY,
+				    true, "write %d", i);
+	}
+	if (!IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		KUNIT_EXPECT_EQ(test, lay_reads(f, OBMF_CH0_CONFIG_CONTROL, 2),
+				0);
+}
+
+/*
+ * Errata 1 (3 Dec 2026), Issue 7, Table 65: a switch writes nothing while
+ * CHANNEL_CONTROL holds CHANNEL_ENABLE, CHANNEL_RESET,
+ * APPLY_CONFIGURATION, MANUF_CONFIG_LOCK_REQUEST or
+ * RUNTIME_CONFIG_DISABLE of another party: the commit's switch on is
+ * deferred, counted, logged once, and its retries go on past
+ * OBMF_MEMDEV_TRIES until the bit clears, then the switch on goes out.
+ * CLEAR_CHANNEL_ERROR and a reserved bit defer nothing. In the 1.0.0
+ * layout the switch is written at once whatever the register holds.
+ */
+static void obmf_test_apply_quiet(struct kunit *test)
+{
+	static const struct {
+		u16 bit;
+		bool defers;
+	} rows[] = {
+		{ OBMF_CH_CONTROL_ENABLE, true },
+		{ OBMF_CH_CONTROL_RESET, true },
+		{ OBMF_CH_CONTROL_APPLY, true },
+		{ OBMF_CH_CONTROL_LOCK_REQ, true },
+		{ OBMF_CH_CONTROL_RUNTIME_DISABLE, true },
+		{ OBMF_CH_CONTROL_CLEAR_ERROR, false },
+		{ BIT(6), false },
+	};
+	const bool v100 = IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+	struct test_log *log = NULL;
+	struct obmf_channel *ch;
+	struct obmf_fake *f;
+	long failed, deferred;
+	int i, w, n, ret;
+	bool defers;
+
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		f = md_create(test, &md_dflt);
+		ch = chan(f, 1);
+		log = log ? test_log_start(test, f->tp.dev) :
+			    test_log_case(test, f->tp.dev);
+		defers = rows[i].defers && !v100;
+		ap_ctl(f, 1, rows[i].bit, 0);
+		md_load_on(f, 1, NULL, 0, 0xa1);
+		KUNIT_EXPECT_EQ_MSG(test, ch0_writes(f), defers ? 0 : 1,
+				    "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, ch_cnt(ch, OBMF_CH_SWITCH_DEFERRED),
+				    defers ? 1 : 0, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, READ_ONCE(ch->may_be_on), !defers,
+				    "row %d", i);
+		if (defers) {
+			/* six retries, none a try */
+			for (n = 0; n < 6; n++) {
+				ap_due(ch);
+				msleep(OBMF_DEFAULT_TIMEOUT_MS / 4);
+			}
+			failed = ev_cnt(f->core, OBMF_EV_SWITCH_FAILED);
+			deferred = ch_cnt(ch, OBMF_CH_SWITCH_DEFERRED);
+			KUNIT_EXPECT_EQ_MSG(test, ch0_writes(f), 0, "row %d",
+					    i);
+			KUNIT_EXPECT_GE_MSG(test, deferred, 4, "row %d", i);
+			KUNIT_EXPECT_EQ_MSG(test, failed, 0, "row %d", i);
+			ap_ctl(f, 1, 0, rows[i].bit);
+			ap_due(ch);
+			ret = read_poll_timeout(ch0_writes, w, w > 0, 1000,
+						FAKE_WAIT_MS * 1000, false, f);
+			KUNIT_EXPECT_EQ_MSG(test, ret, 0, "row %d", i);
+		}
+		KUNIT_EXPECT_EQ_MSG(test, md_write_val(f, 0), FAKE_SW_ON,
+				    "row %d", i);
+		KUNIT_EXPECT_TRUE_MSG(test, md_enabled(f, 1), "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, test_log_lines(test, log, AP_FIRST),
+				    defers ? 1 : 0, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, test_log_lines(test, log, AP_STILL),
+				    0, "row %d", i);
+		fake_unbind(f);
+	}
+}
+
+/*
+ * Errata 1 (3 Dec 2026), Issue 6: on a device that can lock its configuration
+ * and has not (MANUF_CONFIG_LOCK_SUPPORTED 1, MANUF_CONFIG_LOCKED 0), as
+ * discovery read it, a switch also reads CONFIG_CONTROL, and writes
+ * nothing while it holds MANUF_PERSIST_ON_APPLY, APPLY_CONFIGURATION,
+ * MANUF_CONFIG_LOCK_REQUEST or MANUF_CONFIG_LOCK_COMMIT; channel 0's
+ * RUNTIME_CONFIG_DISABLE defers nothing. A device that cannot lock, or
+ * has locked, gets no CONFIG_CONTROL read and its switch whatever the
+ * register holds. In the 1.0.0 layout neither is read.
+ */
+static void obmf_test_apply_config_control(struct kunit *test)
+{
+	static const struct {
+		bool supported, locked;
+		u16 cc;
+		bool defers;
+	} rows[] = {
+		{ true, false, OBMF_CH0_CONTROL_PERSIST_ON_APPLY, true },
+		{ true, false, OBMF_CH0_CONTROL_APPLY, true },
+		{ true, false, OBMF_CH0_CONTROL_LOCK_REQ, true },
+		{ true, false, OBMF_CH0_CONTROL_LOCK_COMMIT, true },
+		{ true, false, OBMF_CH0_CONTROL_RUNTIME_DISABLE, false },
+		{ true, false, 0, false },
+		{ true, true, 0x1f, false },
+		{ false, false, 0x1f, false },
+	};
+	const bool v100 = IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+	struct obmf_fdev *fdev;
+	struct obmf_fake *f;
+	bool read, defers;
+	int i, ret;
+	u16 cs;
+	u8 *m;
+
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		f = md_create(test, &md_dflt);
+		fdev = chan(f, 1)->fdev;
+		if (!v100) {
+			/* discovery's copy, and the register it read */
+			f->core->lock_supported = rows[i].supported;
+			f->core->manuf_locked = rows[i].locked;
+			cs = rows[i].supported ?
+				     OBMF_CH0_STATUS_LOCK_SUPPORTED :
+				     0;
+			if (rows[i].locked)
+				cs |= OBMF_CH0_STATUS_MANUF_LOCKED;
+			scoped_guard(spinlock_irqsave, &f->lock) {
+				m = f->mem;
+				put_unaligned_le16(cs,
+						   m + OBMF_CH0_CONFIG_STATUS);
+				put_unaligned_le16(rows[i].cc,
+						   m + OBMF_CH0_CONFIG_CONTROL);
+			}
+		}
+		defers = rows[i].defers && !v100;
+		read = !v100 && rows[i].supported && !rows[i].locked;
+		ret = obmf_fdev_switch(fdev, true);
+		KUNIT_EXPECT_EQ_MSG(test, ret, defers ? -EAGAIN : 0, "row %d",
+				    i);
+		KUNIT_EXPECT_EQ_MSG(test, ch0_writes(f), defers ? 0 : 1,
+				    "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    lay_reads(f, OBMF_CH0_CONFIG_CONTROL, 2),
+				    read ? 1 : 0, "row %d", i);
+		fake_unbind(f);
+	}
+}
+
+/*
+ * Errata 1 (3 Dec 2026): the switch waits for APPLY_CONFIGURATION to clear,
+ * reading CHANNEL_CONTROL until it does (an apply done after three
+ * reads: four), and is taken only when CHANNEL_ENABLED then reads as
+ * written: a device that refuses the apply gives -EIO, the record of a
+ * switch on kept, no CHANNEL_RESET written; one that never ends the
+ * apply gives -ETIMEDOUT within its bound. A switch on with
+ * CONFIGURATION_VALID clear after it is reported once. In either layout
+ * a failed exchange gives its own errno. In the 1.0.0 layout the knobs
+ * of the apply change nothing: one write, 0.
+ */
+static void obmf_test_apply_confirm(struct kunit *test)
+{
+	const bool v100 = IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+	u32 ctl = OBMF_CH_CONTROL;
+	struct obmf_channel *ch;
+	struct obmf_fdev *fdev;
+	struct obmf_fake *f;
+	ktime_t t;
+	int ret;
+
+	f = md_create(test, &md_dflt);
+	ch = chan(f, 1);
+	fdev = ch->fdev;
+	ctl += fake_ch_off(f, 1);
+	WRITE_ONCE(f->apply_late, 3);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, true), 0);
+	KUNIT_EXPECT_EQ(test, lay_reads(f, ctl, 2), v100 ? 0 : 4);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	WRITE_ONCE(f->apply_late, 0);
+
+	WRITE_ONCE(f->apply_refuse, true);
+	ret = obmf_fdev_switch(fdev, false);
+	KUNIT_EXPECT_EQ(test, ret, v100 ? 0 : -EIO);
+	KUNIT_EXPECT_NE(test, READ_ONCE(ch->may_be_on), v100);
+	WRITE_ONCE(f->apply_refuse, false);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, false), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->may_be_on));
+	WRITE_ONCE(f->apply_refuse, true);
+	ret = obmf_fdev_switch(fdev, true);
+	KUNIT_EXPECT_EQ(test, ret, v100 ? 0 : -EIO);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->may_be_on));
+	KUNIT_EXPECT_NE(test, md_enabled(f, 1), !v100);
+	WRITE_ONCE(f->apply_refuse, false);
+
+	WRITE_ONCE(f->apply_late, UINT_MAX);
+	t = ktime_get();
+	ret = obmf_fdev_switch(fdev, false);
+	KUNIT_EXPECT_EQ(test, ret, v100 ? 0 : -ETIMEDOUT);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), t),
+			2 * OBMF_DEFAULT_TIMEOUT_MS);
+	KUNIT_EXPECT_NE(test, READ_ONCE(ch->may_be_on), v100);
+	scoped_guard(spinlock_irqsave, &f->lock) {
+		f->apply_late = 0;
+		f->late_left = 0;
+	}
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, false), 0);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+
+	if (!v100)
+		ap_st(f, 1, 0, OBMF_CH_STATUS_CONFIG_VALID);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, true), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_HEALTH), v100 ? 0 : 1);
+
+	WRITE_ONCE(f->ch0_write_ret, -EPIPE);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, false), -EPIPE);
+	WRITE_ONCE(f->ch0_write_ret, 0);
+	KUNIT_EXPECT_EQ(test, f->chresets, 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 0);
+}
+
+/*
+ * A deferral backs off: a retrying switch inside the interval is refused
+ * with no channel 0 request; each device check that refuses doubles the
+ * interval from 200 ms up to 10 s; a "still deferred" line once the last
+ * line is a minute old, then none for another minute. The episode ends
+ * and the interval starts again at a switch written, at a check that
+ * finds nothing pending whose write fails, at a channel reset written,
+ * and at a resume, which also makes the next call check the device at
+ * once, inside a long interval: each new episode logs its first line
+ * again. In the 1.0.0 layout every call writes.
+ */
+static void obmf_test_apply_backoff(struct kunit *test)
+{
+	static const unsigned int ms[] = { 200,	 400,  800,   1600,
+					   3200, 6400, 10000, 10000 };
+	const bool v100 = IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+	struct obmf_channel *ch;
+	struct obmf_fdev *fdev;
+	struct test_log *log;
+	struct obmf_fake *f;
+	unsigned int sends;
+	int i;
+
+	f = md_create(test, &md_dflt);
+	ch = chan(f, 1);
+	fdev = ch->fdev;
+	log = test_log_case(test, f->tp.dev);
+	ap_ctl(f, 1, OBMF_CH_CONTROL_LOCK_REQ, 0);
+	if (v100) {
+		for (i = 0; i < 3; i++)
+			KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, true), 0);
+		KUNIT_EXPECT_EQ(test, ch0_writes(f), 3);
+		KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_SWITCH_DEFERRED), 0);
+		return;
+	}
+	for (i = 0; i < ARRAY_SIZE(ms); i++) {
+		KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, true), -EAGAIN);
+		KUNIT_EXPECT_EQ_MSG(test, ap_defer_ms(ch), ms[i], "check %d",
+				    i);
+		sends = READ_ONCE(f->sends);
+		KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, true), -EAGAIN);
+		KUNIT_EXPECT_EQ_MSG(test, READ_ONCE(f->sends), sends,
+				    "check %d", i);
+		ap_due(ch);
+	}
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_SWITCH_DEFERRED),
+			ARRAY_SIZE(ms));
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_STILL), 0);
+	scoped_guard(mutex, &ch->ctl_lock)
+		ch->defer_told -= msecs_to_jiffies(61 * MSEC_PER_SEC);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, true), -EAGAIN);
+	ap_due(ch);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, true), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_STILL), 1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 0);
+
+	/* a switch written ends the episode */
+	ap_ctl(f, 1, 0, OBMF_CH_CONTROL_LOCK_REQ);
+	ap_due(ch);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, true), 0);
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(ch), 0);
+	ap_ctl(f, 1, OBMF_CH_CONTROL_LOCK_REQ, 0);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, false), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(ch), 200);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 2);
+
+	/* a channel reset written ends it */
+	ap_due(ch);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, false), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(ch), 400);
+	WRITE_ONCE(f->chreset_nr, 1);
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, f->chresets, 1);
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(ch), 0);
+	/* the reset cleared the selection: another party sets it again */
+	ap_ctl(f, 1, OBMF_CH_CONTROL_LOCK_REQ, 0);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, false), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(ch), 200);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 3);
+
+	/* a resume ends it, inside a long interval: checked at once */
+	for (i = 0; i < 4; i++) {
+		ap_due(ch);
+		KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, false), -EAGAIN);
+	}
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(ch), 3200);
+	KUNIT_ASSERT_EQ(test, obmf_core_quiesce(f->core), 0);
+	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
+	sends = READ_ONCE(f->sends);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, false), -EAGAIN);
+	KUNIT_EXPECT_GT(test, READ_ONCE(f->sends), sends);
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(ch), 200);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 4);
+
+	/* a check that finds nothing pending ends it, its write failing */
+	ap_due(ch);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, false), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(ch), 400);
+	ap_ctl(f, 1, 0, OBMF_CH_CONTROL_LOCK_REQ);
+	ap_due(ch);
+	WRITE_ONCE(f->ch0_write_ret, -EPIPE);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, false), -EPIPE);
+	WRITE_ONCE(f->ch0_write_ret, 0);
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(ch), 0);
+	ap_ctl(f, 1, OBMF_CH_CONTROL_LOCK_REQ, 0);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, false), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(ch), 200);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 5);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 0);
+}
+
+/*
+ * Two channels deferred at once: each its own interval and its own
+ * "still deferred" line
+ */
+static void obmf_test_apply_backoff_two(struct kunit *test)
+{
+	static const char *const names[] = { "fru", "fru2" };
+	const struct md_cfg c[2] = { md_dflt, md_dflt };
+	struct obmf_fake *f = md_create_n(test, c, names, 2);
+	struct test_log *log = test_log_case(test, f->tp.dev);
+	int i, nr, ret;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0)) {
+		KUNIT_EXPECT_EQ(test, obmf_fdev_switch(chan(f, 2)->fdev, true),
+				0);
+		return;
+	}
+	for (nr = 1; nr <= 2; nr++)
+		ap_ctl(f, nr, OBMF_CH_CONTROL_LOCK_REQ, 0);
+	for (i = 0; i < 2; i++) {
+		for (nr = 1; nr <= 2; nr++) {
+			ret = obmf_fdev_switch(chan(f, nr)->fdev, true);
+			KUNIT_EXPECT_EQ(test, ret, -EAGAIN);
+			ap_due(chan(f, nr));
+		}
+	}
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(chan(f, 1)), 400);
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(chan(f, 2)), 400);
+	for (nr = 1; nr <= 2; nr++)
+		scoped_guard(mutex, &chan(f, nr)->ctl_lock)
+			chan(f, nr)->defer_told -=
+				msecs_to_jiffies(61 * MSEC_PER_SEC);
+	for (nr = 1; nr <= 2; nr++)
+		KUNIT_EXPECT_EQ(test, obmf_fdev_switch(chan(f, nr)->fdev, true),
+				-EAGAIN);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 2);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_STILL), 2);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "channel 1: " AP_STILL),
+			1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "channel 2: " AP_STILL),
+			1);
+}
+
+/*
+ * Errata 1 (3 Dec 2026): a switch that reads RUNTIME_CONFIG_SUPPORTED 0 writes
+ * nothing, returns 0, and leaves the channel to the device for the rest
+ * of the binding, the record of the switch its CHANNEL_ENABLED; warned
+ * once and counted. The memory device host's next commit then swaps the
+ * image in place, the device served the new one, with no channel 0
+ * request; nothing is reported as a failed switch, and the unbind writes
+ * nothing. Variants: before the first switch on, and before a swap's
+ * switch off, the device having switched the channel off itself. In the
+ * 1.0.0 layout every switch is written.
+ */
+static void obmf_test_apply_demote(struct kunit *test)
+{
+	const bool v100 = IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+	struct obmf_channel *ch;
+	struct test_log *log = NULL;
+	struct obmf_fake *f;
+	struct fake_rec *r;
+	unsigned int sends;
+	int first, w;
+
+	for (first = 1; first >= 0; first--) {
+		f = md_create(test, &md_dflt);
+		ch = chan(f, 1);
+		log = log ? test_log_start(test, f->tp.dev) :
+			    test_log_case(test, f->tp.dev);
+		if (!first)
+			md_load_on(f, 1, NULL, 0, 0xa1);
+		w = ch0_writes(f);
+		if (!v100)
+			ap_st(f, 1, 0,
+			      OBMF_CH_STATUS_RUNTIME_SUPPORTED |
+				      OBMF_CH_STATUS_ENABLED);
+		md_load_on(f, 1, NULL, 0, 0xa2);
+		KUNIT_EXPECT_EQ_MSG(test, ch0_writes(f) - w,
+				    v100 ? (first ? 1 : 2) : 0, "first %d",
+				    first);
+		KUNIT_EXPECT_EQ_MSG(test, READ_ONCE(ch->dev_switched), !v100,
+				    "first %d", first);
+		KUNIT_EXPECT_EQ_MSG(test, ch_cnt(ch, OBMF_CH_DEVICE_SWITCHED),
+				    v100 ? 0 : 1, "first %d", first);
+		KUNIT_EXPECT_EQ_MSG(test, READ_ONCE(ch->may_be_on), v100,
+				    "first %d", first);
+		r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+		KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+		KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xa2, MD_RD));
+		sends = READ_ONCE(f->ch_sends[0]);
+		w = ch0_writes(f);
+		md_load_on(f, 1, NULL, 0, 0xa3);
+		if (!v100)
+			KUNIT_EXPECT_EQ_MSG(test, READ_ONCE(f->ch_sends[0]),
+					    sends, "first %d", first);
+		r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+		KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xa3, MD_RD));
+		KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED),
+				0);
+		w = ch0_writes(f);
+		fake_unbind(f);
+		KUNIT_EXPECT_EQ_MSG(test, ch0_writes(f) - w, v100 ? 1 : 0,
+				    "first %d", first);
+		KUNIT_EXPECT_EQ_MSG(test, test_log_lines(test, log, AP_DEMOTED),
+				    v100 ? 0 : 1, "first %d", first);
+	}
+}
+
+/*
+ * Errata 1 (3 Dec 2026): the switch-off of the publish and of the unbind, which
+ * nothing retries, checks the device whatever a deferral's interval.
+ * Found on as an earlier binding left it, with a lock selection of
+ * another party pending, the publish of the memory device host writes
+ * nothing and logs one line of its own, no failed switch and no first
+ * line of an episode. The selection gone, the unbind deep inside the
+ * interval switches the channel off. A channel the device switches,
+ * found so at discovery and warned there once, gets no channel 0 request
+ * at the publish, the commit or the unbind. In the 1.0.0 layout each
+ * writes.
+ */
+static void obmf_test_apply_once(struct kunit *test)
+{
+	static const struct test_chan c[] = {
+		{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "md", 516, 0, 16 },
+		{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "md", 516,
+		  FAKE_OFF_RUNTIME, 16 },
+	};
+	const bool v100 = IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+	struct obmf_channel *ch;
+	struct test_log *log;
+	struct obmf_fake *f;
+	unsigned long next;
+
+	f = fake_create(test, FAKE_MAX_MSG, 0);
+	fake_layout(f, c, 1);
+	md_set_cfg(f, 1, &md_dflt);
+	ap_ctl(f, 1, OBMF_CH_CONTROL_LOCK_REQ, 0);
+	log = test_log_case(test, f->tp.dev);
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	ch = chan(f, 1);
+	KUNIT_ASSERT_TRUE(test, md_bound(f));
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), v100 ? 1 : 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_UNBIND),
+			v100 ? 0 : 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 0);
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(ch), v100 ? 0 : 200);
+	KUNIT_EXPECT_NE(test, READ_ONCE(ch->may_be_on), v100);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 0);
+	ap_ctl(f, 1, 0, OBMF_CH_CONTROL_LOCK_REQ);
+	next = jiffies + msecs_to_jiffies(10 * MSEC_PER_SEC);
+	scoped_guard(mutex, &ch->ctl_lock)
+		ch->defer_next = next;
+	device_release_driver(&ch->fdev->adev.dev);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 1);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, 0), FAKE_SW_OFF);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 0);
+	fake_unbind(f);
+
+	f = fake_create(test, FAKE_MAX_MSG, 0);
+	fake_layout(f, c + 1, 1);
+	md_set_cfg(f, 1, &md_dflt);
+	log = test_log_start(test, f->tp.dev);
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	ch = chan(f, 1);
+	KUNIT_ASSERT_TRUE(test, md_bound(f));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ch->dev_switched), !v100);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), v100 ? 1 : 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEVICE_SWITCHED),
+			v100 ? 0 : 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_DEMOTED),
+			v100 ? 0 : 1);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), v100 ? 2 : 0);
+	device_release_driver(&ch->fdev->adev.dev);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), v100 ? 3 : 0);
+	KUNIT_EXPECT_EQ(test, ap_checks(f, 1), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 0);
+	fake_unbind(f);
+}
+
+/*
+ * The unbind's switch-off reports by its own result, not by a deferral
+ * in force: during one, a switch-off whose write the device refuses is
+ * reported once, with no deferral line. An unbind while the device is
+ * suspended stops the core first: its switch-off finds the device gone
+ * and reports nothing. In either layout.
+ */
+static void obmf_test_apply_unbind_reports(struct kunit *test)
+{
+	const bool v100 = IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0);
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct obmf_channel *ch = chan(f, 1);
+	struct test_log *log = md_log_text(test, f, "not switched");
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(ch->may_be_on));
+	ap_ctl(f, 1, OBMF_CH_CONTROL_LOCK_REQ, 0);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(ch->fdev, true),
+			v100 ? 0 : -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(ch), v100 ? 0 : 200);
+	ap_ctl(f, 1, 0, OBMF_CH_CONTROL_LOCK_REQ);
+	WRITE_ONCE(f->ch0_write_status, OBMF_STATUS_BUSY);
+	md_unbind_core(f, true);
+	KUNIT_EXPECT_EQ(test, md_unbound.switch_failed, 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "not switched off: "),
+			1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_UNBIND), 0);
+
+	f = md_create(test, &md_dflt);
+	ch = chan(f, 1);
+	log = test_log_start(test, f->tp.dev);
+	scoped_guard(raw_spinlock_irqsave, &log->lock)
+		strscpy(log->dev2, "not switched");
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	ap_ctl(f, 1, OBMF_CH_CONTROL_LOCK_REQ, 0);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(ch->fdev, true),
+			v100 ? 0 : -EAGAIN);
+	KUNIT_ASSERT_EQ(test, obmf_core_quiesce(f->core), 0);
+	md_unbind_core(f, true);
+	KUNIT_EXPECT_EQ(test, md_unbound.switch_failed, 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "not switched"), 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_UNBIND), 0);
+}
+
+/* A switch on of channel 1 from a work, as a driver's commit makes it */
+static struct {
+	struct work_struct work;
+	struct obmf_fdev *fdev;
+	int ret;
+} ap_bg;
+
+static void ap_bg_switch(struct work_struct *work)
+{
+	WRITE_ONCE(ap_bg.ret, obmf_fdev_switch(ap_bg.fdev, true));
+}
+
+static void ap_bg_start(struct obmf_fake *f)
+{
+	struct kunit *test = f->test;
+	int w;
+
+	ap_bg.fdev = chan(f, 1)->fdev;
+	ap_bg.ret = 1;
+	INIT_WORK(&ap_bg.work, ap_bg_switch);
+	WRITE_ONCE(f->apply_late, UINT_MAX);
+	queue_work(system_unbound_wq, &ap_bg.work);
+	KUNIT_ASSERT_EQ(test,
+			read_poll_timeout(ch0_writes, w, w > 0, 1000,
+					  FAKE_WAIT_MS * 1000, false, f),
+			0);
+	msleep(100);
+	KUNIT_ASSERT_TRUE(test, work_busy(&ap_bg.work));
+}
+
+/*
+ * Errata 1 (3 Dec 2026): a switch waiting for an apply that does not end is
+ * ended from outside: by a suspend at its next read (-EAGAIN, so its driver
+ * tries again after the resume, when the switch goes through), and by an
+ * unplug (-ENODEV or -ESHUTDOWN), each well inside the wait's bound. A
+ * software unbind with the device there waits for the switch's own
+ * bound: the switch ends -ETIMEDOUT, and the unbind's switch-off, finding
+ * that apply still pending, leaves the channel with no line and reports
+ * nothing.
+ */
+static void obmf_test_apply_poll_ended(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct test_log *log;
+	ktime_t t;
+	int ret;
+	s64 ms;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0)) {
+		KUNIT_EXPECT_EQ(test, obmf_fdev_switch(chan(f, 1)->fdev, true),
+				0);
+		return;
+	}
+	ap_bg_start(f);
+	t = ktime_get();
+	KUNIT_ASSERT_EQ(test, obmf_core_quiesce(f->core), 0);
+	flush_work(&ap_bg.work);
+	ms = ktime_ms_delta(ktime_get(), t);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ap_bg.ret), -EAGAIN);
+	KUNIT_EXPECT_LT(test, ms, OBMF_DEFAULT_TIMEOUT_MS / 2);
+	scoped_guard(spinlock_irqsave, &f->lock) {
+		f->apply_late = 0;
+		f->late_left = 0;
+	}
+	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(chan(f, 1)->fdev, true), 0);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	fake_unbind(f);
+
+	f = md_create(test, &md_dflt);
+	ap_bg_start(f);
+	f->attached = false;
+	t = ktime_get();
+	fake_unbind(f);
+	flush_work(&ap_bg.work);
+	ms = ktime_ms_delta(ktime_get(), t);
+	ret = READ_ONCE(ap_bg.ret);
+	KUNIT_EXPECT_TRUE(test, ret == -ENODEV || ret == -ESHUTDOWN);
+	KUNIT_EXPECT_LT(test, ms, OBMF_DEFAULT_TIMEOUT_MS / 2);
+
+	f = md_create(test, &md_dflt);
+	log = test_log_case(test, f->tp.dev);
+	ap_bg_start(f);
+	t = ktime_get();
+	md_unbind_core(f, true);
+	flush_work(&ap_bg.work);
+	ms = ktime_ms_delta(ktime_get(), t);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ap_bg.ret), -ETIMEDOUT);
+	KUNIT_EXPECT_LT(test, ms, OBMF_CH_RESET_MS + OBMF_DEFAULT_TIMEOUT_MS);
+	KUNIT_EXPECT_EQ(test, md_unbound.switch_failed, 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_UNBIND), 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 0);
+}
+
+/*
+ * Errata 1 (3 Dec 2026): after a switch (on as @on says) whose apply did not
+ * complete in time, an APPLY_CONFIGURATION still read 1 is that apply's,
+ * with the CHANNEL_ENABLE a switch on latched beside it: the next
+ * switches write nothing and return -EAGAIN with a deferral's back-off,
+ * log no line and count in own_apply_pending, not in switch_deferred.
+ * Once a read shows the apply complete, and after a switch whose apply
+ * did, an APPLY_CONFIGURATION read 1 is another party's again, as it is
+ * after a write that failed before it left the host; a write the device
+ * got, its answer malformed, is marked. The unbind's
+ * switch-off, the host's own apply pending, leaves the channel with no
+ * line and reports nothing.
+ */
+static void ap_own(struct kunit *test, bool on)
+{
+	struct obmf_channel *ch;
+	struct obmf_fdev *fdev;
+	struct test_log *log;
+	struct obmf_fake *f;
+	int w;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		kunit_skip(test, "Errata 1 layout only");
+	f = md_create(test, &md_dflt);
+	ch = chan(f, 1);
+	fdev = ch->fdev;
+	log = test_log_case(test, f->tp.dev);
+	if (!on)
+		md_load_on(f, 1, NULL, 0, 0xa1);
+	w = ch0_writes(f);
+	WRITE_ONCE(f->apply_late, UINT_MAX);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, on), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, on), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(ch), 200);
+	ap_due(ch);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, on), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(ch), 400);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_OWN_APPLY_PENDING), 2);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_SWITCH_DEFERRED), 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 0);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1);
+
+	/* the apply completes at the next read; then other parties' changes */
+	scoped_guard(spinlock_irqsave, &f->lock) {
+		f->apply_late = 0;
+		f->late_left = 0;
+	}
+	ap_ctl(f, 1, OBMF_CH_CONTROL_LOCK_REQ, 0);
+	ap_due(ch);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, on), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, md_enabled(f, 1), on);
+	ap_ctl(f, 1, OBMF_CH_CONTROL_APPLY, OBMF_CH_CONTROL_LOCK_REQ);
+	ap_due(ch);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, on), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_SWITCH_DEFERRED), 2);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_OWN_APPLY_PENDING), 2);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 1);
+	ap_ctl(f, 1, 0, OBMF_CH_CONTROL_APPLY);
+	ap_due(ch);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, on), 0);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 2);
+	ap_ctl(f, 1, OBMF_CH_CONTROL_APPLY, 0);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(fdev, !on), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_SWITCH_DEFERRED), 3);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_OWN_APPLY_PENDING), 2);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 2);
+	ap_ctl(f, 1, 0, OBMF_CH_CONTROL_APPLY);
+	fake_unbind(f);
+
+	/* a write that never left the host is no apply of its own */
+	f = md_create(test, &md_dflt);
+	ch = chan(f, 1);
+	log = test_log_start(test, f->tp.dev);
+	if (!on)
+		md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->ch0_write_ret, -EPIPE);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(ch->fdev, on), -EPIPE);
+	WRITE_ONCE(f->ch0_write_ret, 0);
+	ap_ctl(f, 1, OBMF_CH_CONTROL_APPLY, 0);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(ch->fdev, on), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_SWITCH_DEFERRED), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_OWN_APPLY_PENDING), 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 1);
+	ap_ctl(f, 1, 0, OBMF_CH_CONTROL_APPLY);
+
+	/*
+	 * A malformed answer: the device got the write and took its apply,
+	 * which completes unseen. Another party's apply that latches no bit
+	 * beyond the host's is then taken for the host's, the stated limit;
+	 * one with a bit of its own is another party's.
+	 */
+	ap_due(ch);
+	WRITE_ONCE(f->ch0_taken_ret, -EPROTO);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(ch->fdev, on), -EPROTO);
+	WRITE_ONCE(f->ch0_taken_ret, 0);
+	KUNIT_EXPECT_EQ(test, md_enabled(f, 1), on);
+	ap_ctl(f, 1, OBMF_CH_CONTROL_APPLY, 0);
+	ap_due(ch);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(ch->fdev, on), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_OWN_APPLY_PENDING), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_SWITCH_DEFERRED), 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 1);
+	ap_ctl(f, 1, OBMF_CH_CONTROL_LOCK_REQ, 0);
+	ap_due(ch);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(ch->fdev, on), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_SWITCH_DEFERRED), 2);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 2);
+	ap_ctl(f, 1, 0, OBMF_CH_CONTROL_APPLY | OBMF_CH_CONTROL_LOCK_REQ);
+	fake_unbind(f);
+
+	f = md_create(test, &md_dflt);
+	ch = chan(f, 1);
+	log = test_log_start(test, f->tp.dev);
+	if (!on)
+		md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->apply_late, UINT_MAX);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(ch->fdev, on), -ETIMEDOUT);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(ch->may_be_on));
+	md_unbind_core(f, true);
+	KUNIT_EXPECT_EQ(test, md_unbound.switch_failed, 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_UNBIND), 0);
+}
+
+static void obmf_test_apply_own(struct kunit *test)
+{
+	ap_own(test, true);
+}
+
+static void obmf_test_apply_own_off(struct kunit *test)
+{
+	ap_own(test, false);
+}
+
+/*
+ * The SLF's CHANNEL_CONTROL writes: the memory device driver's switch on
+ * once it has an image, and the host's own switch of the I2C channel, off
+ * then on; each at the text's address, the whole register, low byte
+ * first, the bytes above it 0
+ */
+static void obmf_test_layout_enable(struct kunit *test)
+{
+	const struct lay_lit *l = lay_built();
+	struct obmf_fake *f = lay_slf_bound(test);
+	const u8 *d;
+	size_t len;
+	u32 addr;
+	int w, k, on;
+
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 0);
+	md_load_on(f, 1, NULL, 0, 0x5a);
+	KUNIT_ASSERT_EQ(test, ch0_writes(f), 1);
+	d = lay_write(f, 0, &addr, &len);
+	KUNIT_ASSERT_NOT_NULL(test, d);
+	KUNIT_EXPECT_EQ(test, addr, lay_off(f, l, 1) + l->control);
+	KUNIT_EXPECT_EQ(test, len, l->control_len);
+	KUNIT_EXPECT_EQ(test, d[0], FAKE_SW_ON);
+	for (k = 1; k < len; k++)
+		KUNIT_EXPECT_EQ_MSG(test, d[k], 0, "byte %d", k);
+
+	for (on = 0; on <= 1; on++) {
+		w = ch0_writes(f);
+		KUNIT_ASSERT_EQ(test, obmf_ch_enable(chan(f, 2), on), 0);
+		KUNIT_ASSERT_EQ(test, ch0_writes(f), w + 1);
+		d = lay_write(f, w, &addr, &len);
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_EXPECT_EQ(test, addr, lay_off(f, l, 2) + l->control);
+		KUNIT_EXPECT_EQ(test, len, l->control_len);
+		KUNIT_EXPECT_EQ(test, d[0], on ? FAKE_SW_ON : FAKE_SW_OFF);
+		for (k = 1; k < len; k++)
+			KUNIT_EXPECT_EQ_MSG(test, d[k], 0, "byte %d", k);
+	}
+}
+
+/*
+ * The memory device's channel reset on the SLF, after an answer whose
+ * send failed: CHANNEL_STATUS read whole before the write and polled
+ * whole for RESET_DONE after it, at the text's address; one write of the
+ * whole CHANNEL_CONTROL, RESET with ENABLE, the bytes above it 0. The
+ * SLF takes the reset only with ENABLE in it. In Errata 1 (3 Dec 2026) the
+ * write is RESET alone, and the channel is switched on again after it.
+ */
+static void obmf_test_layout_reset(struct kunit *test)
+{
+	const struct lay_lit *l = lay_built();
+	struct obmf_fake *f = lay_slf_bound(test);
+	u32 off = lay_off(f, l, 1), addr;
+	int w, k, before;
+	const u8 *d;
+	size_t len;
+
+	md_load_on(f, 1, NULL, 0, 0x5a);
+	KUNIT_ASSERT_TRUE(test, md_enabled(f, 1));
+	WRITE_ONCE(f->chreset_nr, 1);
+	w = ch0_writes(f);
+	before = lay_reads(f, off + l->status, l->status_len);
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESETS), 1);
+	KUNIT_EXPECT_EQ(test, f->chresets, 1);
+	KUNIT_ASSERT_EQ(test, ch0_writes(f), w + 1 + FAKE_RESWITCH);
+	d = lay_write(f, w, &addr, &len);
+	KUNIT_ASSERT_NOT_NULL(test, d);
+	KUNIT_EXPECT_EQ(test, addr, off + l->control);
+	KUNIT_EXPECT_EQ(test, len, l->control_len);
+	KUNIT_EXPECT_EQ(test, d[0], FAKE_RESWITCH ? 0x02 : 0x03);
+	for (k = 1; k < len; k++)
+		KUNIT_EXPECT_EQ_MSG(test, d[k], 0, "byte %d", k);
+	if (FAKE_RESWITCH) {
+		d = lay_write(f, w + 1, &addr, &len);
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_EXPECT_EQ(test, addr, off + l->control);
+		KUNIT_EXPECT_EQ(test, d[0], 0x05);
+		KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	}
+	KUNIT_EXPECT_GE(test, lay_reads(f, off + l->status, l->status_len),
+			before + 2);
+	KUNIT_EXPECT_EQ(test, f->mem[off + l->status] & BIT(4), 0);
+}
+
+/*
+ * The SLF's I2C channel: obmf_ch_status_read() in one read from
+ * CHANNEL_STATUS to CHANNEL_SPECIFIC_STATUS, its first and last byte;
+ * obmf_ch_control_update() at CHANNEL_SPECIFIC_CONTROL
+ */
+static void obmf_test_layout_regs(struct kunit *test)
+{
+	const struct lay_lit *l = lay_built();
+	struct obmf_fake *f = lay_slf_bound(test);
+	struct obmf_fdev *fdev = chan(f, 2)->fdev;
+	u32 off = lay_off(f, l, 2), addr;
+	u8 status, specific, *h;
+	struct fake_rec *r;
+	const u8 *d;
+	size_t len;
+	int w;
+
+	KUNIT_ASSERT_NOT_NULL(test, fdev);
+	h = f->mem + off;
+	memset(h + l->status, 0x55, l->spec_control - l->status);
+	h[l->status] = 0x81;
+	h[l->spec_status] = 0x42;
+	KUNIT_EXPECT_EQ(test, obmf_ch_status_read(fdev, &status, &specific), 0);
+	KUNIT_EXPECT_EQ(test, status, 0x81);
+	KUNIT_EXPECT_EQ(test, specific, 0x42);
+	r = &f->log[send_index(f, 0)];
+	KUNIT_EXPECT_EQ(test, r->msg[4], FAKE_SHORT_READ);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(r->msg + 6), off + l->status);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(r->msg + 10),
+			l->spec_status - l->status + 1);
+
+	h[l->spec_control] = 0xa5;
+	w = ch0_writes(f);
+	KUNIT_EXPECT_EQ(test, obmf_ch_control_update(fdev, 0x0f, 0x03), 0);
+	d = lay_write(f, w, &addr, &len);
+	KUNIT_ASSERT_NOT_NULL(test, d);
+	KUNIT_EXPECT_EQ(test, addr, off + l->spec_control);
+	KUNIT_EXPECT_EQ(test, len, 1);
+	KUNIT_EXPECT_EQ(test, d[0], 0xa3);
+	KUNIT_EXPECT_EQ(test, lay_reads(f, off + l->spec_control, 1), 1);
+}
+
+/*
+ * The SLF's I2C request limit under the build's rule: a request whose
+ * payload is the limit less what the text counts beyond it, or one byte
+ * less, goes out; one byte more does not. The receive buffer holds the
+ * response limit and what the text counts beyond the payload.
+ */
+static void obmf_test_layout_request_limit(struct kunit *test)
+{
+	const struct lay_lit *l = lay_built();
+	struct obmf_fake *f = lay_slf_bound(test);
+	struct obmf_channel *ch = chan(f, 2);
+	const size_t max = LAY_I2C_REQ - l->limit_hdr;
+	u8 *req, resp[16];
+	size_t rlen;
+	int n;
+
+	req = kunit_kzalloc(test, max, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	KUNIT_EXPECT_EQ(test, ch->rx_cap, LAY_I2C_RESP + l->limit_hdr);
+	/* the command byte and max - 2, max - 1, max bytes after it */
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 0x01, req, max - 2, resp,
+					sizeof(resp), &rlen, 0),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 0x01, req, max - 1, resp,
+					sizeof(resp), &rlen, 0),
+			0);
+	n = READ_ONCE(f->sends);
+	KUNIT_EXPECT_EQ(test,
+			obmf_ch_request(ch, 0x01, req, max, resp, sizeof(resp),
+					&rlen, 0),
+			-EMSGSIZE);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->sends), n);
+}
+
+/*
+ * A device of the other layout: its table of @n entries and its headers
+ * at its own literal offsets, from @first (padded) or right after the
+ * table (the gadget function f_obmf's shape),
+ * VENDOR_CONFIGURATION_OFFSET 0. Its channel 1, a memory device it
+ * consumes, is the one the host reads in the other layout's place, so its
+ * bytes are set for the host's reading to pass every check after the
+ * CHANNEL_NUMBER one:
+ *
+ * an Errata 1 device read by a 1.0.0 host (the host's entry 2 is the
+ * device's entry 1): the reserved byte 0x13 set to CONFIGURATION_VALID
+ * and HEALTH_STATUS 1, read as CHANNEL_STATUS; CHANNEL_CONTROL's upper
+ * byte and CHANNEL_SPECIFIC_STATUS (0x17, 0x18) 00 02 read as a request
+ * limit of 512; CHANNEL_SPECIFIC_CONTROL 0 and MAX_REQUEST 0x0202 (0x19-
+ * 0x1b: 00 02 02) as a response limit of 512; MAX_RESPONSE 16 (0x1c) and
+ * the reserved 0x1e-0x1f 0 as a CONFIG_SIZE of 16 (0x1c); CONFIG_SIZE 16
+ * (0x20) and the first 12 configuration bytes as the memory device's
+ * configuration (0x20): CAPABILITIES 16 (no WRITEABLE), DEVICE_SIZE 4
+ * KiB, ERASE_SIZE 4 KiB, MAX_READ_SIZE 512;
+ *
+ * a 1.0.0 device read by an Errata 1 host (the host's entry 1 is the
+ * device's entry 2: channel 2 is the one read, as channel 1):
+ * CHANNEL_CONTROL 0x14 set to ENABLE and, in a bit 1.0.0 reserves,
+ * CONFIGURATION_VALID, read as CHANNEL_STATUS; MAX_RESPONSE 0x2000
+ * (0x19: 00 20) and the reserved 0x1b 0 read as a request limit of 32
+ * (0x1a); CONFIG_SIZE 20 (0x1c) as a response limit of 20; the first 4
+ * configuration bytes, 16, as CONFIG_SIZE (0x20); configuration bytes
+ * 4-19 as the memory device's configuration (0x24), lay_md_cfg.
+ *
+ * Each device's own CHANNEL_STATUS is CONFIGURATION_VALID and
+ * HEALTH_STATUS 1; CHANNEL_CONTROL is not read for a channel the host
+ * switches.
+ */
+static void lay_mixed_image(struct obmf_fake *f, const struct lay_lit *dl,
+			    int n, u32 first)
+{
+	u32 off = first ?: ALIGN(dl->table + 4 * n, 4);
+	u8 *m = f->mem, *h;
+	int nr;
+
+	f->lay = true;
+	f->lay_table = dl->table;
+	f->lay_status = dl->status;
+	f->lay_control = dl->control;
+	memset(m, 0, f->mem_len);
+	m[1] = 0x01;
+	memcpy(m + 6, "mix", 3);
+	m[0x26] = n;
+	for (nr = 1; nr <= n; nr++) {
+		put_unaligned_le32(off, m + dl->table + 4 * (nr - 1));
+		h = m + off;
+		h[0] = OBMF_TYPE_MEMDEV;
+		h[1] = nr;
+		memcpy(h + 2, "mix", 3);
+		h[0x12] = OBMF_ROLE_CONSUMER;
+		h[0x13] = LAY_OK;
+		if (dl == &lay_e1) {
+			h[0x14] = LAY_OK;
+			h[0x18] = 0x02;
+			put_unaligned_le16(0x0202, h + 0x1a);
+			put_unaligned_le16(16, h + 0x1c);
+			put_unaligned_le32(16, h + 0x20);
+			memcpy(h + 0x24, lay_md_cfg + 4, 12);
+			memcpy(h + 0x30, lay_md_cfg, 4);
+			off += 0x24 + 16;
+		} else {
+			h[0x14] = LAY_OK;
+			put_unaligned_le16(512, h + 0x17);
+			put_unaligned_le16(0x2000, h + 0x19);
+			put_unaligned_le32(20, h + 0x1c);
+			put_unaligned_le32(16, h + 0x20);
+			memcpy(h + 0x24, lay_md_cfg, 16);
+			off += 0x20 + 20;
+		}
+		off = ALIGN(off, 4);
+	}
+}
+
+/*
+ * A host and a device of different layouts (the device of the other
+ * layout, lay_mixed_image()): one and two channels, the gadget function
+ * f_obmf's shape and a padded one. No channel binds and no byte of the
+ * device's channel 0 space is written, an image loaded into any memory
+ * device found included. With two channels the host logs the header of
+ * its channel 2 giving 1 (1.0.0 host) or of its channel 1 giving 2
+ * (Errata 1 host); an Errata 1 host fails -EIO on the gadget function's
+ * shape, where its last table entry is the first four bytes of the
+ * device's channel 1 header.
+ */
+static void obmf_test_layout_mixed(struct kunit *test)
+{
+	static const struct {
+		int n;
+		u32 first;
+	} rows[] = { { 1, 0 }, { 1, 0x100 }, { 2, 0 }, { 2, 0x100 } };
+	const struct lay_lit *l = lay_built(), *dl = lay_other();
+	bool v100 = l == &lay_v100;
+	struct obmf_fake *f;
+	struct test_log *log = NULL;
+	char warn[64];
+	int i, nr, found, ret, fail;
+	u8 *before;
+
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		f = fake_create(test, 1024, 0);
+		log = log ? test_log_start(test, f->tp.dev) :
+			    test_log_case(test, f->tp.dev);
+		lay_mixed_image(f, dl, rows[i].n, rows[i].first);
+		before = kunit_kmalloc(test, f->mem_len, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, before);
+		memcpy(before, f->mem, f->mem_len);
+		ret = fake_bind(f);
+		/* Errata 1 host, the gadget function's shape: last entry past */
+		fail = !v100 && !rows[i].first;
+		KUNIT_EXPECT_EQ_MSG(test, ret, fail ? -EIO : 0, "row %d", i);
+		found = 0;
+		for (nr = 1; nr < OBMF_NR_CHANNELS; nr++) {
+			if (!f->core->chans[nr])
+				continue;
+			found++;
+			if (f->core->chans[nr]->fdev && md_bound_on(f, nr))
+				md_load_on(f, nr, NULL, 0, 0x5a);
+		}
+		KUNIT_EXPECT_EQ_MSG(test, found, 0, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, ch0_writes(f), 0, "row %d", i);
+		KUNIT_EXPECT_MEMEQ_MSG(test, f->mem, before, f->mem_len,
+				       "row %d", i);
+		snprintf(warn, sizeof(warn),
+			 v100 ? "channel 2: header gives number 1, ignored" :
+				"channel 1: header gives number 2, ignored");
+		KUNIT_EXPECT_EQ_MSG(test, test_log_lines(test, log, warn),
+				    rows[i].n == 2 ? 1 : 0, "row %d", i);
+		snprintf(warn, sizeof(warn),
+			 "discovery failed (layout %s): -EIO", l->word);
+		KUNIT_EXPECT_EQ_MSG(test, test_log_lines(test, log, warn),
+				    fail ? 1 : 0, "row %d", i);
+	}
+}
+
+/*
+ * The requests one channel reset sends when the device confirms it at the
+ * first poll, as ap_seq() writes them: CHANNEL_STATUS read, CHANNEL_RESET
+ * written (in the 1.0.0 layout with CHANNEL_ENABLE @on), CHANNEL_STATUS
+ * read; and in Errata 1 (3 Dec 2026) with @then, the switch on that follows it
+ */
+static void rs_seq(char *buf, size_t size, bool on, bool then)
+{
+	char sw[64];
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0)) {
+		snprintf(buf, size, "R%x/1 W%x:%02x R%x/1", OBMF_CH_STATUS,
+			 OBMF_CH_CONTROL, on ? 3 : 2, OBMF_CH_STATUS);
+		return;
+	}
+	ap_sw(sw, sizeof(sw), true);
+	snprintf(buf, size, "R%x/2 W%x:0200 R%x/2%s%s", OBMF_CH_STATUS,
+		 OBMF_CH_CONTROL, OBMF_CH_STATUS, then ? " " : "",
+		 then ? sw : "");
+}
+
+/* ap_seq() of channel 1 from log record @from on equals @want */
+static void rs_expect(struct kunit *test, struct obmf_fake *f, int from,
+		      const char *want, const char *what)
+{
+	char got[256];
+
+	ap_seq(f, 1, from, got, sizeof(got));
+	KUNIT_EXPECT_STREQ_MSG(test, got, want, "%s", what);
+}
+
+/*
+ * A channel reset after a lost answer, on the wire. Before the first
+ * image the reset alone, nothing after it, and the first commit switches
+ * the channel on. With the image on: in the 1.0.0 layout CHANNEL_RESET
+ * with CHANNEL_ENABLE and nothing after it; in Errata 1 (3 Dec 2026)
+ * CHANNEL_RESET alone, its RESET_DONE waited for, then the switch on again; the
+ * device's next read is served from the image. One reset counted each
+ * time; no write carries CHANNEL_RESET with APPLY_CONFIGURATION.
+ */
+static void obmf_test_rs_wire(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+	struct obmf_channel *ch = chan(f, 1);
+	struct fake_rec *r;
+	char want[256];
+	int from, i;
+	u8 v;
+
+	WRITE_ONCE(f->chreset_nr, 1);
+	from = fake_nlog(f);
+	md_lose_answer(f, 1);
+	obmf_memdev_host_kunit_flush(ch->fdev);
+	rs_seq(want, sizeof(want), false, false);
+	rs_expect(test, f, from, want, "before the first image");
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->may_be_on));
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+
+	from = fake_nlog(f);
+	md_lose_answer(f, 1);
+	obmf_memdev_host_kunit_flush(ch->fdev);
+	rs_seq(want, sizeof(want), true, true);
+	rs_expect(test, f, from, want, "image on");
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->may_be_on));
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 2);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 0);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xa1, MD_RD));
+	for (i = 0; i < ch0_writes(f); i++) {
+		v = md_write_val(f, i);
+		KUNIT_EXPECT_FALSE_MSG(test,
+				       v & OBMF_CH_CONTROL_RESET &&
+					       v & OBMF_CH_CONTROL_APPLY,
+				       "write %d", i);
+	}
+}
+
+/*
+ * Errata 1 (3 Dec 2026): a device whose persistent configuration has the
+ * channel on comes back on from a reset before the first image: the record of
+ * the switch follows its CHANNEL_ENABLED, so the first commit switches
+ * the channel off before it puts the image in place, then on
+ */
+static void obmf_test_rs_persistent_on(struct kunit *test)
+{
+	static const bool swap[] = { false, true };
+	struct obmf_fake *f;
+	struct fake_rec *r;
+	int from;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		kunit_skip(test, "Errata 1 layout only");
+	f = md_create(test, &md_dflt);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->rs_on, true);
+	md_lose_answer(f, 1);
+	obmf_memdev_host_kunit_flush(chan(f, 1)->fdev);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESETS), 1);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(chan(f, 1)->may_be_on));
+	from = fake_nlog(f);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	ap_expect(test, f, from, swap, 2, "first commit");
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xa1, MD_RD));
+}
+
+/* The reset write of channel 1 taken, its send failing: no answer */
+static void rs_taken_ch0(struct obmf_fake *f, bool write, u32 addr, u8 val)
+{
+	if (write && addr == fake_ch_off(f, 1) + FAKE_CH_CONTROL)
+		WRITE_ONCE(f->ch0_taken_ret,
+			   val & OBMF_CH_CONTROL_RESET ? -ETIMEDOUT : 0);
+}
+
+/*
+ * Errata 1 (3 Dec 2026): after a reset whose write the device may have taken,
+ * the channel is switched on again whatever the reset's result. (a) The write
+ * answered, RESET_DONE never set: the reset fails after its bound,
+ * reported once, and the switch on follows; the channel's reset stays
+ * failed (obmf/state needs_reset) until its next answer. (b) The write
+ * taken, its answer lost: the same. (c) The reset failing at its first
+ * read, channel 0 held: nothing written and nothing switched.
+ */
+static void obmf_test_rs_unconfirmed(struct kunit *test)
+{
+	struct obmf_channel *ch;
+	struct obmf_fake *f;
+	struct fake_rec *r;
+	int w, held;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		kunit_skip(test, "Errata 1 layout only");
+	f = md_create(test, &md_dflt);
+	ch = chan(f, 1);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, md_held_off, f),
+			0);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+
+	WRITE_ONCE(f->chreset_never, true);
+	w = ch0_writes(f);
+	md_lose_answer(f, 1);
+	WRITE_ONCE(f->chreset_never, false);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 0);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 2);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), OBMF_CH_CONTROL_RESET);
+	KUNIT_EXPECT_TRUE(test, md_on_since(f, w));
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->may_be_on));
+	KUNIT_EXPECT_TRUE(test, test_bit(1, f->core->reset_failed));
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_FALSE(test, test_bit(1, f->core->reset_failed));
+
+	f->ch0_hook = rs_taken_ch0;
+	w = ch0_writes(f);
+	md_lose_answer(f, 1);
+	f->ch0_hook = NULL;
+	WRITE_ONCE(f->ch0_taken_ret, 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 2);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 2);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), OBMF_CH_CONTROL_RESET);
+	KUNIT_EXPECT_TRUE(test, md_on_since(f, w));
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+
+	state_hold_ch0(test, f, 3 * OBMF_DEFAULT_TIMEOUT_MS, false);
+	w = ch0_writes(f);
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 3);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->may_be_on));
+	KUNIT_ASSERT_EQ(test,
+			read_poll_timeout(state_held, held, !held, 1000,
+					  FAKE_WAIT_MS * 1000, false, f->core),
+			0);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w);
+}
+
+/*
+ * Errata 1 (3 Dec 2026): a switch on after a reset that the device does not
+ * take goes to the restore, which switches the channel on once the device
+ * takes it
+ */
+static void obmf_test_rs_reswitch_failed(struct kunit *test)
+{
+	struct obmf_fake *f;
+	int w, on;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		kunit_skip(test, "Errata 1 layout only");
+	f = md_create(test, &md_dflt);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->apply_refuse, true);
+	w = ch0_writes(f);
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESETS), 1);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), OBMF_CH_CONTROL_RESET);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w + 1), FAKE_SW_ON);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+	WRITE_ONCE(f->apply_refuse, false);
+	KUNIT_EXPECT_EQ(test,
+			read_poll_timeout(md_enabled, on, on, 10000,
+					  FAKE_WAIT_MS * 1000, false, f, 1),
+			0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 0);
+}
+
+/*
+ * The reset write of channel 1 taken: the read after the one that shows
+ * the reset done, the switch's first, fails as one of a suspended device
+ */
+static void rs_suspend_ch0(struct obmf_fake *f, bool write, u32 addr, u8 val)
+{
+	if (write && addr == fake_ch_off(f, 1) + FAKE_CH_CONTROL &&
+	    val & OBMF_CH_CONTROL_RESET)
+		WRITE_ONCE(f->read_fail_at, READ_ONCE(f->reads) + 2);
+}
+
+/*
+ * Errata 1 (3 Dec 2026): a suspend after the device confirmed the reset and
+ * before the switch on that follows it. The switch fails -EAGAIN and
+ * goes to the restore, which switches the channel on with the image it
+ * has; no switch failure is reported.
+ */
+static void obmf_test_rs_reswitch_suspended(struct kunit *test)
+{
+	struct obmf_fake *f;
+	struct fake_rec *r;
+	int w, on;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		kunit_skip(test, "Errata 1 layout only");
+	f = md_create(test, &md_dflt);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->read_fail_ret, -EAGAIN);
+	f->ch0_hook = rs_suspend_ch0;
+	w = ch0_writes(f);
+	md_lose_answer(f, 1);
+	f->ch0_hook = NULL;
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, 1), OBMF_CH_RESETS), 1);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), OBMF_CH_CONTROL_RESET);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f->read_failed), 1);
+	KUNIT_EXPECT_EQ(test,
+			read_poll_timeout(md_enabled, on, on, 10000,
+					  FAKE_WAIT_MS * 1000, false, f, 1),
+			0);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w + 1), FAKE_SW_ON);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 0);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xa1, MD_RD));
+}
+
+/*
+ * Errata 1 (3 Dec 2026): a channel reset while the host's own switch on is
+ * still being applied. The text does not say whether the reset ends that
+ * apply; while APPLY_CONFIGURATION still reads 1 it stays the host's:
+ * the switch on after the reset is put off silently, counted in
+ * own_apply_pending, the restore checks again, and once the apply
+ * completes the channel is switched on with the image it has, no line
+ * of another party's change and no failure reported.
+ */
+static void obmf_test_rs_own_apply(struct kunit *test)
+{
+	struct obmf_channel *ch;
+	struct test_log *log;
+	struct obmf_fake *f;
+	struct fake_rec *r;
+	int on;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		kunit_skip(test, "Errata 1 layout only");
+	f = md_create(test, &md_dflt);
+	ch = chan(f, 1);
+	log = test_log_case(test, f->tp.dev);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->apply_late, UINT_MAX);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(ch->fdev, true), -ETIMEDOUT);
+	WRITE_ONCE(f->chreset_nr, 1);
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 1);
+	KUNIT_EXPECT_GE(test, ch_cnt(ch, OBMF_CH_OWN_APPLY_PENDING), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_SWITCH_DEFERRED), 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 0);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+
+	scoped_guard(spinlock_irqsave, &f->lock) {
+		f->apply_late = 0;
+		f->late_left = 0;
+	}
+	ap_due(ch);
+	KUNIT_EXPECT_EQ(test,
+			read_poll_timeout(md_enabled, on, on, 10000,
+					  FAKE_WAIT_MS * 1000, false, f, 1),
+			0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_SWITCH_DEFERRED), 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 0);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xa1, MD_RD));
+}
+
+/*
+ * Errata 1 (3 Dec 2026): a lost answer while the device has the channel
+ * disabled resets it all the same. A device that ignores a reset of a disabled
+ * channel: the reset fails after its bound, reported once, the drop of
+ * device requests ends, the channel's reset stays failed; the switch on
+ * follows, and the channel's next answer ends the failure.
+ */
+static void obmf_test_rs_disabled(struct kunit *test)
+{
+	struct obmf_channel *ch;
+	struct obmf_fake *f;
+	struct fake_rec *r;
+	int w;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		kunit_skip(test, "Errata 1 layout only");
+	f = md_create(test, &md_dflt);
+	ch = chan(f, 1);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->rs_ignore_off, true);
+	ap_st(f, 1, 0, OBMF_CH_STATUS_ENABLED);
+	w = ch0_writes(f);
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, f->chresets, 0);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 2);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), OBMF_CH_CONTROL_RESET);
+	KUNIT_EXPECT_TRUE(test, md_on_since(f, w));
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 1);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->reset_drop));
+	KUNIT_EXPECT_TRUE(test, test_bit(1, f->core->reset_failed));
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_FALSE(test, test_bit(1, f->core->reset_failed));
+}
+
+/* Channel 1 switched by the host, then found switched by the device */
+static struct obmf_fake *rs_demoted(struct kunit *test)
+{
+	struct obmf_fake *f = md_create(test, &md_dflt);
+
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	ap_st(f, 1, 0, OBMF_CH_STATUS_RUNTIME_SUPPORTED);
+	md_load_on(f, 1, NULL, 0, 0xa2);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(chan(f, 1)->dev_switched));
+	WRITE_ONCE(f->chreset_nr, 1);
+	return f;
+}
+
+/*
+ * Errata 1 (3 Dec 2026): a memory device channel the device switches is reset
+ * after a lost answer too, CHANNEL_RESET alone with nothing after it
+ * while the reset leaves it so. (a) The reset reloads it on: the device's
+ * next read is served. (b) A reset that left it off, the device then
+ * switching it on itself, and a lost answer: reset all the same, the lost
+ * answer showing it on. (c) A reset whose read shows the runtime
+ * configuration available again: the host switches the channel from then
+ * on, on again after the reset and off at the unbind.
+ */
+static void obmf_test_rs_dev_switched(struct kunit *test)
+{
+	struct obmf_channel *ch;
+	struct obmf_fake *f;
+	struct fake_rec *r;
+	char want[256];
+	int from, w;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		kunit_skip(test, "Errata 1 layout only");
+	f = rs_demoted(test);
+	ch = chan(f, 1);
+	WRITE_ONCE(f->rs_on, true);
+	from = fake_nlog(f);
+	md_lose_answer(f, 1);
+	obmf_memdev_host_kunit_flush(ch->fdev);
+	rs_seq(want, sizeof(want), false, false);
+	rs_expect(test, f, from, want, "(a)");
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->dev_switched));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->may_be_on));
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 1);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+	KUNIT_EXPECT_NULL(test, memchr_inv(r->msg + 4, 0xa2, MD_RD));
+
+	WRITE_ONCE(f->rs_on, false);
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->may_be_on));
+	ap_st(f, 1, OBMF_CH_STATUS_ENABLED, 0);
+	w = ch0_writes(f);
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), OBMF_CH_CONTROL_RESET);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 3);
+
+	WRITE_ONCE(f->rs_runtime, 1);
+	from = fake_nlog(f);
+	md_lose_answer(f, 1);
+	obmf_memdev_host_kunit_flush(ch->fdev);
+	rs_seq(want, sizeof(want), false, true);
+	rs_expect(test, f, from, want, "(c)");
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->dev_switched));
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEVICE_SWITCHED), 1);
+	w = ch0_writes(f);
+	device_release_driver(&ch->fdev->adev.dev);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), FAKE_SW_OFF);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+}
+
+/*
+ * Errata 1 (3 Dec 2026): a reset the device confirms with its runtime
+ * configuration not available makes the channel the device's: nothing is
+ * written after the reset, not even a check, one line and one count. A
+ * later reset that makes it available again gives the switching back to
+ * the host, and the device taking it over again then is counted, not
+ * logged again.
+ */
+static void obmf_test_rs_demote(struct kunit *test)
+{
+	struct obmf_channel *ch;
+	struct test_log *log;
+	struct obmf_fake *f;
+	struct fake_rec *r;
+	char want[256];
+	int from, w;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		kunit_skip(test, "Errata 1 layout only");
+	f = md_create(test, &md_dflt);
+	ch = chan(f, 1);
+	log = test_log_case(test, f->tp.dev);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->rs_runtime, -1);
+	WRITE_ONCE(f->rs_on, true);
+	from = fake_nlog(f);
+	md_lose_answer(f, 1);
+	obmf_memdev_host_kunit_flush(ch->fdev);
+	rs_seq(want, sizeof(want), false, false);
+	rs_expect(test, f, from, want, "demoted by the reset");
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->dev_switched));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->may_be_on));
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEVICE_SWITCHED), 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_DEMOTED), 1);
+	r = md_req(f, OBMF_MEMDEV_READ, 0, MD_RD);
+	KUNIT_EXPECT_EQ(test, md_status(r), OBMF_STATUS_SUCCESS);
+
+	WRITE_ONCE(f->rs_runtime, 1);
+	WRITE_ONCE(f->rs_on, false);
+	w = ch0_writes(f);
+	md_lose_answer(f, 1);
+	obmf_memdev_host_kunit_flush(ch->fdev);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->dev_switched));
+	KUNIT_EXPECT_TRUE(test, md_on_since(f, w));
+	ap_st(f, 1, 0, OBMF_CH_STATUS_RUNTIME_SUPPORTED);
+	w = ch0_writes(f);
+	md_load_on(f, 1, NULL, 0, 0xa3);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->dev_switched));
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEVICE_SWITCHED), 2);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_DEMOTED), 1);
+}
+
+/*
+ * Errata 1 (3 Dec 2026): a memory device channel discovery found switched by
+ * the device (RUNTIME_CONFIG_SUPPORTED 0, CHANNEL_ENABLED 1): one line at
+ * bind, nothing written at the commit. A reset that shows its runtime
+ * configuration available gives it to the host: on again after the
+ * reset. Found so again by a switch, it is counted, with no second line;
+ * given back again by a reset, the unbind switches it off.
+ */
+static void obmf_test_rs_seeded(struct kunit *test)
+{
+	static const struct test_chan c[] = {
+		{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "md", 516,
+		  FAKE_OFF_RUNTIME, 16 },
+	};
+	struct obmf_channel *ch;
+	struct test_log *log;
+	struct obmf_fake *f;
+	char want[256];
+	int from, w;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		kunit_skip(test, "Errata 1 layout only");
+	f = fake_create(test, FAKE_MAX_MSG, 0);
+	fake_layout(f, c, 1);
+	md_set_cfg(f, 1, &md_dflt);
+	log = test_log_case(test, f->tp.dev);
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	ch = chan(f, 1);
+	KUNIT_ASSERT_TRUE(test, md_bound(f));
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(ch->dev_switched));
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), 0);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->rs_runtime, 1);
+	from = fake_nlog(f);
+	md_lose_answer(f, 1);
+	obmf_memdev_host_kunit_flush(ch->fdev);
+	rs_seq(want, sizeof(want), false, true);
+	rs_expect(test, f, from, want, "given to the host");
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->dev_switched));
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+
+	ap_st(f, 1, 0, OBMF_CH_STATUS_RUNTIME_SUPPORTED);
+	w = ch0_writes(f);
+	md_load_on(f, 1, NULL, 0, 0xa2);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->dev_switched));
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_DEVICE_SWITCHED), 2);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_DEMOTED), 1);
+
+	md_lose_answer(f, 1);
+	obmf_memdev_host_kunit_flush(ch->fdev);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ch->dev_switched));
+	w = ch0_writes(f);
+	device_release_driver(&ch->fdev->adev.dev);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), FAKE_SW_OFF);
+	KUNIT_EXPECT_FALSE(test, md_enabled(f, 1));
+}
+
+/*
+ * Errata 1 (3 Dec 2026): a reset not seen done only makes the host's records
+ * more cautious, as its last read may come before the reset. (a) The device
+ * may have the channel on (left so by an earlier binding, the publish's
+ * switch off failed) and reads it off during a reset that times out: the
+ * record stays set, so the first commit switches the channel off before
+ * the image goes in. (b) A channel the device switches whose last read
+ * shows the runtime configuration available stays the device's: nothing
+ * is written after the reset.
+ */
+static void obmf_test_rs_failed_read(struct kunit *test)
+{
+	static const bool swap[] = { false, true };
+	struct obmf_channel *ch;
+	struct obmf_fake *f;
+	struct device *dev;
+	int from, w;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		kunit_skip(test, "Errata 1 layout only");
+	f = md_create(test, &md_dflt);
+	ch = chan(f, 1);
+	dev = &ch->fdev->adev.dev;
+	device_release_driver(dev);
+	WRITE_ONCE(ch->may_be_on, true);
+	WRITE_ONCE(f->ch0_write_ret, -EIO);
+	KUNIT_ASSERT_EQ(test, device_attach(dev), 1);
+	WRITE_ONCE(f->ch0_write_ret, 0);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(ch->may_be_on));
+	KUNIT_ASSERT_FALSE(test, md_enabled(f, 1));
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->chreset_never, true);
+	w = ch0_writes(f);
+	md_lose_answer(f, 1);
+	WRITE_ONCE(f->chreset_never, false);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 1);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->may_be_on));
+	from = fake_nlog(f);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	ap_expect(test, f, from, swap, 2, "(a) first commit");
+
+	f = rs_demoted(test);
+	ch = chan(f, 1);
+	WRITE_ONCE(f->chreset_never, true);
+	WRITE_ONCE(f->rs_runtime, 1);
+	w = ch0_writes(f);
+	md_lose_answer(f, 1);
+	obmf_memdev_host_kunit_flush(ch->fdev);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ch->dev_switched));
+}
+
+/*
+ * Errata 1 (3 Dec 2026): a reset ended by a state edge switches nothing. (a) A
+ * suspend while it waits for RESET_DONE: nothing more before the suspend,
+ * no restore queued; after the resume the reset runs again, whole, and
+ * one switch on follows. (b) The device gone while it waits: nothing
+ * written after the reset, nothing reported.
+ */
+static void obmf_test_rs_state_edge(struct kunit *test)
+{
+	struct test_log *log;
+	struct obmf_channel *ch;
+	struct obmf_fake *f;
+	int w;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		kunit_skip(test, "Errata 1 layout only");
+	f = md_create(test, &md_dflt);
+	ch = chan(f, 1);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->chreset_never, true);
+	w = ch0_writes(f);
+	md_lose_answer_nowait(f);
+	KUNIT_ASSERT_EQ(test, obmf_core_quiesce(f->core), 0);
+	KUNIT_EXPECT_FALSE(test, work_busy(&ch->reset_work));
+	msleep(100);
+	KUNIT_EXPECT_FALSE(test,
+			   obmf_memdev_host_kunit_restore_pending(ch->fdev));
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1);
+	WRITE_ONCE(f->chreset_never, false);
+	KUNIT_ASSERT_EQ(test, obmf_core_resume(f->core), 0);
+	flush_workqueue(f->core->wq);
+	flush_work(&ch->reset_work);
+	obmf_memdev_host_kunit_flush(ch->fdev);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 3);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), OBMF_CH_CONTROL_RESET);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w + 1), OBMF_CH_CONTROL_RESET);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w + 2), FAKE_SW_ON);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_RESETS), 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 0);
+
+	f = md_create(test, &md_dflt);
+	log = md_log_text(test, f, "not switched");
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->chreset_never, true);
+	w = ch0_writes(f);
+	md_lose_answer_nowait(f);
+	f->attached = false;
+	fake_unbind(f);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1);
+	KUNIT_EXPECT_EQ(test, md_write_val(f, w), OBMF_CH_CONTROL_RESET);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "not switched"), 0);
+}
+
+/*
+ * Errata 1 (3 Dec 2026): after a reset of the host's own that was not seen
+ * done, CHANNEL_RESET still read 1 is taken for it, not for another party's
+ * change. The switch on after it is put off with no line, counted apart,
+ * and goes out once the device clears the bit; at the unbind the switch
+ * off is put off the same way, with no line and no failure reported.
+ */
+static void obmf_test_rs_own_reset(struct kunit *test)
+{
+	struct obmf_channel *ch;
+	struct test_log *log;
+	struct obmf_fake *f;
+	long own;
+	bool ok;
+	int w;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		kunit_skip(test, "Errata 1 layout only");
+	f = md_create(test, &md_dflt);
+	ch = chan(f, 1);
+	log = test_log_case(test, f->tp.dev);
+	md_load_on(f, 1, NULL, 0, 0xa1);
+	WRITE_ONCE(f->chreset_nr, 1);
+	WRITE_ONCE(f->rs_hold, true);
+	w = ch0_writes(f);
+	md_lose_answer(f, 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 1);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w + 1);
+	KUNIT_EXPECT_GE(test, ch_cnt(ch, OBMF_CH_OWN_RESET_PENDING), 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_SWITCH_DEFERRED), 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 0);
+	WRITE_ONCE(f->rs_hold, false);
+	ap_ctl(f, 1, 0, OBMF_CH_CONTROL_RESET);
+	ap_due(ch);
+	KUNIT_EXPECT_EQ(test,
+			read_poll_timeout(md_on_since, ok, ok, 10000,
+					  FAKE_WAIT_MS * 1000, false, f, w),
+			0);
+	KUNIT_EXPECT_TRUE(test, md_enabled(f, 1));
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_SWITCH_DEFERRED), 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 0);
+
+	WRITE_ONCE(f->rs_hold, true);
+	md_lose_answer(f, 1);
+	own = ch_cnt(ch, OBMF_CH_OWN_RESET_PENDING);
+	w = ch0_writes(f);
+	device_release_driver(&ch->fdev->adev.dev);
+	KUNIT_EXPECT_EQ(test, ch0_writes(f), w);
+	KUNIT_EXPECT_GT(test, ch_cnt(ch, OBMF_CH_OWN_RESET_PENDING), own);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_UNBIND), 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_SWITCH_FAILED), 0);
+}
+
+/*
+ * Errata 1 (3 Dec 2026): the put-off for the host's own reset backs off as a
+ * deferral does, 200 ms doubling to 10 s, with no line at any time; a
+ * call inside the interval sends nothing. The bit cleared, the next
+ * switch goes out and ends it.
+ */
+static void obmf_test_rs_own_backoff(struct kunit *test)
+{
+	static const unsigned int ms[] = { 200,	 400,  800,   1600,
+					   3200, 6400, 10000, 10000 };
+	struct obmf_fake *f = fake_create(test, FAKE_MAX_MSG, 0);
+	struct obmf_channel *ch;
+	struct obmf_test_fn *fn;
+	struct test_log *log;
+	unsigned int sends;
+	u8 req[7];
+	int i;
+
+	if (IS_ENABLED(CONFIG_USB_OBMF_LAYOUT_1_0_0))
+		kunit_skip(test, "Errata 1 layout only");
+	fake_layout(f, memdev_chans, ARRAY_SIZE(memdev_chans));
+	KUNIT_ASSERT_EQ(test, fake_bind(f), 0);
+	log = test_log_case(test, f->tp.dev);
+	ch = chan(f, 2);
+	fn = reset_fn(f, 2);
+	memset(&chop, 0, sizeof(chop));
+	WRITE_ONCE(f->chreset_nr, 2);
+	WRITE_ONCE(f->rs_hold, true);
+	memdev_read_req(req, OBMF_MEMDEV_READ, 0x10, 16);
+	reset_fail_req(f, fn, 2, req, sizeof(req), -EIO);
+	flush_work(&ch->reset_work);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_CH_RESET_FAILED), 1);
+	for (i = 0; i < ARRAY_SIZE(ms); i++) {
+		KUNIT_EXPECT_EQ(test, obmf_fdev_switch(&fn->fdev, true),
+				-EAGAIN);
+		KUNIT_EXPECT_EQ_MSG(test, ap_defer_ms(ch), ms[i], "check %d",
+				    i);
+		sends = READ_ONCE(f->sends);
+		KUNIT_EXPECT_EQ(test, obmf_fdev_switch(&fn->fdev, true),
+				-EAGAIN);
+		KUNIT_EXPECT_EQ_MSG(test, READ_ONCE(f->sends), sends,
+				    "check %d", i);
+		ap_due(ch);
+	}
+	scoped_guard(mutex, &ch->ctl_lock)
+		ch->defer_told -= msecs_to_jiffies(61 * MSEC_PER_SEC);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(&fn->fdev, true), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_OWN_RESET_PENDING),
+			ARRAY_SIZE(ms) + 1);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_SWITCH_DEFERRED), 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_FIRST), 0);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, AP_STILL), 0);
+	ap_ctl(f, 2, 0, OBMF_CH_CONTROL_RESET);
+	ap_due(ch);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_switch(&fn->fdev, true), 0);
+	KUNIT_EXPECT_EQ(test, ap_defer_ms(ch), 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_OWN_RESET_PENDING),
+			ARRAY_SIZE(ms) + 1);
+	fake_unbind(f);
+}
+
+static struct kunit_case obmf_memdev_host_cases[] = {
+	KUNIT_CASE(obmf_test_md_cfg_refused),
+	KUNIT_CASE(obmf_test_md_not_ready_then_data),
+	KUNIT_CASE_SLOW(obmf_test_md_not_ready_quiet),
+	KUNIT_CASE(obmf_test_md_sizes),
+	KUNIT_CASE(obmf_test_md_max_read),
+	KUNIT_CASE(obmf_test_md_resp_limit),
+	KUNIT_CASE(obmf_test_md_commands),
+	KUNIT_CASE(obmf_test_md_unbind_reads),
+	KUNIT_CASE(obmf_test_md_mtd),
+	KUNIT_CASE(obmf_test_md_erase),
+	KUNIT_CASE(obmf_test_md_mtd_held),
+	KUNIT_CASE(obmf_test_md_partition),
+	KUNIT_CASE(obmf_test_md_mtd_fails),
+	KUNIT_CASE(obmf_test_md_two_chans),
+	KUNIT_CASE(obmf_test_md_rebind_one),
+	KUNIT_CASE(obmf_test_md_names),
+	KUNIT_CASE(obmf_test_md_name_held),
+	KUNIT_CASE(obmf_test_md_no_name),
+	KUNIT_CASE(obmf_test_md_commit_rules),
+	KUNIT_CASE(obmf_test_md_recommit),
+	KUNIT_CASE(obmf_test_md_swap_drains),
+	KUNIT_CASE_SLOW(obmf_test_md_switch_retry),
+	KUNIT_CASE_SLOW(obmf_test_md_on_unknown),
+	KUNIT_CASE_SLOW(obmf_test_md_switch_answer_lost_held),
+	KUNIT_CASE(obmf_test_md_left_on),
+	KUNIT_CASE(obmf_test_md_unbind_fence),
+	KUNIT_CASE(obmf_test_md_unplug_on),
+	KUNIT_CASE(obmf_test_md_unbind_off_refused),
+	KUNIT_CASE(obmf_test_md_unbind_off_enodev),
+	KUNIT_CASE(obmf_test_md_unbind_off_ended),
+	KUNIT_CASE(obmf_test_md_unbind_failed_on),
+	KUNIT_CASE(obmf_test_md_unbind_driver_failed),
+	KUNIT_CASE(obmf_test_md_commit_blocked_send),
+	KUNIT_CASE_SLOW(obmf_test_md_commit_suspended),
+	KUNIT_CASE_SLOW(obmf_test_md_ch_reset),
+	KUNIT_CASE(obmf_test_md_ch_reset_stale),
+	KUNIT_CASE_SLOW(obmf_test_md_ch_reset_commit_order),
+	KUNIT_CASE(obmf_test_md_ch_reset_held_enable),
+	KUNIT_CASE(obmf_test_md_ch_reset_switching_off),
+	KUNIT_CASE(obmf_test_md_swap_committed),
+	KUNIT_CASE(obmf_test_md_ch_reset_unbind_op),
+	KUNIT_CASE_SLOW(obmf_test_md_ch_reset_failed_served),
+	KUNIT_CASE_SLOW(obmf_test_md_state_reset_failed),
+	KUNIT_CASE_SLOW(obmf_test_md_state_reset_ok),
+	KUNIT_CASE_SLOW(obmf_test_md_state_held_over_reset),
+	KUNIT_CASE_SLOW(obmf_test_md_state_reset_window),
+	KUNIT_CASE_SLOW(obmf_test_md_ch_reset_fences),
+	KUNIT_CASE_SLOW(obmf_test_md_ch_reset_rerun_drop),
+	KUNIT_CASE(obmf_test_md_ch_reset_unplug_race),
+	KUNIT_CASE(obmf_test_md_reset_restore),
+	KUNIT_CASE(obmf_test_md_ch_reset_no_escalate),
+	KUNIT_CASE_SLOW(obmf_test_md_ch_reset_stale_done),
+	KUNIT_CASE(obmf_test_md_ch_reset_start_drop),
+	KUNIT_CASE(obmf_test_md_ch_reset_queued_left),
+	KUNIT_CASE(obmf_test_md_ch_reset_refused),
+	KUNIT_CASE(obmf_test_md_ch_reset_coalesce_end),
+	KUNIT_CASE(obmf_test_md_ch_reset_unbind_left),
+	KUNIT_CASE(obmf_test_md_ch_reset_invalid_left),
+	KUNIT_CASE(obmf_test_md_ch_reset_owed_left),
+	KUNIT_CASE(obmf_test_md_no_image),
+	KUNIT_CASE(obmf_test_layout_discover),
+	KUNIT_CASE(obmf_test_layout_status_bits),
+	KUNIT_CASE(obmf_test_apply_wire),
+	KUNIT_CASE_SLOW(obmf_test_apply_quiet),
+	KUNIT_CASE(obmf_test_apply_config_control),
+	KUNIT_CASE(obmf_test_apply_confirm),
+	KUNIT_CASE(obmf_test_apply_backoff),
+	KUNIT_CASE(obmf_test_apply_backoff_two),
+	KUNIT_CASE(obmf_test_apply_demote),
+	KUNIT_CASE(obmf_test_apply_once),
+	KUNIT_CASE(obmf_test_apply_unbind_reports),
+	KUNIT_CASE(obmf_test_apply_poll_ended),
+	KUNIT_CASE(obmf_test_apply_own),
+	KUNIT_CASE(obmf_test_apply_own_off),
+	KUNIT_CASE(obmf_test_rs_wire),
+	KUNIT_CASE(obmf_test_rs_persistent_on),
+	KUNIT_CASE_SLOW(obmf_test_rs_unconfirmed),
+	KUNIT_CASE(obmf_test_rs_reswitch_failed),
+	KUNIT_CASE(obmf_test_rs_reswitch_suspended),
+	KUNIT_CASE(obmf_test_rs_own_apply),
+	KUNIT_CASE_SLOW(obmf_test_rs_disabled),
+	KUNIT_CASE(obmf_test_rs_dev_switched),
+	KUNIT_CASE(obmf_test_rs_demote),
+	KUNIT_CASE(obmf_test_rs_seeded),
+	KUNIT_CASE_SLOW(obmf_test_rs_failed_read),
+	KUNIT_CASE_SLOW(obmf_test_rs_state_edge),
+	KUNIT_CASE_SLOW(obmf_test_rs_own_reset),
+	KUNIT_CASE_SLOW(obmf_test_rs_own_backoff),
+	KUNIT_CASE(obmf_test_layout_enable),
+	KUNIT_CASE(obmf_test_layout_reset),
+	KUNIT_CASE(obmf_test_layout_regs),
+	KUNIT_CASE(obmf_test_layout_request_limit),
+	KUNIT_CASE(obmf_test_layout_mixed),
+	{}
+};
+
+static struct kunit_suite obmf_memdev_host_suite = {
+	.name = "obmf-memdev-host",
+	.suite_init = obmf_test_fn_suite_init,
+	.suite_exit = obmf_test_fn_suite_exit,
+	.test_cases = obmf_memdev_host_cases,
+};
+
+kunit_test_suite(obmf_memdev_host_suite);
+
+#endif /* IS_BUILTIN(CONFIG_USB_OBMF_MEMDEV_HOST) */
 
 /* The GPIO driver on the fake transport; only when built in */
 #if IS_BUILTIN(CONFIG_GPIO_OBMF)
@@ -11266,7 +23329,7 @@ static u8 *gt_cfg(struct obmf_fake *f, u32 len)
 {
 	u8 *h = f->mem + fake_ch_off(f, CH_GPIO_ONLY);
 
-	put_unaligned_le32(len, h + 0x1c);
+	put_unaligned_le32(len, h + FAKE_CH_CONFIG_SIZE);
 	return h + FAKE_CH_HDR_LEN;
 }
 
@@ -11400,10 +23463,10 @@ static void obmf_test_gpio_lines(struct kunit *test)
 		{ 0, "in0", 1 },
 		{ 1, "out1", 0, 1 },
 		{ 3, GT_FULL_NAME, 0, 0, 1 },
-		{ 4, "dir2", 2 },
+		{ 4, "dir3", 3 },
 		{ 5, "bad\tname", 1, 0, 2, 2 },
 		{ 6, "bias3", 1, 0, 0, 3 },
-		{ 7, "dflt2", 0, 2 },
+		{ 7, "dflt3", 0, 3 },
 		{ 8, "drive3", 0, 0, 3 },
 	};
 	struct obmf_fake *f = gt_create(test, 516, l, ARRAY_SIZE(l));
@@ -11484,7 +23547,8 @@ static void obmf_test_gpio_get_set(struct kunit *test)
 
 /*
  * A Set the device refuses keeps the value last set; each Table 17 GPIO
- * status gives its errno; a Get or Set that times out gives -ETIMEDOUT
+ * status gives its errno, Errata 1's 0x43 -EIO; a Get or Set that times
+ * out gives -ETIMEDOUT
  */
 static void obmf_test_gpio_refused(struct kunit *test)
 {
@@ -11512,11 +23576,14 @@ static void obmf_test_gpio_refused(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gpiod_get_value_cansleep(in), -EINVAL);
 	gt_reply(f, OBMF_STATUS_GPIO_IRQ_UNSUPPORTED, NULL, 0);
 	KUNIT_EXPECT_EQ(test, gpiod_get_value_cansleep(in), -EOPNOTSUPP);
+	gt_reply(f, 0x43, NULL, 0);
+	KUNIT_EXPECT_EQ(test, gt_set_value(test, out, 0), -EIO);
+	KUNIT_EXPECT_EQ(test, gpiod_get_value_cansleep(out), 1);
 
 	fake_push(f, &(struct fake_step){ .how = FAKE_NEVER, .channel = -1 });
 	KUNIT_EXPECT_EQ(test, gt_set_value(test, out, 0), -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, gpiod_get_value_cansleep(out), 1);
-	KUNIT_EXPECT_EQ(test, gt_sends(f), 5);
+	KUNIT_EXPECT_EQ(test, gt_sends(f), 6);
 }
 
 /*
@@ -11600,7 +23667,8 @@ static void obmf_test_gpio_timeout_report(struct kunit *test)
  * A Set the device takes is no event. One that fails, here busy, is one
  * event of its channel with the line and the errno, or line -1 for a Set
  * of several lines. A Set of an input, refused here or by the device
- * (-EPERM), and one that finds the device gone (-ENODEV) are none.
+ * (-EPERM), and one that finds the device gone (-ENODEV) or that the
+ * unplug ends (-ESHUTDOWN) are none.
  */
 static void obmf_test_gpio_set_report(struct kunit *test)
 {
@@ -11611,6 +23679,7 @@ static void obmf_test_gpio_set_report(struct kunit *test)
 	struct obmf_fake *f = gt_create(test, 516, l, ARRAY_SIZE(l));
 	struct gpio_chip *gc = gt_bind(f);
 	struct fake_step gone = { .send_ret = -ENODEV };
+	struct fake_step ended = { .send_ret = -ESHUTDOWN };
 	unsigned long mask = BIT(1), bits = 0;
 	struct er_ctx *x;
 
@@ -11652,9 +23721,14 @@ static void obmf_test_gpio_set_report(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gt_set(test, gc, 1, 0), -ENODEV);
 	fake_push(f, &gone);
 	KUNIT_EXPECT_EQ(test, gt_set_multiple(test, gc, &mask, &bits), -ENODEV);
+	fake_push(f, &ended);
+	KUNIT_EXPECT_EQ(test, gt_set(test, gc, 1, 0), -ESHUTDOWN);
+	fake_push(f, &ended);
+	KUNIT_EXPECT_EQ(test, gt_set_multiple(test, gc, &mask, &bits),
+			-ESHUTDOWN);
 	KUNIT_EXPECT_EQ(test, x->n, 2);
 	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_GPIO_SET), 2);
-	KUNIT_EXPECT_EQ(test, gt_sends(f), 8);
+	KUNIT_EXPECT_EQ(test, gt_sends(f), 10);
 }
 
 /*
@@ -11694,8 +23768,9 @@ static void obmf_test_gpio_failed_get(struct kunit *test)
 
 /*
  * Table 19: a Get answered with another line, a line beyond the chip, a
- * value above 1, the wrong count of entries or the wrong echo is -EPROTO
- * and a protocol error; so is a Set answered with entries
+ * value above 1, too few entries or the wrong echo is -EPROTO and a
+ * protocol error. Entries after the ones asked for are not read, in a
+ * Get or a Set.
  */
 static void obmf_test_gpio_bad_reply(struct kunit *test)
 {
@@ -11729,15 +23804,15 @@ static void obmf_test_gpio_bad_reply(struct kunit *test)
 	gt_reply(f, 0, (const u16[]){ 0x2000 }, 1);
 	KUNIT_EXPECT_EQ(test, gpiod_get_value_cansleep(in), -EPROTO);
 	gt_reply(f, 0, (const u16[]){ 0x1000, 0x1000 }, 2);
-	KUNIT_EXPECT_EQ(test, gpiod_get_value_cansleep(in), -EPROTO);
+	KUNIT_EXPECT_EQ(test, gpiod_get_value_cansleep(in), 1);
 	gt_reply(f, 0, NULL, 0);
 	KUNIT_EXPECT_EQ(test, gpiod_get_value_cansleep(in), -EPROTO);
 	fake_push(f, &s);
 	KUNIT_EXPECT_EQ(test, gpiod_get_value_cansleep(in), -EPROTO);
 	gt_reply(f, 0, (const u16[]){ 0x0001 }, 1);
-	KUNIT_EXPECT_EQ(test, gt_set_value(test, out, 0), -EPROTO);
-	KUNIT_EXPECT_EQ(test, gpiod_get_value_cansleep(out), 1);
-	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_PROTOCOL_ERRORS), 8);
+	KUNIT_EXPECT_EQ(test, gt_set_value(test, out, 0), 0);
+	KUNIT_EXPECT_EQ(test, gpiod_get_value_cansleep(out), 0);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_PROTOCOL_ERRORS), 6);
 	gt_reply(f, 0, (const u16[]){ 0x1000 }, 1);
 	KUNIT_EXPECT_EQ(test, gpiod_get_value_cansleep(in), 1);
 }
@@ -11780,7 +23855,8 @@ static void obmf_test_gpio_direction(struct kunit *test)
 }
 
 /*
- * Three lines a message (11-byte limit). A Get of inputs and outputs reads
+ * Three lines a message (a limit of 11 in the 1.0.0 layout, which counts
+ * the header; 7 in Errata 1). A Get of inputs and outputs reads
  * the inputs only, split 3 + 2, the entries in any order; a Set carries
  * the masked lines only, split 3 + 1. A failed second message keeps the
  * values of the first. A reply that repeats a line or names one not asked
@@ -11802,7 +23878,8 @@ static void obmf_test_gpio_multiple(struct kunit *test)
 	static const u8 set1[] = { OBMF_GPIO_SET_VALUES, 0x08, 0x10 };
 	static const u8 set2[] = { OBMF_GPIO_SET_VALUES, 0x05, 0x10, 0x07,
 				   0x10 };
-	struct obmf_fake *f = gt_create(test, 11, l, ARRAY_SIZE(l));
+	struct obmf_fake *f =
+		gt_create(test, FAKE_LIMIT_HDR + 7, l, ARRAY_SIZE(l));
 	struct gpio_chip *gc = gt_bind(f);
 	unsigned long mask, bits;
 	const u8 *p;
@@ -11886,15 +23963,17 @@ static void gt_refused(struct kunit *test, struct obmf_fake *f,
 
 /*
  * Table 76: a configuration shorter than GPIO_COUNT, a count above 4096
- * or longer than the data, an index with reserved bits or listed twice,
- * no line, or no line in range refuses the channel; so does a capacity
- * of no line. Expected: "configuration data too short", "GPIO_COUNT 4097
- * above 4096", "configuration data too short for 2 lines", "GPIO_INDEX
- * 0x1001 out of range", "GPIO_INDEX 1 listed twice", "1 lines out of
- * range, left out", "channel limits 1/1 too small".
+ * or longer than the data, an index listed twice (also under the
+ * reserved bits [15:12], which are not read), no line, or no line in
+ * range refuses the channel; so does a capacity of no line. Expected:
+ * "configuration data too short", "GPIO_COUNT 4097 above 4096",
+ * "configuration data too short for 2 lines", "GPIO_INDEX 0 listed
+ * twice", "GPIO_INDEX 1 listed twice", "1 lines out of range, left out",
+ * "channel limits 1/1 too small".
  */
 static void obmf_test_gpio_config(struct kunit *test)
 {
+	struct gpio_chip *gc;
 	static const struct gt_line l[] = {
 		{ 0, "a", 1 },
 		{ 1, "b", 0 },
@@ -11905,7 +23984,7 @@ static void obmf_test_gpio_config(struct kunit *test)
 		{ 1, "c", 1 },
 	};
 	static const struct gt_line range[] = {
-		{ 0, "a", 2 },
+		{ 0, "a", 3 },
 	};
 	struct obmf_fake *f;
 	u8 *cfg;
@@ -11932,7 +24011,15 @@ static void obmf_test_gpio_config(struct kunit *test)
 	f = gt_create(test, 516, l, ARRAY_SIZE(l));
 	cfg = gt_cfg(f, 2 + 2 * 50);
 	put_unaligned_le16(0x1001, cfg + 2 + 50);
-	gt_refused(test, f, "reserved index bits");
+	gc = gt_bind(f);
+	KUNIT_ASSERT_NOT_NULL(test, gc);
+	KUNIT_EXPECT_EQ(test, gc->ngpio, 2);
+	KUNIT_EXPECT_STREQ(test, gc->names[1], "b");
+
+	f = gt_create(test, 516, l, ARRAY_SIZE(l));
+	cfg = gt_cfg(f, 2 + 2 * 50);
+	put_unaligned_le16(0x1000, cfg + 2 + 50);
+	gt_refused(test, f, "index 0 twice under the reserved bits");
 
 	f = gt_create(test, 516, twice, ARRAY_SIZE(twice));
 	gt_refused(test, f, "index listed twice");
@@ -11940,10 +24027,61 @@ static void obmf_test_gpio_config(struct kunit *test)
 	f = gt_create(test, 516, range, ARRAY_SIZE(range));
 	gt_refused(test, f, "no line in range");
 
-	f = gt_create(test, 5, l, ARRAY_SIZE(l));
+	f = gt_create(test, FAKE_LIMIT_HDR + 1, l, ARRAY_SIZE(l));
 	gt_refused(test, f, "capacity 0");
 	KUNIT_EXPECT_EQ(test, chan(f, CH_GPIO_ONLY)->info.quirks.gpio_per_get,
 			0);
+}
+
+/*
+ * OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026), Issue 2, in either layout: a Disabled
+ * line (GPIO_DIRECTION 0x02) is a hole, left out without the out-of-range
+ * warning; a High impedance default output (GPIO_DEFAULT_OUTPUT 0x02)
+ * gives an output line whose value is 0 until set, and an input line
+ * that ignores it; the value 3 of either is out of range: "2 lines out
+ * of range, left out", the Disabled line not counted. A configuration of
+ * Disabled lines alone has no line.
+ */
+static void obmf_test_gpio_issue2(struct kunit *test)
+{
+	static const struct gt_line l[] = {
+		{ 0, "in", 1 },	       { 1, "off", 2 }, { 2, "hiz", 0, 2 },
+		{ 3, "in-hiz", 1, 2 }, { 4, "bad", 3 }, { 5, "bad-out", 0, 3 },
+	};
+	static const char two[] = "2 lines out of range, left out";
+	static const struct gt_line off[] = {
+		{ 0, "off", 2 },
+		{ 1, "off2", 2, 1 },
+	};
+	struct test_log *log;
+	struct gpio_chip *gc;
+	struct gpio_desc *d;
+	struct obmf_fake *f;
+
+	f = gt_create(test, 516, l, ARRAY_SIZE(l));
+	log = test_log_case(test, f->tp.dev);
+	scoped_guard(raw_spinlock_irqsave, &log->lock)
+		strscpy(log->dev2, "out of range");
+	gc = gt_bind(f);
+	KUNIT_ASSERT_NOT_NULL(test, gc);
+	KUNIT_EXPECT_EQ(test, gc->ngpio, 4);
+	KUNIT_EXPECT_TRUE(test, gpiochip_line_is_valid(gc, 0));
+	KUNIT_EXPECT_FALSE(test, gpiochip_line_is_valid(gc, 1));
+	KUNIT_EXPECT_TRUE(test, gpiochip_line_is_valid(gc, 2));
+	KUNIT_EXPECT_TRUE(test, gpiochip_line_is_valid(gc, 3));
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, "out of range"), 1);
+	KUNIT_EXPECT_EQ(test, test_log_lines(test, log, two), 1);
+	d = gt_desc(test, gc, 2, GPIOD_ASIS);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(d));
+	KUNIT_EXPECT_EQ(test, gpiod_get_direction(d), GPIO_LINE_DIRECTION_OUT);
+	KUNIT_EXPECT_EQ(test, gpiod_get_value_cansleep(d), 0);
+	d = gt_desc(test, gc, 3, GPIOD_ASIS);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(d));
+	KUNIT_EXPECT_EQ(test, gpiod_get_direction(d), GPIO_LINE_DIRECTION_IN);
+	KUNIT_EXPECT_EQ(test, gt_sends(f), 0);
+
+	f = gt_create(test, 516, off, ARRAY_SIZE(off));
+	gt_refused(test, f, "Disabled lines alone");
 }
 
 /* A Get run from a work item, so the test can unbind while it waits */
@@ -12204,10 +24342,11 @@ static void obmf_test_gpio_irq_request(struct kunit *test)
  * handler of each line it lists, the last line (n - 1) too; a Datagram
  * runs them with no answer. A line at or past the chip (n, 64: the word
  * after the chip's bitmap, so that a missing bound is seen under KASAN,
- * 4095), a hole, data not 0, an odd length or no entry makes the request
- * malformed: answered invalid, a Datagram not at all, and none of its
- * lines handled. A line with no interrupt requested, or one freed, is
- * counted in gpio_irq_unused. Another command gets the core's answer.
+ * 4095), a hole, an odd length or no entry makes the request malformed:
+ * answered invalid, a Datagram not at all, and none of its lines handled.
+ * The data bits, reserved, are not read. A line with no interrupt
+ * requested, or one freed, is counted in gpio_irq_unused. Another command
+ * gets the core's answer.
  */
 static void obmf_test_gpio_irq_notify(struct kunit *test)
 {
@@ -12225,7 +24364,6 @@ static void obmf_test_gpio_irq_notify(struct kunit *test)
 		{ "line 64", 3, { OBMF_GPIO_INTERRUPT_NOTIFY, 0x40, 0x00 } },
 		{ "line 4095", 3, { OBMF_GPIO_INTERRUPT_NOTIFY, 0xff, 0x0f } },
 		{ "hole", 3, { OBMF_GPIO_INTERRUPT_NOTIFY, 0x02, 0x00 } },
-		{ "data 1", 3, { OBMF_GPIO_INTERRUPT_NOTIFY, 0x00, 0x10 } },
 		{ "line 0, line n",
 		  5,
 		  { OBMF_GPIO_INTERRUPT_NOTIFY, 0x00, 0x00, 0x04, 0x00 } },
@@ -12291,6 +24429,10 @@ static void obmf_test_gpio_irq_notify(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&a->calls), 2);
 	KUNIT_EXPECT_EQ(test, atomic_read(&b->calls), 2);
 
+	gt_dreq(f, OBMF_GPIO_INTERRUPT_NOTIFY, (const u16[]){ 0x1000 }, 1);
+	gt_answer(f, OBMF_STATUS_SUCCESS, OBMF_GPIO_INTERRUPT_NOTIFY, "data 1");
+	KUNIT_EXPECT_EQ(test, atomic_read(&a->calls), 3);
+
 	gt_dreq(f, OBMF_GPIO_INTERRUPT_NOTIFY, (const u16[]){ 0x0001 }, 1);
 	gt_answer(f, OBMF_STATUS_SUCCESS, OBMF_GPIO_INTERRUPT_NOTIFY, "output");
 	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_GPIO_IRQ_UNUSED), 1);
@@ -12310,21 +24452,65 @@ static void obmf_test_gpio_irq_notify(struct kunit *test)
 }
 
 /*
+ * A Get that finds the device gone fails -ENODEV, one the unplug ends
+ * -ESHUTDOWN, for one line and for several; neither is an event
+ */
+static void obmf_test_gpio_get_gone(struct kunit *test)
+{
+	static const struct gt_line l[] = { { 0, "in0", 1 }, { 1, "in1", 1 } };
+	static const int gone[] = { -ENODEV, -ESHUTDOWN };
+	struct obmf_fake *f = gt_create(test, 516, l, ARRAY_SIZE(l));
+	struct gpio_chip *gc = gt_bind(f);
+	unsigned long mask = BIT(0) | BIT(1), bits = 0;
+	struct fake_step s = {};
+	struct gpio_desc *in0;
+	struct er_ctx *x;
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, gc);
+	test->priv = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, test->priv);
+	x = er_start(test);
+	in0 = gt_desc(test, gc, 0, GPIOD_IN);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(in0));
+	for (i = 0; i < ARRAY_SIZE(gone); i++) {
+		s.send_ret = gone[i];
+		fake_push(f, &s);
+		KUNIT_EXPECT_EQ_MSG(test, gpiod_get_value_cansleep(in0),
+				    gone[i], "errno %d", gone[i]);
+		fake_push(f, &s);
+		KUNIT_EXPECT_EQ_MSG(test, gc->get_multiple(gc, &mask, &bits),
+				    gone[i], "errno %d", gone[i]);
+	}
+	KUNIT_EXPECT_EQ(test, x->n, 0);
+}
+
+/*
  * A Set Interrupt Config the device refuses, here busy, is an event with
  * the line and the errno; the request still succeeds, but the line is not
  * armed and its edge is counted unused. The next sync sends it again. One
- * that finds the device gone (-ENODEV) is no event and keeps the trigger
- * the device has.
+ * that finds the device gone (-ENODEV), or that the unplug ends
+ * (-ESHUTDOWN), is no event and keeps the trigger the device has. A
+ * disable the device refuses as the interrupt is freed
+ * is an event once and not sent again; the line's edges are counted
+ * unused, and the next request sends its trigger.
  */
 static void obmf_test_gpio_irq_failed(struct kunit *test)
 {
 	static const struct gt_line l[] = { { 0, "in0", 1 } };
+	static const u8 off[] = { OBMF_GPIO_SET_INTERRUPT_CONFIG, 0x00, 0x00 };
+	static const u8 rising[] = { OBMF_GPIO_SET_INTERRUPT_CONFIG, 0x00,
+				     OBMF_GPIO_IRQ_RISING << 4 };
 	struct obmf_fake *f = gt_create(test, 516, l, ARRAY_SIZE(l));
 	struct gpio_chip *gc = gt_bind(f);
 	struct fake_step gone = { .send_ret = -ENODEV };
+	struct fake_step ended = { .send_ret = -ESHUTDOWN };
 	struct gpio_desc *in0;
 	struct er_ctx *x;
 	struct gt_irq *a;
+	const u8 *p;
+	size_t len;
+	int sends;
 
 	KUNIT_ASSERT_NOT_NULL(test, gc);
 	f->dflt.plen = 0;
@@ -12360,6 +24546,141 @@ static void obmf_test_gpio_irq_failed(struct kunit *test)
 	gt_dreq(f, OBMF_GPIO_INTERRUPT_NOTIFY, (const u16[]){ 0x0000 }, 1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&a->calls), 2);
 	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_GPIO_IRQ_UNUSED), 1);
+	sends = gt_sends(f);
+	fake_push(f, &ended);
+	KUNIT_EXPECT_EQ(test, irq_set_irq_type(a->irq, IRQ_TYPE_EDGE_FALLING),
+			0);
+	KUNIT_EXPECT_EQ(test, gt_sends(f), sends + 1);
+	KUNIT_EXPECT_EQ(test, x->n, 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_GPIO_IRQ), 1);
+
+	/* A refused disable is not sent again at free_irq()'s second sync */
+	sends = gt_sends(f);
+	gt_reply(f, OBMF_STATUS_BUSY, NULL, 0);
+	kunit_release_action(test, gt_free_irq, a);
+	KUNIT_EXPECT_EQ(test, gt_sends(f), sends + 1);
+	p = gt_sent(f, sends, &len);
+	KUNIT_EXPECT_EQ(test, len, sizeof(off));
+	KUNIT_EXPECT_MEMEQ(test, p, off, sizeof(off));
+	KUNIT_ASSERT_EQ(test, x->n, 2);
+	KUNIT_EXPECT_EQ(test, x->rec[1].ev, OBMF_EV_GPIO_IRQ);
+	KUNIT_EXPECT_EQ(test, x->rec[1].b, -EBUSY);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_GPIO_IRQ), 2);
+	gt_dreq(f, OBMF_GPIO_INTERRUPT_NOTIFY, (const u16[]){ 0x0000 }, 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_GPIO_IRQ_UNUSED), 2);
+
+	/* The next request sends its trigger, whatever the device took */
+	KUNIT_ASSERT_EQ(test,
+			gt_irq_request(test, in0, IRQF_TRIGGER_RISING, &a), 0);
+	KUNIT_EXPECT_EQ(test, gt_sends(f), sends + 2);
+	p = gt_sent(f, sends + 1, &len);
+	KUNIT_EXPECT_EQ(test, len, sizeof(rising));
+	KUNIT_EXPECT_MEMEQ(test, p, rising, sizeof(rising));
+	gt_dreq(f, OBMF_GPIO_INTERRUPT_NOTIFY, (const u16[]){ 0x0000 }, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&a->calls), 1);
+	KUNIT_EXPECT_EQ(test, x->n, 2);
+}
+
+/* The errno of the last Set Interrupt Config event recorded, 0 if none */
+static long gt_irq_err(struct er_ctx *x)
+{
+	unsigned int i = min(x->n, ER_RECS);
+
+	while (i--)
+		if (x->rec[i].ev == OBMF_EV_GPIO_IRQ)
+			return x->rec[i].b;
+	return 0;
+}
+
+/*
+ * A Set Interrupt Config with no usable answer, malformed or late, may
+ * have been taken: an event with the errno, the line armed, and the next
+ * sync sends the line's trigger whatever it is. So the same rising is
+ * sent again after a malformed answer, the change back to rising is sent
+ * after a falling whose answer came late, and so is the same falling
+ * after another late one.
+ */
+static void obmf_test_gpio_irq_lost(struct kunit *test)
+{
+	static const struct gt_line l[] = { { 0, "in0", 1 } };
+	static const u8 rising[] = { OBMF_GPIO_SET_INTERRUPT_CONFIG, 0x00,
+				     OBMF_GPIO_IRQ_RISING << 4 };
+	static const u8 falling[] = { OBMF_GPIO_SET_INTERRUPT_CONFIG, 0x00,
+				      OBMF_GPIO_IRQ_FALLING << 4 };
+	struct obmf_fake *f = gt_create(test, 516, l, ARRAY_SIZE(l));
+	struct gpio_chip *gc = gt_bind(f);
+	struct fake_step bad = { .how = FAKE_INLINE, .channel = -1 };
+	struct fake_step late = {
+		.how = FAKE_TIMER,
+		.delay_ms = OBMF_DEFAULT_TIMEOUT_MS + 200,
+		.channel = -1,
+		.echo = true,
+	};
+	struct gpio_desc *in0;
+	struct er_ctx *x;
+	struct gt_irq *a;
+	const u8 *p;
+	size_t len;
+
+	KUNIT_ASSERT_NOT_NULL(test, gc);
+	f->dflt.plen = 0;
+	test->priv = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, test->priv);
+	x = er_start(test);
+	in0 = gt_desc(test, gc, 0, GPIOD_IN);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(in0));
+
+	/* Success with no echo: malformed */
+	fake_push(f, &bad);
+	KUNIT_ASSERT_EQ(test,
+			gt_irq_request(test, in0, IRQF_TRIGGER_RISING, &a), 0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_GPIO_IRQ), 1);
+	KUNIT_EXPECT_EQ(test, gt_irq_err(x), -EPROTO);
+	gt_dreq(f, OBMF_GPIO_INTERRUPT_NOTIFY, (const u16[]){ 0x0000 }, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&a->calls), 1);
+	KUNIT_EXPECT_EQ(test, irq_set_irq_type(a->irq, IRQ_TYPE_EDGE_RISING),
+			0);
+	KUNIT_ASSERT_EQ(test, gt_sends(f), 2);
+	p = gt_sent(f, 1, &len);
+	KUNIT_EXPECT_EQ(test, len, sizeof(rising));
+	KUNIT_EXPECT_MEMEQ(test, p, rising, sizeof(rising));
+
+	/* The device takes falling; its answer comes after the wait */
+	fake_push(f, &late);
+	KUNIT_EXPECT_EQ(test, irq_set_irq_type(a->irq, IRQ_TYPE_EDGE_FALLING),
+			0);
+	KUNIT_EXPECT_EQ(test, gt_sends(f), 3);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_GPIO_IRQ), 2);
+	KUNIT_EXPECT_EQ(test, gt_irq_err(x), -ETIMEDOUT);
+	gt_dreq(f, OBMF_GPIO_INTERRUPT_NOTIFY, (const u16[]){ 0x0000 }, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&a->calls), 2);
+	KUNIT_EXPECT_EQ(test, irq_set_irq_type(a->irq, IRQ_TYPE_EDGE_RISING),
+			0);
+	KUNIT_ASSERT_EQ(test, gt_sends(f), 4);
+	p = gt_sent(f, 2, &len);
+	KUNIT_EXPECT_EQ(test, len, sizeof(falling));
+	KUNIT_EXPECT_MEMEQ(test, p, falling, sizeof(falling));
+	p = gt_sent(f, 3, &len);
+	KUNIT_EXPECT_EQ(test, len, sizeof(rising));
+	KUNIT_EXPECT_MEMEQ(test, p, rising, sizeof(rising));
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, CH_GPIO_ONLY), OBMF_CH_RX_LATE),
+			1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_GPIO_IRQ), 2);
+
+	/* Falling answered late again, then the same falling */
+	fake_push(f, &late);
+	KUNIT_EXPECT_EQ(test, irq_set_irq_type(a->irq, IRQ_TYPE_EDGE_FALLING),
+			0);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_GPIO_IRQ), 3);
+	KUNIT_EXPECT_EQ(test, irq_set_irq_type(a->irq, IRQ_TYPE_EDGE_FALLING),
+			0);
+	KUNIT_ASSERT_EQ(test, gt_sends(f), 6);
+	p = gt_sent(f, 5, &len);
+	KUNIT_EXPECT_EQ(test, len, sizeof(falling));
+	KUNIT_EXPECT_MEMEQ(test, p, falling, sizeof(falling));
+	KUNIT_EXPECT_EQ(test, ch_cnt(chan(f, CH_GPIO_ONLY), OBMF_CH_RX_LATE),
+			2);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_GPIO_IRQ), 3);
 }
 
 /*
@@ -12449,6 +24770,256 @@ static void obmf_test_gpio_irq_rebind(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_GPIO_IRQ_UNUSED), 1);
 }
 
+/* A consumer's Get on another thread, with its time and when it ended */
+struct gt_ub {
+	struct work_struct work;
+	struct gpio_desc *desc;
+	int ret;
+	s64 ms;
+	ktime_t end;
+	struct completion done;
+};
+
+static void gt_ub_work(struct work_struct *w)
+{
+	struct gt_ub *g = container_of(w, struct gt_ub, work);
+	ktime_t t = ktime_get();
+
+	g->ret = gpiod_get_value_cansleep(g->desc);
+	g->end = ktime_get();
+	g->ms = ktime_ms_delta(g->end, t);
+	complete(&g->done);
+}
+
+static void gt_ub_flush(void *data)
+{
+	struct gt_ub *g = data;
+
+	flush_work(&g->work);
+}
+
+static struct gt_ub *gt_ub_start(struct obmf_fake *f, struct gpio_desc *d)
+{
+	struct kunit *test = f->test;
+	struct gt_ub *g;
+
+	g = kunit_kzalloc(test, sizeof(*g), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, g);
+	g->desc = d;
+	init_completion(&g->done);
+	INIT_WORK(&g->work, gt_ub_work);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, gt_ub_flush, g),
+			0);
+	queue_work(f->callwq, &g->work);
+	return g;
+}
+
+/*
+ * The requests on channel 1 from the @from-th on, sent while the device
+ * is silent: the first only. The Set Interrupt Config disable as the chip
+ * goes, the channel held for the first one's late reply, fails -EBUSY
+ * within its own wait, not sent, once, not again at the second bus sync
+ * of free_irq(); @end comes within the first one's wait and that wait.
+ * Returns their number.
+ */
+static int gt_silent_bounds(struct obmf_fake *f, int from, ktime_t end)
+{
+	struct kunit *test = f->test;
+	int i = -1, k = 0, n = 0;
+	ktime_t first = 0;
+
+	while ((i = fake_find(f, i + 1, FAKE_SEND, CH_GPIO_ONLY, 0)) >= 0) {
+		if (k++ < from)
+			continue;
+		if (!n++)
+			first = f->log[i].t;
+	}
+	KUNIT_EXPECT_EQ(test, n, 1);
+	if (n)
+		KUNIT_EXPECT_LT(test, ktime_ms_delta(end, first), UB_REQ_MS);
+	return n;
+}
+
+/*
+ * The driver unbound while the device has stopped answering, a
+ * consumer's Get in flight and an interrupt requested: the Get times out
+ * on its own wait. The Set Interrupt Config that disables the line as the
+ * chip goes, the channel held for the Get's late reply, fails -EBUSY
+ * within its own wait, not sent, and is reported, once. The unbind
+ * returns after those bounded waits, the core stays live, the held line
+ * then reads -ENODEV with nothing sent, and, once the late reply came,
+ * the next binding is answered.
+ */
+static void obmf_test_gpio_unbind_silent(struct kunit *test)
+{
+	static const struct gt_line l[] = {
+		{ 0, "in0", 1 },
+		{ 1, "in1", 1 },
+	};
+	struct obmf_fake *f = gt_create(test, 516, l, ARRAY_SIZE(l));
+	struct gpio_chip *gc = gt_bind(f);
+	struct obmf_channel *ch = chan(f, CH_GPIO_ONLY);
+	struct gpio_desc *in0, *in1;
+	unsigned int all;
+	struct device *dev;
+	struct gt_irq *a;
+	struct gt_ub *g;
+	ktime_t t, end;
+	int sends, n;
+	long ev;
+
+	KUNIT_ASSERT_NOT_NULL(test, gc);
+	dev = &ch->fdev->adev.dev;
+	f->dflt.plen = 0;
+	in0 = gt_desc(test, gc, 0, GPIOD_IN);
+	in1 = gt_desc(test, gc, 1, GPIOD_IN);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(in0));
+	KUNIT_ASSERT_FALSE(test, IS_ERR(in1));
+	KUNIT_ASSERT_EQ(test,
+			gt_irq_request(test, in0, IRQF_TRIGGER_RISING, &a), 0);
+	ev = ev_cnt(f->core, OBMF_EV_GPIO_IRQ);
+
+	WRITE_ONCE(f->silent_ch, CH_GPIO_ONLY);
+	sends = gt_sends(f);
+	all = READ_ONCE(f->sends);
+	g = gt_ub_start(f, in1);
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, all + 1));
+	t = ktime_get();
+	device_release_driver(dev);
+	end = ktime_get();
+	KUNIT_ASSERT_TRUE(test, test_wait(&g->done));
+	KUNIT_EXPECT_NULL(test, dev->driver);
+	KUNIT_EXPECT_EQ(test, g->ret, -ETIMEDOUT);
+	KUNIT_EXPECT_LT(test, g->ms, UB_REQ_MS);
+	n = gt_silent_bounds(f, sends, end);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(end, g->end),
+			OBMF_DEFAULT_TIMEOUT_MS + 300);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(end, t), UB_REQ_MS);
+	KUNIT_EXPECT_EQ(test, ch_cnt(ch, OBMF_CH_HELD_REFUSED), 1);
+	KUNIT_EXPECT_EQ(test, ev_cnt(f->core, OBMF_EV_GPIO_IRQ), ev + 1);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+
+	/* Nothing goes out after the unbind */
+	KUNIT_EXPECT_EQ(test, gpiod_get_value_cansleep(in1), -ENODEV);
+	msleep(100);
+	KUNIT_EXPECT_EQ(test, gt_sends(f), sends + n);
+	KUNIT_EXPECT_NULL(test, irq_get_irq_data(a->irq));
+	kunit_release_action(test, gt_free_irq, a);
+	kunit_release_action(test, gt_free_desc, in0);
+	kunit_release_action(test, gt_free_desc, in1);
+
+	WRITE_ONCE(f->silent_ch, 0);
+	fake_inject(f, CH_GPIO_ONLY, OBMF_HDR_RQRESP, (u8[]){ 0x00 }, 1);
+	KUNIT_EXPECT_FALSE(test, ch->slot.held);
+	KUNIT_ASSERT_EQ(test, device_attach(dev), 1);
+	KUNIT_EXPECT_EQ(test, obmf_fdev_errno(ch->fdev), 0);
+}
+
+/* A consumer's handler that reads @desc, with its time and when it ended */
+struct gt_hread {
+	struct gpio_desc *desc;
+	atomic_t calls;
+	int irq;
+	int ret;
+	s64 ms;
+	ktime_t end;
+};
+
+static irqreturn_t gt_hread_thread(int irq, void *data)
+{
+	struct gt_hread *h = data;
+	ktime_t t = ktime_get();
+
+	h->ret = gpiod_get_value_cansleep(h->desc);
+	h->end = ktime_get();
+	h->ms = ktime_ms_delta(h->end, t);
+	atomic_inc(&h->calls);
+	return IRQ_HANDLED;
+}
+
+static void gt_hread_free(void *data)
+{
+	struct gt_hread *h = data;
+
+	free_irq(h->irq, h);
+}
+
+/*
+ * The driver unbound while a consumer's interrupt handler reads a line
+ * from a device that has stopped answering: the handler runs inside the
+ * device request, so the unbind's first step waits for it. The Notify is
+ * answered, the handler's Get times out on its own wait, and the disable
+ * as the chip goes, once, fails -EBUSY within its own wait, the channel
+ * held for the Get's late reply, so the unbind returns after those
+ * bounded waits; the core stays live and nothing is sent after.
+ */
+static void obmf_test_gpio_unbind_silent_handler(struct kunit *test)
+{
+	static const struct gt_line l[] = {
+		{ 0, "in0", 1 },
+		{ 1, "in1", 1 },
+	};
+	static const u8 notify[] = { OBMF_GPIO_INTERRUPT_NOTIFY, 0x00, 0x00 };
+	struct obmf_fake *f = gt_create(test, 516, l, ARRAY_SIZE(l));
+	struct gpio_chip *gc = gt_bind(f);
+	struct obmf_channel *ch = chan(f, CH_GPIO_ONLY);
+	struct gpio_desc *in0, *in1;
+	int sends, answers, ret, n;
+	struct gt_hread *h;
+	struct device *dev;
+	unsigned int all;
+	ktime_t t, end;
+
+	KUNIT_ASSERT_NOT_NULL(test, gc);
+	dev = &ch->fdev->adev.dev;
+	f->dflt.plen = 0;
+	in0 = gt_desc(test, gc, 0, GPIOD_IN);
+	in1 = gt_desc(test, gc, 1, GPIOD_IN);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(in0));
+	KUNIT_ASSERT_FALSE(test, IS_ERR(in1));
+	h = kunit_kzalloc(test, sizeof(*h), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	h->desc = in1;
+	h->irq = gpiod_to_irq(in0);
+	KUNIT_ASSERT_GT(test, h->irq, 0);
+	ret = request_threaded_irq(h->irq, NULL, gt_hread_thread,
+				   IRQF_ONESHOT | IRQF_TRIGGER_RISING, "kunit",
+				   h);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, gt_hread_free, h),
+			0);
+
+	WRITE_ONCE(f->silent_ch, CH_GPIO_ONLY);
+	sends = gt_sends(f);
+	answers = gt_answers(f);
+	all = READ_ONCE(f->sends);
+	fake_inject(f, CH_GPIO_ONLY, 0, notify, sizeof(notify));
+	/* The answer, then the handler's Get */
+	KUNIT_ASSERT_TRUE(test, fake_wait_sends(f, all + 2));
+	t = ktime_get();
+	device_release_driver(dev);
+	end = ktime_get();
+	KUNIT_EXPECT_NULL(test, dev->driver);
+	KUNIT_EXPECT_EQ(test, gt_answers(f), answers + 1);
+	KUNIT_ASSERT_EQ(test, atomic_read(&h->calls), 1);
+	KUNIT_EXPECT_EQ(test, h->ret, -ETIMEDOUT);
+	KUNIT_EXPECT_LT(test, h->ms, UB_REQ_MS);
+	KUNIT_EXPECT_LE(test, ktime_compare(h->end, end), 0);
+	n = gt_silent_bounds(f, sends, end);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(end, h->end),
+			OBMF_DEFAULT_TIMEOUT_MS + 300);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(end, t), UB_REQ_MS);
+	KUNIT_EXPECT_EQ(test, obmf_core_state(f->core), OBMF_LIVE);
+
+	flush_workqueue(f->core->wq);
+	msleep(100);
+	KUNIT_EXPECT_EQ(test, gt_sends(f), sends + n);
+	KUNIT_EXPECT_EQ(test, atomic_read(&h->calls), 1);
+	kunit_release_action(test, gt_hread_free, h);
+	kunit_release_action(test, gt_free_desc, in0);
+	kunit_release_action(test, gt_free_desc, in1);
+}
+
 static struct kunit_case obmf_gpio_cases[] = {
 	KUNIT_CASE(obmf_test_gpio_lines),
 	KUNIT_CASE(obmf_test_gpio_get_set),
@@ -12456,18 +25027,23 @@ static struct kunit_case obmf_gpio_cases[] = {
 	KUNIT_CASE(obmf_test_gpio_timeout_status),
 	KUNIT_CASE(obmf_test_gpio_timeout_report),
 	KUNIT_CASE(obmf_test_gpio_set_report),
+	KUNIT_CASE(obmf_test_gpio_get_gone),
 	KUNIT_CASE(obmf_test_gpio_failed_get),
 	KUNIT_CASE(obmf_test_gpio_bad_reply),
 	KUNIT_CASE(obmf_test_gpio_direction),
 	KUNIT_CASE(obmf_test_gpio_multiple),
 	KUNIT_CASE(obmf_test_gpio_config),
+	KUNIT_CASE(obmf_test_gpio_issue2),
 	KUNIT_CASE(obmf_test_gpio_unbind),
 	KUNIT_CASE(obmf_test_gpio_label),
 	KUNIT_CASE(obmf_test_gpio_irq_request),
 	KUNIT_CASE(obmf_test_gpio_irq_notify),
 	KUNIT_CASE(obmf_test_gpio_irq_failed),
+	KUNIT_CASE_SLOW(obmf_test_gpio_irq_lost),
 	KUNIT_CASE(obmf_test_gpio_irq_unbind),
 	KUNIT_CASE(obmf_test_gpio_irq_rebind),
+	KUNIT_CASE_SLOW(obmf_test_gpio_unbind_silent),
+	KUNIT_CASE_SLOW(obmf_test_gpio_unbind_silent_handler),
 	{}
 };
 

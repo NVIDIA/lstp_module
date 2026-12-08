@@ -6,183 +6,52 @@ readings, what this driver does, what your device needs to work with
 it, and what a device that reads it otherwise sees. The numbers are
 stable: please quote them in reports, and tell us if your device takes
 another reading. Gaps in the numbering are items already closed, or
-items about code or tools that are not in this drop.
-
-## AS-1: one outstanding request per channel, channels in parallel
-
-- Specification: OBMF-ICP over USB 1.0, 6 (p14), allows "only one
-  outstanding OBMF-ICP Message that requires response" without saying
-  whether per channel or per interface; OBMF-ICP 1.0.0 Table 1 #15
-  (p12) says "one outstanding request per communication channel".
-- Options: one request per channel, channels in parallel; or one
-  request per interface, all channels serialised.
-- This driver: one request in flight on each channel, and requests on
-  different channels at the same time. A response is matched to its
-  request by the channel number.
-- Prerequisites: accept a request on one channel while a request on
-  another channel is still unanswered, and answer each on its own
-  channel, in any order.
-- If your device differs: a device that holds one request per
-  interface gets a second one while busy. Answering it busy gives the
-  caller `-EBUSY`; dropping it gives `-ETIMEDOUT` after the response
-  timeout.
-- Closes when: the specification confirms the scope.
+items about code or tools that are not in this drop, or about one
+platform as a whole.
 
 ## AS-2: whether the size limits count the 4-byte header
 
 - Specification: `wMaxWrTransferSize` and `wMaxRdTransferSize`
-  (OBMF-ICP over USB 1.0, 5.2, p11) and `MAX_REQUEST_PAYLOAD_SIZE` and
+  (OBMF-ICP over USB 1.0, 5.2, p11) bound a whole message, header
+  included: a message is the data "that fits into USB Transfer"
+  (OBMF-ICP over USB 1.0, 3.5, p7). `MAX_REQUEST_PAYLOAD_SIZE` and
   `MAX_RESPONSE_PAYLOAD_SIZE` (OBMF-ICP 1.0.0, Table 65, p65) give the
-  largest transfer, request and response, but not whether the 4-byte
-  message header is counted.
-- Options: the header is counted; only the payload is counted.
-- This driver: works under both. It sends messages of at most
-  `wMaxWrTransferSize` bytes and request payloads of at most
-  `MAX_REQUEST_PAYLOAD_SIZE` - 4, header included in the limit. It
-  accepts up to 4 bytes more than the limits in the other direction:
-  each bulk IN buffer is `wMaxRdTransferSize` + 4 bytes.
+  largest request and response of a channel, but not whether the
+  4-byte message header is counted. OBMF-ICP 1.0.0 Errata 1 (3 Dec
+  2026), Issue 7, settles it: each limit is "the maximum size of the
+  Payload" of a Request or a Response "for this channel, in bytes. The
+  4-byte OBMF-ICP Message header (Table 3) is not included."
+- Options: the header is counted; only the payload is counted
+  (Errata 1).
+- This driver: the reading depends on the layout the driver is built
+  for. In both builds it sends messages of at most `wMaxWrTransferSize`
+  bytes, and each bulk IN buffer is `wMaxRdTransferSize` + 4 bytes.
+  New in this drop: both builds also cap the messages they send at 4100
+  bytes (a 4096-byte payload): a larger write transfer size is cut to
+  it, and larger channel limits to 4096; a transfer size above 4100
+  bytes gets a notice line.
+  - A build for the 1.0.0 layout (the default) keeps the reading of
+    drop 5, which works under both: it sends payloads of at most each
+    channel limit - 4, header included in the limit, and accepts a
+    response or device request payload of up to the limit + 4.
+  - A build for Errata 1 (3 Dec 2026), new in this drop, follows
+    Errata 1: it sends, and accepts, a payload of up to each full
+    limit, the header not counted.
 - Prerequisites: transfer sizes of at least 64 bytes; channel limits
-  with room for the header and the channel's fixed fields; a
-  zero-length packet after a message whose length is a multiple of the
-  bulk IN packet size (OBMF-ICP over USB 1.0, 6.1).
+  with room for the channel's fixed fields, and in a build for the
+  1.0.0 layout for the header too; a zero-length packet after a
+  message whose length is a multiple of the bulk IN packet size
+  (OBMF-ICP over USB 1.0, 6.1).
 - If your device differs: a device that sends no zero-length packet
-  after a message of exactly `wMaxRdTransferSize` bytes has it merged
-  with the next message; both are dropped and counted in
-  `rx_malformed` (KI-4). A device that takes 4 bytes more than its
-  limits gets slightly smaller transfers than it could; nothing fails.
-- Closes when: the specification settles it; the buffer is then sized
-  exactly.
-
-## AS-3: a serial NACK is status 0x00 with the NACK bit set
-
-- Specification: OBMF-ICP 1.0.0, 5.5.2, Table 23 (p35), defines the
-  NACK bit and the accepted character count of a serial response, but
-  not the header status that goes with a NACK.
-- Options: status 0x00 with the NACK bit; or an error status.
-- This driver: a response with status 0x00 and the NACK bit gives the
-  accepted count, and the rest is sent again, from the first character
-  not accepted. A NACK that accepts nothing, a busy answer (status
-  0x03, AS-49) or a timeout keeps the characters, and they are sent
-  again 10 ms later, with no limit, until the device takes them or the
-  port is flushed, hung up or closed; after 5 s one "transmit stalled"
-  line is logged. Any other error status drops the characters in
-  flight with the warning "dropped <n> bytes: <errno>". A refused
-  Generate Break is sent again up to 20 times, 10 ms apart, and then
-  fails with `-EIO`. When the host cannot take a device write (its
-  port is closed and the write carries characters, or its buffer is
-  full), it answers status 0x00 with the NACK bit and a count of 0.
-- Prerequisites: refuse a host write, fully or partly, with status
-  0x00, bit 0 of byte 0 set and the count accepted; use error
-  statuses other than busy only for real failures; send a refused
-  device write again.
-- If your device differs: a NACK sent as an error status other than
-  busy or a timeout loses the characters at once ("dropped <n> bytes:
-  <errno>"). A device that expects an error status from the host
-  takes the host's NACK (status 0x00) as success with a count of 0.
-- Closes when: the specification names the status.
-
-## AS-4: a device does not answer busy during discovery
-
-- Specification: OBMF-ICP 1.0.0, Table 4 (p26), has 0x03 "Channel not
-  ready / busy", and LSTP 1.0, 3.1.1 (p8), `LSTP_BUSY` "retry later";
-  neither says whether channel 0 may be busy right after enumeration,
-  for how long, or whether the host retries.
-- Options: no busy during discovery; busy with a bounded host retry;
-  busy leaving the channel out.
-- This driver: on OBMF-ICP, a busy answer to a channel 0 read fails
-  discovery with "discovery failed: -EBUSY", and the driver releases
-  the interface. On LSTP, a busy device header is retried for a few
-  discovery passes and then fails discovery the same way; a busy
-  answer to any read of a channel's
-  configuration leaves that channel out with "channel <n>: status 0x3,
-  ignored".
-- Prerequisites: answer channel 0 with status 0x00 from the first
-  request after the interface is configured; if start-up takes time,
-  connect to the bus later rather than answer busy.
-- If your device differs: it gets no function device and the
-  interface is released, or on LSTP it binds without the busy
-  channel, until the interface is bound again or the device is
-  replugged (KI-14).
-- Closes when: the specification answers it; with a bounded retry if
-  busy is allowed.
-
-## AS-5: no response arrives after the host's timeout
-
-- Specification: OBMF-ICP responses carry no tag (OBMF-ICP 1.0.0,
-  Table 3, p26), and `CHANNEL_RESET` (Table 65, p64) is not said to
-  discard a response the device still owes.
-- Options: accept a late response as a known limit; reset the channel
-  after each timeout and wait for `CHANNEL_RESET_DONE`; a flush message
-  or a tag in a later specification.
-- This driver: a request that gets no response in time fails with
-  `-ETIMEDOUT`, is counted in `timeouts` and logs "channel <n>: no
-  response in <ms> ms"; the channel is not reset. The default response
-  timeout is 1000 ms; a serial write adds twice its time on the line.
-  The channel's next request waits until the late response arrives or
-  one default timeout (1000 ms) passes. A response that arrives with no
-  request waiting is counted in `rx_late` and dropped; one that arrives
-  later, while the next request waits, is taken as its answer. During a software unbind, the
-  first timeout stops the device instead.
-- Prerequisites: answer every request within the timeout; if a
-  request cannot finish in time, answer it with an error status (for
-  example 0x02) before the timeout rather than late; send no response
-  to a request after the timeout.
-- If your device differs: an answer more than one default timeout
-  late is taken by the next request on that channel: on I2C a false
-  ACK, or data read from the earlier address (KI-1, AS-52).
-- Closes when: the specification says what a channel reset does to a
-  pending response, or adds a flush or a tag.
-
-## AS-6: after a stall the message fails, is not resent, and the device is not reset
-
-- Specification: OBMF-ICP over USB 1.0, 8.1 (p17), has the device
-  "silently discard" a message whose transfer failed; 8.2 (p17-18)
-  lists `CLEAR_FEATURE(ENDPOINT_HALT)`, then a port or bus reset,
-  "typically executed automatically by the USB Host stack". Neither
-  says whether the host sends the message again or whether the class
-  driver resets the device.
-- Options: fail the message, no reset; resend it once; reset the device
-  after repeated stalls.
-- This driver: on a bulk OUT stall it logs "bulk out stalled" and
-  fails the message with `-EPIPE` (`-EIO` on I2C and SPI); a message is never
-  sent twice. Its recovery work then cancels every message queued on
-  the endpoint behind the stalled one (they fail with `-EPIPE` too)
-  and clears the halt, once per burst of stalls; until the clear
-  succeeds, every send fails with `-EPIPE` and sends nothing. A serial
-  port drops the characters of a write caught this way (KI-33). On a
-  bulk IN stall it logs "bulk in stalled", clears the halt and goes on
-  reading. A halt clear that fails logs "bulk in clear halt failed:
-  <errno>" or "bulk out clear halt failed: <errno>" and is tried again
-  after 250 ms; ten failures in a row stop the device. It resets
-  neither the device nor the port; only the USB core does that, on its
-  own errors.
-- Prerequisites: after `CLEAR_FEATURE(ENDPOINT_HALT)` on either bulk
-  endpoint, take and answer new messages with no reset (8.2 step 1);
-  treat the stalled message as gone.
-- If your device differs: a device that expects a resend loses the
-  request, and the requests of other channels caught by the same
-  stall; a device that needs a reset after a stall stays stopped
-  until it is re-enumerated (KI-11).
-- Closes when: the specification answers both points.
-
-## AS-7: major version 1 in both version fields, a newer minor accepted
-
-- Specification: OBMF-ICP 1.0.0, Table 1 #2 (p12), has the host reject
-  a version it does not support; the version is in `OBMF_VER` (Table
-  64, p62) and in `bcdOCPOBMFVersion` (OBMF-ICP over USB 1.0, 5.2,
-  p11). Neither text says which field counts if they differ, or how a
-  1.0 host treats a later 1.x device.
-- Options: major version in both, any minor; an exact 1.0 match; one
-  field only.
-- This driver: requires major version 1 in both fields and accepts any
-  minor version and a class descriptor longer than 14 bytes. It
-  refuses a nonzero `bMultimessageSupport`, a value 1.0 reserves.
-- Prerequisites: the same version in both fields, major 1;
-  `bMultimessageSupport` 0x00; a class descriptor of at least 14
-  bytes.
-- If your device differs: it is not bound: "unsupported OBMF-ICP
-  version <major>.<minor>" or "multimessage transfers not supported".
-- Closes when: the specification answers both points.
+  after a message whose length is a multiple of the bulk IN packet size
+  has it merged with the next message; both are dropped and counted in
+  `rx_malformed` (KI-4). With a build for the 1.0.0 layout, a device
+  that follows Errata 1 gets requests 4 bytes smaller than it could
+  take; nothing fails. With a build for Errata 1, a device that counts
+  the header in its limits gets requests up to 4 bytes larger than it
+  can take.
+- Closes when: the bulk IN buffer is sized exactly (KI-4); the build
+  for Errata 1 already follows the settled reading.
 
 ## AS-8: on a serial channel both ends may have a request outstanding
 
@@ -196,30 +65,16 @@ items about code or tools that are not in this drop.
 - Prerequisites: accept and answer a host write while the device's own
   write is still unanswered; tell the host's answer from the host's
   request by the request/response bit.
-- If your device differs: a host write it answers busy, or does not
-  answer, is kept and sent again 10 ms later until the device takes
-  it, so the host's transmit stalls while the device's own write is
-  pending ("transmit stalled" after 5 s); a device that took the
-  characters before it dropped the request gets them twice (AS-48).
+- If your device differs: a host write it answers busy is kept and
+  sent again 10 ms later until the device takes it, so the host's
+  transmit stalls while the device's own write is pending ("transmit
+  stalled" after 5 s). In this drop, a host write it does not answer
+  is not sent again: it and every write behind it wait for the answer
+  the device owes, until an unplug, a close, a hangup or a flush
+  (AS-29). In drop 5 such a write was sent again too, and a device
+  that had taken the characters before it dropped the request got
+  them twice.
 - Closes when: the specification confirms the count.
-
-## AS-9: the host only reads channel configuration
-
-- Specification: OBMF-ICP 1.0.0, 5.15 (p60), describes writing and
-  applying runtime configuration, but not whether a host driver is
-  meant to.
-- Options: read only; the host writes and applies configuration, for
-  example from serial line settings.
-- This driver: reads each channel's configuration at discovery and
-  never writes `CONFIGURATION_DATA` or `APPLY_CONFIGURATION`; it makes
-  no channel 0 write at all (it never writes the enable bit either,
-  see `REQUIREMENTS.md`). A serial port keeps the device's speed and
-  framing.
-- Prerequisites: provision each channel's configuration on the device
-  (serial speed, data bits, stop bits and parity; I2C speed).
-- If your device differs: a device that waits to be configured runs
-  with its own settings; `stty` changes are not kept (KI-6).
-- Closes when: the specification answers it; then a write path.
 
 ## AS-10: an LSTP UART NACK is LSTP_NACK (0x04) only
 
@@ -230,16 +85,16 @@ items about code or tools that are not in this drop.
 - Options: 0x04 only; any nonzero status; 0x04 and 0x03.
 - This driver: keeps the characters of a write the device answers
   with 0x04, busy 0x03 or timeout 0x02, and sends them again 10 ms
-  later, as in AS-3; any other nonzero status drops them. It answers a
-  device write it refuses (its port is closed, or its buffer is full)
-  with 0x04. A device write it cannot decode, an unknown UART command
-  for example, is answered with 0x06, so that the device does not send
-  it again.
+  later; any other nonzero status drops them. It answers a device
+  write it refuses (its port is closed, or its buffer is full) with
+  0x04. A device write it cannot decode, an unknown UART command for
+  example, is answered with 0x06, so that the device does not send it
+  again.
 - Prerequisites: refuse a host write with 0x04; read 0x04 from the
   host as "send again later", and 0x06 as "do not send this again".
-- If your device differs: a refusal sent as another status loses the
-  characters ("dropped <n> bytes: <errno>"). A device that sends a
-  write again after 0x06 gets 0x06 again.
+- If your device differs: a refusal sent as a status other than 0x04,
+  0x03 or 0x02 loses the characters ("dropped <n> bytes: <errno>"). A
+  device that sends a write again after 0x06 gets 0x06 again.
 - Closes when: the specification names the value.
 
 ## AS-11: LSTP_TIMEOUT and LSTP_BUSY on I2C are the generic timeout and busy
@@ -250,44 +105,13 @@ items about code or tools that are not in this drop.
   p37) or the generic 0x02 and 0x03 (Table 4, p26).
 - Options: generic codes; I2C codes.
 - This driver: maps them to the generic codes. The caller gets
-  `-ETIMEDOUT` and `-EBUSY` either way; the adapter has no bus
-  recovery, and the client decides whether to retry.
+  `-ETIMEDOUT` and `-EBUSY` either way; the driver starts no bus
+  recovery on LSTP (AS-18), and the client decides whether to retry.
 - Prerequisites: none beyond LSTP 1.0 today.
-- If your device differs: nothing changes today: both readings give
-  the caller the same error.
-- Closes when: the specification answers it.
-
-## AS-12: DEVICE_ROLE 2 is symmetric, 3-255 reserved
-
-- Specification: OBMF-ICP 1.0.0, Table 65 (p64), lists "2 -
-  Symmetric" and then "2-255 - Reserved".
-- Options: 2 is symmetric and 3-255 reserved; or 2 is reserved.
-- This driver: gives a serial port to serial channels with role 0 or
-  2, and an I2C adapter to I2C controller channels and a GPIO chip to
-  GPIO channels with role 0.
-- Prerequisites: report role 0, or 2 for a symmetric serial channel;
-  not 3-255.
-- If your device differs: a channel with another role is discovered
-  but gets no device.
-- Closes when: the specification corrects the table.
-
-## AS-13: over USB the host does not answer a GPIO Interrupt Notify Datagram
-
-- Specification: OBMF-ICP 1.0.0, 5.4.1 (p32): a Datagram needs no
-  response "if binding allows for that"; OBMF-ICP over USB 1.0 is
-  silent on it.
-- Options: no answer to a Datagram; answer it like an Interrupt
-  Notify.
-- This driver: answers an Interrupt Notify (command 4) on bulk OUT,
-  with status 0x00, or with the invalid status for one with a bad
-  entry, and sends nothing for a Datagram (command 5). The GPIO driver
-  answers a Notify before it runs the handlers; with no GPIO driver
-  bound, the core answers it with status 0x00. An LSTP IRQ_EVENT,
-  which has no answer, is taken as a Datagram.
-- Prerequisites: expect no answer to command 5; send GPIO events on
-  bulk IN, since this driver reads no interrupt IN endpoint.
-- If your device differs: a device that waits for an answer to a
-  Datagram sends no further GPIO event.
+- If your device differs: both readings give the caller the same
+  error. A bus timeout reported this way starts no bus recovery,
+  where an OBMF-ICP device's I2C timeout or Bus Busy status with SDA
+  held low can (AS-20).
 - Closes when: the specification answers it.
 
 ## AS-14: a device sends no device requests until discovery is done
@@ -295,49 +119,46 @@ items about code or tools that are not in this drop.
 - Specification: OBMF-ICP 1.0.0, 4.3 (p22), step 2a has the host
   enable a consumed channel to tell the device it may use it; step 3
   has channels enabled from manufacturing and says only when the host
-  starts using them. This driver never writes the enable bit
-  (`REQUIREMENTS.md`), so nothing tells the device the host is ready.
+  starts using them. This driver writes the enable bit only on a
+  consumed channel whose host driver switches it on (a memory device
+  channel, AS-47), so nothing tells the device the host is ready on
+  the other channels.
 - Options: no device requests before the host has read channel 0;
   the host answers early ones busy (0x03) so the device retries; the
-  host keeps early ones and delivers them once the channel is set up.
-- This driver: drops a device request that arrives before discovery
-  has finished, without an answer, and counts it in `rx_no_channel`
-  (debugfs). If discovery has to read channel 0 a second time, it
-  waits while such messages keep arriving, up to its 30 s limit.
-- Prerequisites: send no device request (Notify, Datagram, serial
-  data) on a channel until the host has sent its first request there
-  or has answered one; resend a device request that gets no answer
-  right after enumeration.
-- If your device differs: its first device requests get no answer,
-  and a repeated discovery takes longer.
+  host keeps early ones and answers or delivers them once the channel
+  is set up.
+- This driver: new in this drop, it keeps the first device request that
+  arrives on a channel before discovery has read the channels, counts it
+  in `rx_early` (debugfs), and once the channels are read gives it the
+  answer of a channel that has no driver, without delivering it: a
+  serial write is refused with nothing taken, which the device may send
+  again. A second one on the same channel before then is dropped without
+  an answer and counted in `rx_early` and `rx_no_channel`, unless, on an
+  OBMF-ICP device, the kept one may need no answer (no payload, or a
+  GPIO Interrupt Notify Datagram): the second then takes its place. If
+  the bind fails, or the driver is unbound before the channels are read,
+  the kept requests get no answer; a failed bind says so once ("<n>
+  device requests not answered: reset the device"). Before every
+  discovery pass, the first included, discovery waits while device
+  requests keep arriving, up to the 30 s limit of that discovery run,
+  checked after each 1 s wait, so about 31 s at most per run under
+  normal scheduling (a run after a late answer has its own limit). Drop
+  5 dropped every early device request without an answer, and waited
+  only before a repeated pass.
+- Prerequisites: send at most one device request on a channel before
+  the host's first request there, and take a refusal with nothing
+  taken as "send it again". At a rebind of the host's USB interface
+  the device cannot tell the new binding from the old one (KI-47).
+- If your device differs: a second device request on a channel before
+  the channels are read is dropped, or takes the place of a kept one
+  that may need no answer; the kept one is answered late, after the
+  bind's wait. If the bind fails or the driver is unbound first, the
+  channel waits until a USB reset or a replug. A device that keeps
+  sending device requests while the host binds makes every bind wait
+  longer before it reads the channels, up to about 31 s per discovery
+  run, plus the time the reads take.
 - Closes when: the specification says when a device may start using
   a channel enabled from manufacturing.
-
-## AS-15: discovery does not gate a channel on HEALTH_STATUS
-
-- Specification: OBMF-ICP 1.0.0, 5.15 (p59-60), judges an applied
-  configuration by CONFIGURATION_VALID together with HEALTH_STATUS
-  (Table 65, p64: 0 unknown, 1 OK, 2 disabled, 3 not ready or
-  configuration error, 15 channel error). It does not say whether a
-  host that only discovers channels, and applies no configuration,
-  must also require HEALTH_STATUS 1 before using one.
-- Options: use a channel when CHANNEL_ENABLE and CONFIGURATION_VALID
-  are set; also require HEALTH_STATUS 1; also leave out a channel
-  with CHANNEL_ERROR_INDICATOR set or HEALTH_STATUS 15.
-- This driver: uses every channel with CHANNEL_ENABLE and
-  CONFIGURATION_VALID set. HEALTH_STATUS sums up several conditions,
-  some of which a host cannot act on at discovery, so it is not used
-  to leave a channel out. A channel with HEALTH_STATUS 3 or 15, or
-  with CHANNEL_ERROR_INDICATOR set, binds with one warning per bind:
-  "channel <n>: health <h>, error indicator <i>".
-- Prerequisites: clear CHANNEL_ENABLE or CONFIGURATION_VALID on a
-  channel the host must not use; while an enabled, valid channel is
-  not ready, answer its requests with the channel type's status codes.
-- If your device differs: the host binds a channel the device reports
-  unhealthy; its requests fail with the device's status codes or time
-  out, after the warning at bind.
-- Closes when: the specification says whether a discovering host must
-  check HEALTH_STATUS or CHANNEL_ERROR_INDICATOR.
 
 ## AS-18: every LSTP I2C channel implements BUS_RECOVERY, with no side effect
 
@@ -347,14 +168,24 @@ items about code or tools that are not in this drop.
 - Options: offer recovery on every LSTP I2C channel; never offer it
   for LSTP; offer it from a firmware version or capability bit, which
   LSTP 1.0 does not define.
-- This driver: marks every LSTP I2C channel as offering recovery, but
-  `i2c-obmf.ko` registers no bus recovery with the I2C core, so
-  nothing sends BUS_RECOVERY: no status says the bus is held, and a
-  recovery sent after a timeout could take the late response as its
-  own. A caller of `i2c_recover_bus()` gets `-EBUSY`.
-- Prerequisites: none in this version.
-- If your device differs: nothing changes in this version. A bus held
-  low stays held until the device clears it or is reset or replugged.
+- This driver: marks every LSTP I2C channel as offering recovery.
+  Again in this drop, as in drop 1, `i2c-obmf.ko` registers that
+  recovery with the I2C core, so a caller of `i2c_recover_bus()` sends
+  one BUS_RECOVERY. The driver itself starts none on LSTP, and a
+  failed transfer sends nothing more. (Drops 2 to 5 registered no
+  recovery: nothing sent BUS_RECOVERY, and a caller of
+  `i2c_recover_bus()` got `-EBUSY`. In drop 1 the driver itself sent
+  one after every transfer that failed with a timeout or busy status
+  or got no response.)
+- Prerequisites: for a direct `i2c_recover_bus()` call: implement
+  BUS_RECOVERY on every I2C channel, or answer it with an error status
+  (`LSTP_NOT_SUPP`, for example), and run it without effect on requests
+  in flight on other channels.
+- If your device differs: a bus held low stays held until the device
+  clears it or is reset or replugged. Only a direct
+  `i2c_recover_bus()` caller sees a device that lacks the command (it
+  gets `-EBUSY` and the line "bus recovery failed on the device") or
+  whose recovery disturbs other requests.
 - Closes when: the specification says whether BUS_RECOVERY is
   mandatory and free of side effects, or adds a capability bit.
 
@@ -384,13 +215,28 @@ items about code or tools that are not in this drop.
   BUS_RECOVERY_FAILED bits, but no time from the trigger to either.
 - Options: poll for 100 ms; a longer window; also poll after a lost
   trigger response.
-- This driver: registers no bus recovery, even on a channel that
-  offers one (5.15.2, Table 79, options bit 0), and never writes
-  TRIGGER_BUS_RECOVERY; a caller of `i2c_recover_bus()` gets
-  `-EBUSY`. (Drop 1 triggered a recovery and polled for its result
-  for 100 ms.)
-- Prerequisites: none in this version.
-- If your device differs: nothing changes in this version.
+- This driver: again in this drop, as in drop 1, a channel that
+  offers bus recovery (5.15.2, Table 79, options bit 0) gets it
+  registered with the I2C core. When the device fails a transfer with
+  its I2C timeout or Bus Busy status, reports SDA held low and has its
+  automatic recovery off, the driver runs the channel's recovery once
+  inside that transfer: it clears the sticky status, sets
+  TRIGGER_BUS_RECOVERY,
+  and reads the status every 2.5 to 10 ms for a 100 ms window. Each
+  read is a channel 0 exchange with its own wait for the reply, so the
+  transfer can last about 7 s. With no result in the window it logs
+  "bus recovery: no result in <ms> ms", counted in
+  `events/i2c_recovery_no_result`, and the transfer returns its own
+  error. (Drops 2 to 5 registered no bus recovery and never wrote
+  TRIGGER_BUS_RECOVERY; drop 1 triggered a recovery after every
+  transfer that failed with a timeout or busy status or got no
+  response, and polled for its result for 100 ms.)
+- Prerequisites: post a recovery's result within 100 ms of the
+  trigger.
+- If your device differs: a slower device's recovery is reported with
+  no result, and the transfer fails with its own error. The recovery
+  may still finish on the device, and the next recovery's poll can
+  then take its result as its own; only the event line is affected.
 - Closes when: the specification bounds the time, and a case where a
   recovery is due is defined.
 
@@ -451,7 +297,7 @@ items about code or tools that are not in this drop.
   refused write is not acted on at all: its events count, and Carrier
   Down hangs up, only when the write is sent again and taken. The host
   keeps the characters the device refuses in the same way: until the
-  device takes them, or the port is flushed, hung up or closed (AS-3).
+  device takes them, or the port is flushed, hung up or closed.
 - Prerequisites: keep a refused write and send it again, with its
   events; retry no faster than every few milliseconds, and keep the
   other channels going between retries; do not reset the channel
@@ -501,7 +347,9 @@ items about code or tools that are not in this drop.
   "off", which has no form in Table 22.
 - This driver: sends one Generate Break when the tty layer turns a
   break on, and nothing when it turns it off. A refused break is sent
-  again, up to 20 times 10 ms apart, then fails with `-EIO`.
+  again, up to 20 times 10 ms apart, then fails with `-EIO`. New in
+  this drop: while the answer to a write is still owed (AS-29), a break
+  fails at once with `-EBUSY`.
 - Prerequisites: generate a complete break for each request.
 - If your device differs: a device that waits for an "off" holds the
   line in break until the next request; `tcsendbreak()` lengths are
@@ -515,26 +363,36 @@ items about code or tools that are not in this drop.
   own flow control holds its line.
 - Options: a wait bounded by the default timeout and the characters'
   time on the wire, then drop the characters (drop 1); the same wait,
-  then send them again (AS-48); no bound while the device's line is
-  stopped.
+  then send them again (drops 2 to 5); the same wait, then wait for the
+  answer the device still owes (this drop); no bound while the
+  device's line is stopped.
 - This driver: waits the default response timeout (1000 ms) plus twice
   the characters' time on the wire at ten bits a character, and cuts
-  each request so that the wait fits 10 s. A write that gets no answer
-  in time is kept and sent again 10 ms later, with one "transmit
-  stalled" line after 5 s. Each timeout with no answer doubles the
-  default part of the wait for the answers after it, up to 10 s in
-  all, until the port is opened again (AS-56); a timeout status does
-  not. On LSTP, a device write the host cannot
-  decode, too large or with an unknown command, is answered 0x06
-  (`LSTP_NOT_SUPP`), not 0x07 (`LSTP_TOO_LARGE`).
+  each request so that the wait fits 10 s. In this drop, no timeout
+  lengthens the wait (drop 5 doubled it after each timeout with no
+  answer, up to 10 s, until the port was opened again), and a write
+  that gets no answer in time is not sent again: its characters stay
+  at the head, with every write behind them, and the next tries wait
+  for the answer the device owes, which says how many it took. They
+  are sent again only when no answer is owed (the request's own
+  transfer timed out) or after a timeout status (0x02, 0x40). One
+  "transmit stalled" line comes once the characters have been kept
+  5 s: 5 s after a refusal, about 6 s after a write that got no
+  answer. On LSTP, a
+  device write the host cannot decode, too large or with an unknown
+  command, is answered 0x06 (`LSTP_NOT_SUPP`), not 0x07
+  (`LSTP_TOO_LARGE`).
 - Prerequisites: answer each serial write at once: accept what you can
   take and NACK the rest; do not hold the answer until your line
   drains. Treat 0x06 for an oversized write as 0x07.
-- If your device differs: while its remote line is stopped, writers
-  block and the transmit stalls (the "transmit stalled" line and the
-  channel's `timeouts` counter show it); a late answer can repeat or
-  lose characters (AS-48).
-- Closes when: the specification bounds the answer time.
+- If your device differs: a device that stays silent, for example
+  while its remote line is stopped, blocks writers and stalls the
+  transmit (the "transmit stalled" line and the channel's `timeouts`
+  counter show it) until an unplug, a close, a hangup or a flush. In
+  drop 5 a late answer could repeat or lose characters; this drop
+  waits for it instead.
+- Closes when: a run on hardware with the device's remote line
+  stopped shows how long its answers take.
 
 ## AS-30: a device does not send again a request answered "invalid"
 
@@ -556,39 +414,6 @@ items about code or tools that are not in this drop.
   request.
 - Closes when: the specification defines the retry rule.
 
-## AS-31: a device need not answer a read of an output line with its level
-
-- Specification: OBMF-ICP 1.0.0, Table 17, lists a read of an output
-  ("Read on OUT") as an invalid operation; whether a device may still
-  return the level is not said. LSTP 1.0 does not say either.
-- Options: outputs not readable: the host keeps the value last set;
-  outputs readable; one read of the outputs at bind to find out.
-- This driver: never reads an output line from the device, on either
-  protocol: a read of an output gives the value last set, from the
-  line's default output at bind.
-- Prerequisites: drive each output only as the host sets it, from its
-  default output on.
-- If your device differs: a persisted output (GPIO_OUTPUT_PERSIST_STATE
-  1) reads its default, not its level, until the first Set after the
-  bind; an output the device changes on its own reads the value last
-  set.
-- Closes when: the specification says whether outputs are readable.
-
-## AS-32: a device answers a GPIO read with one entry per requested index
-
-- Specification: OBMF-ICP 1.0.0, Table 19, gives no order for the
-  entries of a Get Values response.
-- Options: match each entry by its index, each index once; take the
-  entries in the order of the request.
-- This driver: matches each entry of an OBMF-ICP response by its
-  index; on LSTP, GET_VALUE answers in the order of the request.
-- Prerequisites: return exactly one entry for each line asked, with
-  data 0 or 1.
-- If your device differs: a response with a missing, repeated or
-  unknown index, or data above 1, fails the read with `EPROTO` and is
-  counted as a protocol error.
-- Closes when: the specification gives the order.
-
 ## AS-33: a device sends no GPIO interrupt events while no interrupt is configured
 
 - Specification: neither OBMF-ICP 1.0.0 nor LSTP 1.0 says which
@@ -597,7 +422,11 @@ items about code or tools that are not in this drop.
 - This driver: sets a line's interrupt only while a consumer holds it
   enabled, and runs the line's handler only then. An event for any
   other line is counted in `events/gpio_irq_unused`, with no log line,
-  and dropped; an Interrupt Notify is still answered.
+  and dropped; an Interrupt Notify is still answered, and an LSTP
+  interrupt event gets no answer. With no GPIO driver bound, the core
+  gives each GPIO device request that is owed an answer its default
+  answer (an Interrupt Notify: success), counted; a datagram, an LSTP
+  interrupt event included, is dropped, counted.
 - Prerequisites: send no interrupt event for a line whose interrupt
   was never configured.
 - If your device differs: the counter grows; no line is affected.
@@ -658,10 +487,11 @@ items about code or tools that are not in this drop.
 - Options: read up to 255 blocks or to the end of the data; a block
   with count 0 ends the table.
 - This driver: reads up to 255 blocks; a block with count 0 adds no
-  line; bytes after the 255th block are ignored with "channel <n>: <k>
-  bytes after 255 GPIO blocks ignored".
+  line; bytes after the 255th block are ignored with the debug line
+  "channel <n>: <k> bytes after 255 GPIO blocks ignored" (a warning in
+  drop 5).
 - Prerequisites: send no data after the GPIO table.
-- If your device differs: a warning; no line is added.
+- If your device differs: a debug line; no line is added.
 - Closes when: the LSTP specification says how a table ends.
 
 ## AS-39: an LSTP GPIO channel always sends its first block count
@@ -695,8 +525,10 @@ items about code or tools that are not in this drop.
 - Specification: LSTP 1.0 gives no encoding for GPIO names and no range
   for the persist state.
 - Options: copy both as sent; check them and leave the line out.
-- This driver: copies both as sent; the GPIO driver gives no name to a
-  line whose name holds a control character.
+- This driver: copies both as sent; the GPIO driver keeps at most 32
+  bytes of a name and gives no name to a line whose name is empty or
+  holds a control character (below 0x20, or 0x7f); bytes 0x80 and up
+  are kept.
 - Prerequisites: send UTF-8 names, NUL-padded, and a persist state of
   0 or 1.
 - If your device differs: a line's name shows odd characters, is cut
@@ -704,22 +536,6 @@ items about code or tools that are not in this drop.
   the host.
 - Closes when: the LSTP specification gives the name encoding and the
   persist range.
-
-## AS-42: the host sends no GPIO request with an interrupt or reserved command other than Set Interrupt Config
-
-- Specification: neither OBMF-ICP 1.0.0 nor LSTP 1.0 says which error
-  a host request with a GPIO interrupt or reserved command gets when
-  the dialect cannot carry it.
-- Options: not supported for commands 2 to 5 and invalid for 6 and up;
-  invalid for 4 and up.
-- This driver: the GPIO driver sends Get Values, Set Values and Set
-  Interrupt Config only. On LSTP, Set Interrupt Config becomes
-  SET_IRQ_CONFIG; Get Interrupt Config and commands 4 and 5 fail with
-  `EOPNOTSUPP`, and commands 6 and up with `EINVAL`, before anything is
-  sent.
-- Prerequisites: none (host side only).
-- If your device differs: no request reaches the device either way.
-- Closes when: the specification sets the errors.
 
 ## AS-44: a board description puts no devices below a serial channel's node
 
@@ -782,44 +598,32 @@ items about code or tools that are not in this drop.
 - Options: the device enables its channels and the host never writes
   the enable; the host enables a valid, disabled channel it is to use.
 - This driver: leaves out, with a warning, a channel that is not
-  enabled or not valid, and never writes CHANNEL_ENABLE.
+  enabled or not valid, and never writes CHANNEL_ENABLE on a channel
+  the device produces or shares (DEVICE_ROLE 0 or 2). New since drop
+  5: a memory device channel the device consumes is kept when it is
+  found off; the memory device host switches it on at the first
+  commit of an image, switches it off at bind if the device may have
+  it on, and switches it off when it unbinds. A consumed channel of
+  another type found off is left out as before. In a build for Errata 1
+  (3 Dec 2026) the host makes these switches only on a channel that
+  reads RUNTIME_CONFIG_SUPPORTED 1; the device switches one that reads
+  0, which is kept only if found on (KI-53). At unbind a channel the
+  host switches is left on while another party's configuration change
+  is pending (KI-52).
 - Prerequisites: enable every channel the host is to use, with a
   valid configuration, before the host reads channel 0; do not wait
-  for an enable from the host.
+  for an enable from the host, except on a memory device channel you
+  consume, which the host switches on (in a build for Errata 1 (3 Dec
+  2026), one that reads RUNTIME_CONFIG_SUPPORTED 1).
 - If your device differs: its disabled channels get no device
-  ("channel <n>: not enabled, ignored"); a device that waits for the
-  host's enable on a channel it consumes does not finish booting.
+  ("channel <n>: not enabled, ignored"), except a memory device channel
+  it consumes that the host switches. A device that waits for the
+  host's enable on any other channel it consumes does not finish
+  booting; in a build for Errata 1 (3 Dec 2026) that includes a memory
+  device channel that reads RUNTIME_CONFIG_SUPPORTED 0 (KI-53).
 - Closes when: a device with consumer channels, or one that boots
   with its channels disabled, is to be supported, or the specification
   says the host must enable.
-
-## AS-48: a device treats a serial write it answers late as one answered in time
-
-- Specification: OBMF-ICP 1.0.0, 5.5.2, Table 23, does not say what a
-  device does with characters it answers after the host stopped
-  waiting, and no request carries a tag (6.6), so the late answer is
-  taken by the next request on the channel.
-- Options: send the same characters again after a timeout; drop them
-  on a timeout (drop 1); after a timeout, hold the channel's next
-  request until the late answer comes or one more timeout passes.
-- This driver: keeps the characters after no answer, status 0x02
-  (Table 4) or the line timeout 0x40 (Table 21), and sends them again
-  10 ms later. Since drop 3 the next try waits up to one default
-  timeout (1000 ms) for the late answer, which is dropped, and each
-  timeout with no answer doubles the wait of the tries after it, up to
-  10 s, until the port is opened again: a device slower than the
-  default timeout gets one repeat per open, not one per write. Since
-  drop 4 a timeout status does not double the wait. An answer later
-  than that is taken by the next try as its own.
-- Prerequisites: a device that answers late did not take the
-  characters, or a repeat is harmless on its line; its late answer
-  accepts what the try it answers carried.
-- If your device differs: characters it took before an answer later
-  than that go out twice on the line; the next try's own answer is then taken by
-  the request after it, so characters the device refused there count
-  as sent and are lost.
-- Closes when: the specification says what a device does with a late
-  request, or requests get a tag.
 
 ## AS-49: a device that answers a serial write busy did not take the characters
 
@@ -860,30 +664,22 @@ items about code or tools that are not in this drop.
 
 - Specification: OBMF-ICP does not say what a device does with a
   message it received only in part.
-- Options: wait for a late answer only after a response timeout; wait
-  after every timeout, of the send too.
+- Options: wait for a late answer only after a response timeout; also
+  wait after a send that failed or timed out once the USB core had
+  accepted it (planned, KI-48).
 - This driver: holds the channel's next request only after a response
   timeout; a send that times out fails at once and holds nothing.
-- Prerequisites: do not answer a message whose transfer did not
-  complete.
+  From this drop on, no timer ends the hold after a response timeout:
+  the next request waits up to its own timeout for the late answer,
+  then fails with `EBUSY`, and nothing is sent.
+- Prerequisites: do not answer a message whose send the host saw time
+  out (the host cancels the transfer after its wait), or answer it
+  before the host's next request.
 - If your device differs: its late answer to such a message is taken
   by the next request on the channel (KI-1).
 - Closes when: the specification says what a partly received message
-  gets.
-
-## AS-52: a device answers a timed-out request, if at all, within one second after the timeout
-
-- Specification: OBMF-ICP 1.0.0 gives no time limit for a late answer,
-  and no request carries a tag (6.6).
-- Options: hold the next request for one default timeout; hold it as
-  long as the timed-out request waited, up to 10 s.
-- This driver: after a response timeout the channel's next request
-  waits for the late answer, which is dropped, or for 1000 ms.
-- Prerequisites: answer a request you could not answer in time within
-  1000 ms after the host's timeout, or not at all.
-- If your device differs: a later answer is taken by the next request
-  on the channel (KI-1, AS-48).
-- Closes when: the specification bounds a late answer or adds a tag.
+  gets, a device is seen to answer such a message, or this driver
+  holds the channel after such a send (KI-48).
 
 ## AS-53: a function driver's `failed` operation does not unbind, publish or wait for its own device requests
 
@@ -907,43 +703,13 @@ items about code or tools that are not in this drop.
 - Options: take any response as the late one; match it to the
   timed-out request first.
 - This driver: a response that comes while the channel is held and no
-  request waits is counted in `rx_late`, dropped, and ends the hold.
+  request waits is counted in `rx_late` and ends the hold. In drop 5
+  it was dropped; in this drop it is kept for the request that timed
+  out, and answers no other request.
 - Prerequisites: send a response only to a request.
 - If your device differs: an unsolicited response ends the hold early,
   and a late answer after it is taken by the next request (KI-1).
 - Closes when: the specification adds a tag.
-
-## AS-55: a device does not answer, after a suspend and resume, a request that timed out before it
-
-- Specification: OBMF-ICP does not say what a device does with an
-  answer it still owes when the host suspends it.
-- Options: end the hold after a timeout when the device is suspended;
-  keep it over the resume.
-- This driver: a system suspend ends a hold it finds, so the first
-  request after resume is sent at once. The bulk IN transfers stop at
-  suspend, so an answer the device has not sent yet stays with it and
-  can come after resume.
-- Prerequisites: drop, or send before the suspend, an answer the host
-  stopped waiting for.
-- If your device differs: its late answer is taken by the first
-  request after resume (KI-1).
-- Closes when: the specification says what a suspend does to a pending
-  answer.
-
-## AS-56: a device answers a serial write within 10 s, wire time included
-
-- Specification: OBMF-ICP 1.0.0, 5.5.2, gives no time for a serial
-  answer.
-- Options: cap the growing serial wait at the core's 10 s limit; a
-  longer cap for serial channels.
-- This driver: each timeout with no answer doubles the serial wait,
-  up to 10 s for the wait and the wire time together, until the port
-  is opened again; a timeout status leaves it as it is.
-- Prerequisites: answer every serial write within 10 s.
-- If your device differs: every write times out at the cap and is
-  sent again, and the port logs a "transmit stalled" line for each
-  stall (AS-48).
-- Closes when: the specification bounds the answer time.
 
 ## AS-57: a device sends serial writes to the host without waiting for each answer
 
@@ -962,22 +728,6 @@ items about code or tools that are not in this drop.
   (KI-20).
 - Closes when: the specification says how many device requests may be
   in flight.
-
-## AS-58: a device that times out once is slow, not losing answers
-
-- Specification: a timeout does not tell a slow device from one that
-  lost the request.
-- Options: double the serial wait after each timeout until the port
-  is opened again; keep a fixed wait.
-- This driver: doubles the wait for the next answers after each
-  timeout with no answer, up to 10 s; an answer with a timeout status
-  came in time and leaves the wait as it is.
-- Prerequisites: a device that missed one answer is slow on the next
-  as well, or the longer wait costs little on its line.
-- If your device differs: after lost answers the host tries less and
-  less often, up to 10 s apart, until the port is opened again; a
-  silent device's "transmit stalled" line comes at about 9 s, not 7 s.
-- Closes when: the specification bounds the answer time.
 
 ## AS-59: a function driver never needs to report one of the core's events itself
 
@@ -1007,24 +757,37 @@ items about code or tools that are not in this drop.
   fails with `-EOPNOTSUPP`.
 - Closes when: LSTP or OBMF-ICP defines a target mode.
 
-## AS-62: a Set Interrupt Config the device refuses leaves the interrupt off until the next change
+## AS-62: a Set Interrupt Config trigger the device refuses leaves the line as the device last took it
 
 - Specification: OBMF-ICP 1.0.0, Table 17, lets a device refuse a Set
   Interrupt Config; the kernel sends the configuration after the
   consumer's call has returned, so the refusal cannot reach the
   consumer.
-- Options: report it, count it, leave the interrupt off and try again
-  at the next change; refuse at request time, from a per-line
-  capability the device does not describe.
+- Options: report it, count it, keep the line as the device last took
+  it and send a refused trigger again at the next change; take any
+  refusal as sent (not chosen: the device refuses line by line, so a
+  refused first trigger leaves the line without an interrupt); refuse
+  at request time, from a per-line capability the device does not
+  describe.
 - This driver: logs "cannot configure the interrupt of line <n>:
-  <errno>", counts `events/gpio_irq_config_failed`, and leaves the
-  interrupt off: the line's events are counted in
-  `events/gpio_irq_unused`. The next change of the line's interrupt
-  sends the configuration again.
+  <errno>" and counts `events/gpio_irq_config_failed`. A refused first
+  trigger leaves the interrupt off: the line's events are counted in
+  `events/gpio_irq_unused`. A refused change keeps the trigger the
+  device last took. (Corrected in drop 6: drop 5 said every refusal
+  leaves the interrupt off.) The next change of the line's interrupt
+  sends the configuration again. New since drop 5: a refused disable is
+  taken as sent and not sent again; a trigger with no answer in time or
+  a malformed answer leaves the interrupt on, and the next change is
+  sent whatever it is.
 - Prerequisites: answer success only for a line whose edges you will
   report.
 - If your device differs: a consumer waits for edges that never come;
-  the log line and the counter show it.
+  the log line and the counter show it. A device that refuses a
+  disable keeps reporting the freed line until it is requested again
+  or the function driver unbinds; each Interrupt Notify is answered, and
+  each report is counted in `events/gpio_irq_unused`, none delivered. A
+  trigger whose USB transfer fails after the device took it is taken as
+  refused, so a change back to the recorded trigger is not sent (KI-38).
 - Closes when: the specification says how a device tells which lines
   can interrupt.
 
@@ -1051,7 +814,8 @@ items about code or tools that are not in this drop.
 - Options: send it on change only; send every enabled line's
   configuration again after the device comes back.
 - This driver: sends Set Interrupt Config only when the trigger differs
-  from the last one the device took.
+  from the last one the device took, or, new in this drop, when that is
+  unknown after an answer that did not come in time or was malformed.
 - Prerequisites: keep each line's interrupt configuration while the
   interface stays bound.
 - If your device differs: after the device loses the configuration,
@@ -1063,11 +827,11 @@ items about code or tools that are not in this drop.
 
 - Specification: LSTP 1.0, 4.3.2, gives a state with each line of an
   IRQ_EVENT and does not say what it means.
-- Options: check it and drop it; pass it on as a level, which no
-  OBMF-ICP field holds.
-- This driver: an event with a state above 1 is malformed and dropped;
-  otherwise it becomes an Interrupt Notify Datagram of the lines,
-  without the states.
+- Options: drop it unread; check it and drop it; pass it on as a
+  level, which no OBMF-ICP field holds.
+- This driver: an event becomes an Interrupt Notify Datagram of the
+  lines, without the states, which are not read. Changed since drop 5:
+  an event with a state above 1 is no longer malformed and dropped.
 - Prerequisites: none on the device; a consumer that needs the level
   reads the line.
 - If your device differs: a consumer that reads the line after a short
@@ -1081,9 +845,14 @@ items about code or tools that are not in this drop.
 - Options: answer first and queue the next; answer after the handlers,
   which would block a handler that reads a line.
 - This driver: answers an Interrupt Notify before the handlers run;
-  the core holds up to 16 device requests per channel and refuses one
-  more, with "channel <n>: device request queue full, request refused"
-  (or "request dropped" for a Datagram).
+  the core holds up to 16 device requests per channel beyond 3
+  reserved (AS-57). One more is not delivered and is counted in
+  `rx_dropped`: an Interrupt Notify still gets the default answer,
+  success (KI-76), and the log says "channel <n>: device request queue
+  full, request refused"; a Datagram gets no answer ("request
+  dropped").
+  (Corrected in drop 6: drop 5 said the core holds up to 16 and
+  refuses one more.)
 - Prerequisites: send no more notifications than the queue holds while
   the handlers run, or merge edges.
 - If your device differs: later notifications of a burst are lost,
@@ -1099,18 +868,18 @@ items about code or tools that are not in this drop.
   shorter send wait with its own errno.
 - This driver: waits for the bulk OUT transfer for the whole response
   wait; a send that does not finish in that time fails with
-  `ETIMEDOUT`, and on a serial channel the wait doubles after it as
-  after no answer. Each request has its own bulk OUT transfer,
-  cancelled when its wait runs out, whatever the other channels send;
-  the time it spends queued on the endpoint behind other channels'
-  transfers counts against its wait.
+  `ETIMEDOUT`. Each request has its own bulk OUT transfer, cancelled
+  when its wait runs out, whatever the other channels send; the time
+  it spends queued on the endpoint behind other channels' transfers
+  counts against its wait. In drop 5, on a serial channel the wait
+  then doubled as after no answer; in this drop no serial wait
+  doubles.
 - Prerequisites: take a request off the bus within the response wait,
   or do not answer it either.
 - If your device differs: a device that takes requests slowly but
-  answers at once costs the whole wait per request; on a serial
-  channel the wait doubles up to 10 s until the port is opened again,
-  also when the time went on other channels' transfers queued ahead of
-  it on the endpoint (the characters are kept).
+  answers at once costs the whole wait per request, also when the
+  time went on other channels' transfers queued ahead of it on the
+  endpoint.
 - Closes when: a device is seen whose bulk OUT transfer does not
   finish within the response wait.
 
@@ -1120,31 +889,43 @@ items about code or tools that are not in this drop.
   (0x40) do not say how long the device waits before it answers with
   them.
 - Options: keep the serial wait on a timeout status; double it as
-  after no answer.
+  after no answer (in this drop, a missing answer does not double it
+  either).
 - This driver: a timeout status is an answer in time; the serial
   driver keeps its wait and sends the characters again 10 ms later.
 - Prerequisites: answer 0x02 or 0x40 only after the request's own time
   on the line ran out.
 - If your device differs: a device that answers 0x40 at once gets the
-  same characters every 10 ms plus the request's time, with "transmit
-  stalled" lines in the log.
+  same characters every 10 ms plus the request's time, with one
+  "transmit stalled" line in the log after 5 s. (Corrected in drop 6:
+  drop 5 said "transmit stalled" lines; one comes for each stall.)
 - Closes when: the time a device waits before 0x02 or 0x40 is known.
 
 ## AS-70: a timeout status on channel 0 during discovery means the device is still starting
 
 - Specification: OBMF-ICP 1.0.0 Table 4 gives status 0x02 but not when
   channel 0 sends it.
-- Options: run the discovery pass again until its deadline; fail the
-  bind at once.
+- Options: run the discovery pass again; fail the bind at once (the
+  reading now taken, not built in this drop).
 - This driver: discards a discovery pass that ends in a timeout
-  status, no answer or a malformed response, and runs it again after a
-  delay, until the discovery deadline (30 s).
+  status, a malformed response or a changed channel 0 header, and runs
+  it again after a settle wait, up to three passes in one run of
+  discovery; a failed pass runs again only if it ended within that
+  run's deadline (30 s), so its last pass starts at most about 31 s
+  after the run began, under normal scheduling, and a pass under way
+  runs on. The run once more after a late answer (below) has its own
+  three passes and 30 s. Changed
+  since drop 5: a read with no answer no longer starts another pass.
+  It holds channel 0; the bind waits one more response wait for the
+  late answer, runs discovery once more if it comes, and fails
+  otherwise.
 - Prerequisites: answer a channel 0 read with 0x02 only while starting
   up.
-- If your device differs: a device whose channel 0 always answers
-  0x02 keeps discovery running until its deadline; discovery then
-  fails and the interface is released.
-- Closes when: the use of 0x02 on channel 0 is known.
+- If your device differs: a device whose channel 0 answers 0x02 for
+  longer than three passes, or always, fails the bind after the third
+  pass, and the interface is released.
+- Closes when: this driver fails the bind on a failed channel 0 read,
+  or the use of 0x02 on channel 0 is known.
 
 ## AS-72: a request in flight at an unplug can time out before the disconnect
 
@@ -1154,13 +935,15 @@ items about code or tools that are not in this drop.
 - Options: return what happens first; turn a timeout followed by a
   disconnect into `ENODEV`, which would delay every timeout.
 - This driver: a request whose wait runs out before the disconnect
-  fails with `ETIMEDOUT`; the disconnect ends the other waiting
-  requests with `ENODEV`, and cancels a send in flight at once, which
-  then fails with `ENODEV` too.
+  fails with `ETIMEDOUT`; the disconnect ends the other requests in
+  progress, and cancels a send in flight at once. Changed since drop
+  5: such a request fails with `ESHUTDOWN` (I2C clients still see
+  `ENODEV`); a request made after the disconnect fails with `ENODEV`.
 - Prerequisites: none from the device. Callers do not read
   `ETIMEDOUT` as "the device is still there".
-- If your setup differs: a caller that retries after `ETIMEDOUT`
-  sends one more request, which fails with `ENODEV`.
+- If your setup differs: a caller that retries after `ETIMEDOUT` makes
+  one more request, which fails too: with `ESHUTDOWN` if the
+  disconnect ends it, with `ENODEV` if it comes after the disconnect.
 - Closes when: unplug runs show which errnos occur.
 
 ## AS-73: a device acknowledges a Generate Break, whether or not it can make one
@@ -1181,9 +964,9 @@ items about code or tools that are not in this drop.
   break is sent, and the channel's `status_errors` counts it (seen on
   the USB4715 board's LSTP UART, KI-35). A success shows only that the
   device took the request, not that a break reached the line.
-- Seen in this drop's runs: the development microcontroller board's
-  OBMF-ICP and LSTP firmware acknowledge it; the USB4715 board's LSTP
-  UART refuses it (KI-35).
+- Seen in drop 5's and drop 6's runs: the development microcontroller
+  board's OBMF-ICP and LSTP firmware acknowledge it; in drop 5's, the
+  USB4715 board's LSTP UART refuses it (KI-35).
 - Closes when: each device's break support is known.
 
 ## AS-74: an LSTP device does not send a lost arbitration on a serial channel
@@ -1210,20 +993,24 @@ items about code or tools that are not in this drop.
 - Options: (a) rely on it (chosen); (b) no release on native devices:
   the chip select waits for the next message's assert; (c) ask the
   authors first.
-- This driver: On every error but -ENODEV the controller sends the Write
-  with CS Control 0b01 and sizes 0 (`spi-obmf.c:obmf_spi_release`); a
-  failure is logged once per ratelimit window and the next message
-  asserts afresh.
+- This driver: On every error but -ENODEV and -ESHUTDOWN the controller
+  sends the Write with CS Control 0b01 and sizes 0 (`obmf_spi_release()`
+  in `spi-obmf.c`); a failure is logged at most ten times in five
+  seconds and the next message asserts afresh. In this drop, after a
+  response timeout the channel is held: the release waits up to its own
+  timeout for the late answer and goes out once that ends the hold; else
+  it fails with -EBUSY, is not sent, and is logged "chip select N not
+  released".
 - Prerequisites: A device takes an SPI Write with Write Data Size 0 and
   moves the chip select by the CS Control bits alone.
 - If your device differs: The release fails ("chip select N not
   released") or does nothing, and the chip select stays asserted until
   the next message asserts it again; a device on another chip select may
   see two selected.
-- Seen in this drop's runs: the development microcontroller board's
-  LSTP firmware answers this release with status 0x01 (KI-34).
-- Closes when: The firmware authors confirm a zero-length Write, or a run
-  shows the chip select released after an error.
+- Seen in drop 5's and drop 6's runs: the development microcontroller
+  board's LSTP firmware answers this release with status 0x01 (KI-34).
+- Closes when: The firmware authors confirm a zero-length Write, or a
+  run shows the chip select released after an error.
 
 ## AS-77: an OBMF-ICP SPI Write/Read is full duplex
 
@@ -1324,14 +1111,18 @@ items about code or tools that are not in this drop.
 - Specification: Neither specification bounds the device's time to
   answer a long SPI transfer.
 - Options: (a) the default wait and the clock / 20 cut (chosen); (b) a
-  wait scaled by the length (up to 10 s, longer than the SPI core waits at unbind); (c)
-  a smaller cut.
+  wait scaled by the length (up to 10 s, longer than the SPI core
+  waits at unbind); (c) a smaller cut.
 - This driver: Requests pass timeout 0 (the default); max_transfer_size
   includes clock / 20.
 - Prerequisites: A device answers an SPI request within 1000 ms when its
   wire time is at most 400 ms.
-- If your device differs: -ETIMEDOUT, then the release after the core's
-  hold; the message fails.
+- If your device differs: -ETIMEDOUT, and the message fails. In this
+  drop the channel is then held: the release waits up to its own timeout
+  for the late answer and goes out once that ends the hold; else it
+  fails with -EBUSY, is not sent, and is logged "chip select N not
+  released" (in drop 5 it went out after the hold of at most one
+  default timeout ended).
 - Closes when: A hardware run of long reads at the slowest clock, or a
   device timing statement.
 
@@ -1348,9 +1139,9 @@ items about code or tools that are not in this drop.
   no device-error line is logged.
 - Prerequisites: a device sends NOT_SUPP only for a command or option
   the channel never supports, and LSTP_ERROR for a bad parameter.
-- If your device differs: a device fault answered NOT_SUPP reaches the
-  user as `-EOPNOTSUPP`, the same as a host refusal, with no warning;
-  only the counter and the debug line show it.
+- If your device differs: a device fault answered NOT_SUPP fails the
+  request with `-EOPNOTSUPP`, the same as a host refusal, with no
+  device-error line; only the counter and the debug line show it.
 - Closes when: the firmware authors say when a device sends NOT_SUPP, or
   a run with the debug line shows which requests get it.
 
@@ -1369,6 +1160,91 @@ items about code or tools that are not in this drop.
 - Closes when: field use shows ten lines are enough, or a report needs
   the rest.
 
+## AS-93: the device sets a consumer memory device channel's sizes, and the host fits them
+
+- Specification: OBMF-ICP 1.0.0, Table 87 (p78-79), gives every size
+  field of a memory device channel access "r", read only (Table 63,
+  p61), so the device sets the sizes; on a consumer channel the memory
+  is the host's, and the specification does not say how the host states
+  the limits of its own store.
+- Options: the device declares the sizes and the host fits them
+  (chosen); the host writes `MEM_DEV_CFG` before APPLY_CONFIGURATION;
+  another answer.
+- This driver: the gadget function declares `DEVICE_SIZE`, `ERASE_SIZE`
+  and `MAX_READ_SIZE` of each memory device channel from configfs, from
+  the channel's directory `memdev.N`. The memory device host reads them
+  and never writes `MEM_DEV_CFG`; it registers its image as an MTD
+  device of `DEVICE_SIZE`, so a write past the end gets `ENOSPC`. It
+  serves an image only once every byte of the device was written since
+  the last commit: a shorter image is padded by the provisioning (with
+  0xFF, for example), and a writer's close commits an image cut at the
+  size.
+- Prerequisites: the device's size fits every image the host is to
+  serve.
+- If your device differs: a device that waits for the host to write the
+  sizes never comes online.
+- Closes when: the specification authors say how a host states the
+  limits of its own store. Sizes that stay device-declared confirm this
+  reading; a size the host states or writes changes the host, which then
+  writes it before APPLY_CONFIGURATION, and the gadget function, which
+  takes its size from it.
+
+## AS-94: on a consumer memory device channel the device reports write-protected and no media error, and the host reads neither
+
+- Specification: OBMF-ICP 1.0.0, Table 74 (p69), describes the medium's
+  write protection and media errors; on a consumer channel the medium is
+  the host's.
+- Options: the device reports write-protected and no media error, and
+  the host reads neither (chosen); the device relays a media state of
+  the host's.
+- This driver: the gadget function reports `WRITE_PROTECTED` 1 and
+  `MEDIA_ERROR` 0, and answers a `MEM_DEV_CONTROL` write with success
+  and no effect; the memory device host reads neither.
+- Prerequisites: none on another device.
+- If your device differs: nothing today; the host's store is RAM and has
+  no media errors.
+- Closes when: the specification authors say what a consumer device
+  reports, or a host store that can fail is to be served.
+
+## AS-95: a consumer memory device read needs no consistency while the host's image is rewritten
+
+- Specification: OBMF-ICP 1.0.0 has no generation or consistency field
+  for a memory device channel.
+- Options: no guarantee, the image written in place; whole images only,
+  staged and swapped with the channel off (chosen); a generation the
+  reader compares.
+- This driver: the memory device host's writes go to a staged copy; a
+  writer's close commits it only when every byte was written since the
+  last commit, and the commit copies the staged image. Where the host
+  switches the channel, that copy goes in with the channel off, after
+  every read of the old image was answered, so the memory device the
+  device reads is replaced: no answer, and no read of one such memory
+  device, mixes two images or sees an erase. A write or an erase after
+  the commit waits for the next commit. In a build for Errata 1 (3 Dec
+  2026), on a channel that reads RUNTIME_CONFIG_SUPPORTED 0 the device
+  switches the channel, and the copy goes in place while it reads
+  (KI-53): each answer still comes from one image, but a read that
+  takes several requests can get parts of two.
+- Prerequisites: none for consistency where the host switches the
+  channel; a read before an image is in place is answered 0x03
+  (AS-115). On a channel the device switches (KI-53), the device's
+  reader checks the checksums of what it reads. After a host answer
+  lost once the interface is live, a device that answers the
+  CHANNEL_RESET write before it resets can get the data of another
+  read of the same size (KI-58): there a reader trusts the bytes only
+  with firmware that resets before it answers that write, or after the
+  USB device was reset or replugged, the image committed again and the
+  bytes the device reads checked.
+- If your device differs: where the host switches the channel, a
+  reader that trusts the bytes it reads gets them from one image, but
+  for KI-58: after a lost answer, a device that answers the
+  CHANNEL_RESET write before it resets can get the data of the read
+  before. On a channel the device switches (KI-53), a read that takes
+  several requests can mix two images.
+- Closes when: the owner of the device's reader confirms that it
+  checks the checksums of what it reads, which matters only with a host
+  that rewrites the image in place.
+
 ## AS-98: a 5-byte LSTP SPI configuration (count and clock) is complete
 
 - Specification: LSTP 1.0 4.2.1 lists 13 bytes and does not say whether
@@ -1382,8 +1258,9 @@ items about code or tools that are not in this drop.
   and the clock in its first 5 bytes.
 - If your device differs: nothing is lost (the later fields are not
   used); under 5 bytes the SPI channel is dropped with a bind warning.
-- Closes when: the LSTP firmware authors say which fields a device always
-  sends, or a hardware run shows each SPI device's configuration length.
+- Closes when: the LSTP firmware authors say which fields a device
+  always sends, or a hardware run shows each SPI device's configuration
+  length.
 
 ## AS-99: an OBMF-ICP SPI Write's response may end after the echo
 
@@ -1401,6 +1278,56 @@ items about code or tools that are not in this drop.
 - Closes when: the OBMF-ICP authors say which form a write-only response
   takes, or a hardware run shows the device's form.
 
+## AS-100: a hardware USB device controller enumerates again after a `soft_connect` disconnect and connect
+
+- Specification: none; this is the Linux USB device controller core. Its
+  `soft_connect` connect starts the controller again without re-enabling
+  its async callbacks; the emulated controller (`dummy_hcd`) then never
+  enumerates. The gadget function has not been run on a hardware
+  controller.
+- Options: assume a hardware controller comes back, and test the
+  `soft_connect` step on hardware (chosen); avoid `soft_connect` and
+  come back only by an unbind and bind of the gadget.
+- This driver: the gadget function's online state follows the interface
+  (`set_alt` and `disable`), not the controller's state, so it is the
+  same either way: a disconnect removes the auxiliary device and its MTD
+  device, and they come back once the host enumerates the device again
+  and enables the channel. Our test on `dummy_hcd` brings the device
+  back through the root-hub port and a rewrite of the gadget's `UDC`;
+  `soft_connect` on is not run.
+- Prerequisites: the device's USB device controller driver does not
+  clear its async-callback state when the controller stops.
+- If your device differs: after `soft_connect` off and on, the host does
+  not see the device until the gadget is unbound and bound again.
+- Closes when: the `soft_connect` case passes on a hardware controller,
+  or its driver is read and found to clear the state.
+
+## AS-101: the device's kernel has configfs gadgets, the auxiliary bus and MTD, and its reader reads the gadget function's MTD device as root
+
+- Specification: none; these are what the device side of this driver
+  needs from the device's kernel and from the program that reads the
+  memory device.
+- Options: none to choose; they are stated here as prerequisites.
+- This driver: the gadget function needs `CONFIG_USB_CONFIGFS` and
+  `CONFIG_AUXILIARY_BUS`; its MTD driver `mtd_obmf` (`CONFIG_MTD_OBMF`)
+  needs `CONFIG_MTD` and registers the memory as a read-only MTD device
+  `/dev/mtdM` (mode 0600), the child of the auxiliary device
+  `usb_f_obmf.memdev.<I>`; the MTD core's nvmem view of it needs
+  `CONFIG_NVMEM` only.
+- Prerequisites: the device's kernel enables `CONFIG_USB_CONFIGFS`,
+  `CONFIG_AUXILIARY_BUS` and `CONFIG_MTD`, and loads `mtd_obmf`; the
+  reader reads the MTD device as root through one open checked to be
+  the device found under its parent each time, not by its path or
+  nvmem view again (AS-120).
+- If your device differs: without these options the function or its MTD
+  driver does not build or load, and no MTD device appears; a reader
+  without root gets `EACCES`; a reader that opens an MTD device by
+  number or name, or opens the path again after finding it, may open
+  another one.
+- Closes when: the integrator confirms that its device image meets these
+  prerequisites, or a run on the device reads the memory through its
+  reader.
+
 ## AS-102: a device whose firmware has stopped NAKs bulk OUT, so host sends time out
 
 - Specification: OBMF-ICP over USB 1.0 names a NAK only for bulk IN
@@ -1413,9 +1340,12 @@ items about code or tools that are not in this drop.
   for it at most the request's timeout and then cancels it, whatever
   the other channels send; so every option is bounded the same way.
 - Prerequisites: none.
-- If your device differs: a stuck device shows response timeouts
-  ("no response") instead of send timeouts, or `EPIPE` or `EIO` at
-  once; nothing else changes.
+- If your device differs: a stuck device that keeps taking data shows
+  a response timeout ("no response") instead of send timeouts, and its
+  channel is then held: later requests on it fail with `EBUSY`, not
+  sent, until the late response comes or a disconnect, an unbind or a
+  transport failure ends the hold (AS-123, KI-1). One that stalls or
+  does not answer the transfer gives `EPIPE` or `EIO` at once.
 - Closes when: a run with the firmware halted shows which, or the
   device controller's documentation says it.
 
@@ -1423,65 +1353,57 @@ items about code or tools that are not in this drop.
 
 - Specification: none; this is host behaviour. With a device that does
   not answer, an SPI unbind waits for the message in flight and one
-  request that releases its chip select, each up to a hold, a wait and
-  the cancel of its transfer: about 4 s plus twice the cancel time,
-  against the SPI core's wait for its queue of at least 5 s.
+  request that releases its chip select, against the SPI core's wait for
+  its queue of at least 5 s. From this drop on, no timer ends the hold
+  after a response timeout: the message in flight ends after its wait
+  (plus the cancel time if its send timed out), and the release is
+  refused after its own wait without being sent, or, after a send
+  timeout, is sent and ends after its wait plus the cancel time. That is
+  at most about 2 s plus twice the cancel time; a device whose late
+  responses come just inside each wait makes it about 4 s plus twice the
+  cancel time. In drop 5 each was a hold, a wait and the cancel of its
+  transfer: about 4 s plus twice the cancel time.
 - Options: rely on a cancel within about 0.5 s; skip the release for a
   removed client, which would halve the bound.
-- This driver: sends one release after the request in flight fails,
-  also when its client is gone; every later message of a removed
-  client fails at once with `ESHUTDOWN`.
-- Prerequisites: none from the device; the host's USB controller
-  cancels a bulk OUT transfer, and a small buffer is allocated, within
-  about 0.5 s each.
+- This driver: tries one release after the request in flight fails, also
+  when its client is gone; after a response timeout the release waits
+  for the late response and, if none comes within its wait, fails busy
+  without being sent; every later message of a removed client fails at
+  once with `ESHUTDOWN`.
+- Prerequisites: none from the device; the host's USB controller cancels
+  a bulk OUT transfer, and a small buffer is allocated, within about 0.5
+  s each.
 - If your setup differs: on a host that is much slower, the SPI core
   gives up waiting for its queue ("problem destroying queue") while a
-  message is still running; that message can then use memory the
-  unbind has freed and crash the host (the use after free this drop
-  fixed, KI-31 in `CHANGELOG.md`).
-- Closes when: the cancel time is measured on the target hosts.
+  message is still running; that message can then use memory the unbind
+  has freed and crash the host (the use after free drop 5 fixed, KI-31
+  in `CHANGELOG.md`).
+- Closes when: the cancel time is measured on the target hosts, or an
+  SPI unbind with a silent device runs under KASAN on a device.
 
 ## AS-104: a GPIO Set Values message with an invalid entry changes no line and returns one status
 
 - Specification: a Set Values response has one status for the whole
-  message (OBMF-ICP 1.0.0 Table 19, p33; Table 3, p26); neither
-  OBMF-ICP 1.0.0, 5.4 (p30), nor LSTP 1.0, 4.3.2 (p19), says whether a
-  message with one invalid entry changes the other lines, or which
-  status the device returns.
-- Options: all or none per message; the valid entries applied (the
-  host would then have to read the lines back).
-- This driver: never sends an invalid entry itself; after a refused
-  Set it keeps the values set before for that message's lines and
-  reads nothing back (AS-34); a Set of more lines than one message
-  holds goes out as several messages.
+  message (OBMF-ICP 1.0.0 Table 19, p33; Table 3, p26); neither OBMF-ICP
+  1.0.0, 5.4 (p30), nor LSTP 1.0, 4.3.2 (p19), says whether a message
+  with one invalid entry changes the other lines, or which status the
+  device returns. OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026), Issue 2, adds
+  status 0x43, "The operation failed for at least one of the requested
+  GPIOs.", and is still silent on the other lines.
+- Options: all or none per message; the valid entries applied (the host
+  would then have to read the lines back).
+- This driver: never sends an invalid entry itself; after a refused Set
+  it keeps the values set before for that message's lines and reads
+  nothing back (AS-34); a Set of more lines than one message holds goes
+  out as several messages.
 - Prerequisites: on a Set with any invalid entry, change no line, and
   answer 0x40 for an unknown index, 0x42 for a write to an input, 0x01
   for reserved data or a bad payload, the first failing entry in the
   message deciding.
 - If your device differs: lines it did change read back their old
   values, without an error, until they are set again.
-- Closes when: the specification or the device's documentation says
-  it.
-
-## AS-105: a device answers a second request on a busy channel with busy (0x03) and never sends the first one's late response after it
-
-- Specification: one outstanding request per channel (OBMF-ICP 1.0.0
-  Table 1 #15, p12; OBMF-ICP over USB 1.0, 6, p14), with no status for
-  a second one and no tag that matches a response to its request
-  (Table 3, p26).
-- Options: busy (0x03), not run, counted per channel; 0x01; queue it
-  or run it.
-- This driver: sends a channel's next request only after the one
-  before has been answered, or has timed out and a hold of up to 1 s
-  has passed; drops a response that comes with no request waiting;
-  gives the caller `EBUSY` for 0x03.
-- Prerequisites: answer within the host's timeout (0x02 if needed);
-  answer a second request 0x03 at once, without running it; send the
-  first one's late response before that or not at all.
-- If your device differs: 0x01 gives `EIO` and a "device error"
-  warning; a late response sent after the busy answer can answer the
-  host's next request (KI-1).
-- Closes when: the specification says it.
+- Closes when: the specification authors answer the question put to
+  them, or the device's documentation says it.
 
 ## AS-106: an LSTP SPI WRITE answer may carry data; it is ignored
 
@@ -1503,3 +1425,854 @@ items about code or tools that are not in this drop.
   host reports success for a write the device did not finish.
 - Closes when: the firmware or specification authors say what the data
   is.
+
+## AS-107: writing CHANNEL_CONTROL as one byte may clear a pending lock selection
+
+- Specification: OBMF-ICP 1.0.0, Table 65 (p64-65), makes
+  MANUF_CONFIG_LOCK_REQUEST "rw" and "Write-1, self-clearing"; it does
+  not say whether a CHANNEL_CONTROL write must preserve it. Not stated
+  clearly in the specification. Under OBMF-ICP 1.0.0 Errata 1 (3 Dec
+  2026) the lock selection and bit 5, RUNTIME_CONFIG_DISABLE, read back
+  until consumed, so the point holds for a build for the 1.0.0 layout
+  only (KI-55).
+- Options: one write of CHANNEL_ENABLE or 0, the other bits 0; read,
+  then write back with only CHANNEL_ENABLE changed (two requests; a
+  write-1 bit read as 1 would be requested again).
+- This driver: in a build for the 1.0.0 layout (the default), switches a
+  channel the device consumes on and off with one channel 0 write each,
+  CHANNEL_ENABLE or 0 with the other bits 0, and resets a memory device
+  channel with one write too: CHANNEL_RESET, with CHANNEL_ENABLE while
+  the host has the channel on, the other bits 0. A build for Errata 1 (3
+  Dec 2026) switches only after reading CHANNEL_STATUS and
+  CHANNEL_CONTROL, writing nothing while another party's bit reads 1;
+  its channel reset reads CHANNEL_STATUS only and writes CHANNEL_RESET
+  alone, which clears a lock selection by the specification's own rule
+  (Errata 1, Issue 7, Table 65: "self-clearing after global commit or
+  reset"). So that build does not rest on this reading.
+- Prerequisites: in a build for the 1.0.0 layout, no manufacturing lock
+  flow runs on that channel while the host switches it on or off or
+  resets it.
+- If your device differs: a channel a tool selected for locking is not
+  locked at the next commit.
+- Closes when: the specification authors say whether the bit must be
+  preserved.
+
+## AS-110: a consumed channel stays enabled across a reset the USB core does not see
+
+- Specification: OBMF-ICP 1.0.0, 5.15 (p60), says an OBMF or interface
+  reset discards the runtime overrides, but not whether the enable the
+  host writes on a consumed channel is one of them, nor how the host
+  learns of a reset that does not re-enumerate the USB device.
+- Options: the enable survives such a reset; the host detects the reset
+  and switches the channel on again.
+- This driver: at bind the host switches a consumed channel off when the
+  device may have it on, and off again at unbind; the memory device host
+  switches it on at its first whole-image commit, and off and on again
+  around each new image. A USB reset, a resume with a reset or a
+  re-enumeration unbinds and binds the driver again, and the new binding
+  switches the channel on at the next commit. Nothing follows a reset
+  inside the device. In a build for Errata 1 (3 Dec 2026), a channel
+  reset by the memory device host writes CHANNEL_RESET alone and, once
+  an image is committed, is followed by a switch-on (CHANNEL_ENABLE with
+  APPLY_CONFIGURATION), whatever the reset reloaded, so that build does
+  not rest on this reading for its own resets. In a build for the 1.0.0
+  layout, a channel reset by the memory device host writes
+  CHANNEL_ENABLE with CHANNEL_RESET while it has the channel on, so the
+  channel stays on; only a reset that wrote it off is followed by a
+  switch-on. In a build for Errata 1 (3 Dec 2026) the host makes all
+  these switches only on a channel that reads RUNTIME_CONFIG_SUPPORTED
+  1; the device switches one that reads 0 (KI-53).
+- Prerequisites: a device keeps CHANNEL_ENABLE of a consumed channel
+  the host switches across any reset that does not re-enumerate the USB
+  device, or resets only with a USB reset or a disconnect.
+- If your device differs: after such a reset it sees the channel off
+  while the host's driver is bound, until the interface is bound again
+  and an image is committed, a new image is committed, or a channel
+  reset by the host switches it on again; the host logs nothing. On a
+  channel the device switches (KI-53) neither a new image nor a new
+  binding switches it on, and a channel reset by the host does so only
+  once the device confirms it and the channel reads
+  RUNTIME_CONFIG_SUPPORTED 1 again: until then the device has to, and a
+  channel it has off at a new bind is not served.
+- Closes when: the specification authors say whether the enable survives
+  such a reset, or a device, or this driver's gadget function, is seen
+  to keep or drop it.
+
+## AS-111: the gadget function's channel 0 answers requests the specification leaves open
+
+- Specification: OBMF-ICP 1.0.0, 5.3 and 5.15, make Short Read and Short
+  Write on channel 0 mandatory, but do not say what a device answers to
+  a read outside its register space or longer than its limit, to a Long
+  Read or Write it does not offer, or to a write that spans read-only
+  registers; nor what HEALTH_STATUS reads while a consumed channel waits
+  for the host's enable, or when CHANNEL_RESET_DONE clears.
+- Options: as below (chosen); stricter answers: 0x01 to any write of a
+  read-only register, HEALTH_STATUS 2 while disabled, CHANNEL_RESET_DONE
+  cleared once read (the gadget function takes this last one).
+- This driver (the gadget function, in a build for the 1.0.0 layout):
+  every channel 0 answer, refusals included, starts with the 2-byte MMIO
+  head (the request's transaction, then 0; {0,0} for an empty request).
+  It answers 0x01 to a Short Read of 0 bytes or past its register space
+  (channel 0's header and one header per channel, up to 16), and to Long
+  Read, Long Write and the reserved transactions; 0x06 to a Short Read
+  longer than its largest message, set by its largest channel, less the
+  4-byte header and the 2-byte head. A Short Write with data inside its
+  register space succeeds (one with no data byte or past the space gets
+  0x01, AS-139): it applies CHANNEL_CONTROL and stages CHANNEL_NAME and
+  CONFIGURATION_DATA until APPLY_CONFIGURATION, a read showing the
+  configuration in force; an apply of the bytes in force is taken and
+  any other refused (CONFIGURATION_VALID 0, HEALTH_STATUS 3, the error
+  indicator), the channel serving on with its configfs values (AS-124).
+  CHANNEL_CONTROL reads back CHANNEL_ENABLE only; CHANNEL_STATUS reads
+  HEALTH_STATUS 1 and CONFIGURATION_VALID whether the channel is enabled
+  or not; CHANNEL_RESET_DONE clears when a Short Read covers
+  CHANNEL_STATUS. A build for Errata 1 (3 Dec 2026) differs here:
+  CHANNEL_STATUS also reports RUNTIME_CONFIG_SUPPORTED 1 and
+  CHANNEL_ENABLED, which the CHANNEL_ENABLE of the last apply taken sets
+  and a channel reset clears; a CHANNEL_ENABLE written alone reads back
+  until the next apply or reset, which clears it, and switches nothing;
+  RUNTIME_CONFIG_DISABLE and MANUF_CONFIG_LOCK_REQUEST have no effect
+  and read 0, as the gadget function has no configuration lock.
+- Prerequisites: a host reads channel 0 within the space it describes,
+  at most 64 bytes at a time, writes only CHANNEL_CONTROL and
+  CHANNEL_SPECIFIC_CONTROL, and does not read HEALTH_STATUS as the
+  enable state (this driver's host does all three).
+- If your host differs: it gets a status instead of data and may refuse
+  the device, or misreads the channel state; a host that reads
+  CHANNEL_RESET_DONE twice to see it set sees it once only. This
+  driver's host is not affected.
+- Closes when: the specification authors state the answers, or another
+  host is seen to read the gadget function without these cases.
+
+## AS-115: a host may enable a consumed channel before it has the content, and answers 0x03 until then
+
+- Specification: OBMF-ICP 1.0.0, 4.3 (p22), has the host enable a
+  consumed channel to tell the device it "can start using" it, with a
+  boot image as the example; whether the content must exist by then, and
+  what the device does with 0x03 "Channel not ready / busy" (Table 4,
+  p26), is not stated.
+- Options: enable when the driver serves the channel, and answer 0x03
+  until the content exists; enable only once the content exists
+  (chosen); a status or field the specification authors add.
+- This driver: at bind the host switches a consumed channel off when the
+  device may have it on, never on. The memory device host switches it on
+  at the first commit of a whole image (a writer's close with every byte
+  written since the last commit), and off and on again around each new
+  image; a switch the device does not take is tried 5 times, 200 ms
+  apart, and then reported, and a channel with no image 300 s after bind
+  is reported. In a build for Errata 1 (3 Dec 2026) the host makes these
+  switches only on a channel that reads RUNTIME_CONFIG_SUPPORTED 1; the
+  device switches one that reads 0 (KI-53). A read before an image is in
+  place is answered 0x03. On a channel the host switches it comes from a
+  device that reads a channel it was not given, or from one that still
+  has the channel on from before the memory device driver bound, when
+  the switch-off at that bind is put off (KI-52) or fails (KI-45). The
+  gadget function comes online on the enable and fails a read answered
+  0x03 with `EBUSY`, without retrying.
+- Prerequisites: with this driver's host, none on a channel the host
+  switches, which it enables only with its content, except one still on
+  from before the memory device driver bound whose switch-off at that
+  bind is put off (KI-52) or fails (KI-45): its reads are answered 0x03
+  until an image is in place, and the device needs the same as with a
+  host that enables earlier. In a build for Errata 1 (3 Dec 2026), a
+  channel that reads RUNTIME_CONFIG_SUPPORTED 0 is switched by the
+  device (KI-53) and may be on before the first commit, when a read is
+  answered 0x03; there the device needs the same as with a host that
+  enables earlier. A consumer device served by a host that enables
+  earlier does not take the enable as "content ready": it retries a
+  request answered 0x03 later, and bounds its own retries.
+- If your device differs: a consumer that reads the enable as "ready"
+  reads at once and, from a host that enables before the content, gets
+  0x03 and may fail its boot or give up the channel.
+- Closes when: the specification authors say whether the content must
+  exist at the enable, and what a device does with 0x03.
+
+## AS-116: no device this driver serves needs OBMF-ICP messages above 4100 bytes
+
+- Specification: OBMF-ICP allows messages of up to 64 kB (OBMF-ICP
+  1.0.0, Table 1 #25, p13) and transfer sizes of up to 65535 bytes
+  (OBMF-ICP over USB 1.0, 5.2, p11); this driver limits each channel to
+  4100 bytes to bound the memory a device can make it allocate. On USB a
+  host cannot refuse an IN message larger than its receive buffer (the
+  transfer fails before its header is seen), so the receive buffer keeps
+  the declared read size and the refusal is per channel.
+- Options: a fixed limit of 4100 bytes on each channel, the receive
+  buffer at the declared size (chosen); a module parameter; no limit;
+  the receive buffer cut too (a longer message overflows it and is not
+  answered); a receive buffer that continues a long message across
+  buffers (later).
+- This driver: cuts every channel's limits to 4096 bytes of payload,
+  4100 with the header; answers a device request above its channel's
+  limit with 0x06 (0x41 on a memory device) and logs it; keeps each bulk
+  IN buffer at the declared read size; cuts its own write transfers to
+  4100 bytes; names the declared sizes and the limit in one notice line.
+  LSTP keeps its packet size. The memory device host refuses a read
+  above 4096 bytes with 0x41.
+- Prerequisites: none beyond the device's own declaration.
+- If your device differs: its device requests above 4100 bytes are
+  refused with 0x06 or 0x41 and logged, not lost silently; a memory
+  device consumer that reads more than 4096 bytes at a time gets 0x41.
+- Closes when: you tell us your device's largest message, or a device
+  that needs more is found.
+
+## AS-118: this driver's MTD devices sit beside a BMC's own flash MTD devices without disturbing its flash tools
+
+- Specification: none; this is how this driver's MTD devices share a
+  system with the MTD devices of its firmware flash.
+- Options: the MTD core's names and numbers, readers finding ours under
+  the parent device (chosen); a fixed prefix or a device tree label.
+- This driver: on both sides, the memory device host and the gadget
+  function's MTD driver, an MTD device takes its channel's name (for
+  example `fru`); the parent's name (`obmf.memdev_host.<N>` on the host,
+  `usb_f_obmf.memdev.<I>` on the device) only for a channel with no
+  name, or on the host one the driver discards (not valid UTF-8, or
+  holding a character below U+0020 or U+007F). On the device a channel's
+  `channel_name` is by default its configfs directory's name,
+  `memdev.<N>`, so only an empty one gives the parent's name. The MTD
+  core gives a device without a device tree alias `mtd<n>` the lowest
+  number free. With `CONFIG_MTD_PARTITIONED_MASTER=y` an MTD device
+  held open across a removal keeps its name until closed, so two can
+  share it.
+- Prerequisites: channel names that neither equal nor contain the names
+  of the BMC's own flash MTD devices; the BMC's flash tools find their
+  own MTD devices by name or device tree label, not by number or by
+  walking every `/dev/mtd*`; this driver's modules load after the flash
+  driver. The build commands of `README.md` leave the memory device
+  modules out (`OBMF_MEMDEV_HOST=n OBMF_GADGET_MTD=n`; in a kernel tree
+  `CONFIG_USB_OBMF_MEMDEV_HOST` and `CONFIG_MTD_OBMF` unset; a plain
+  `make` builds them where the kernel has MTD, and so do its profile
+  examples marked bench only, `OBMF_PROFILE=memdev-host` and
+  `OBMF_PROFILE=gadget`), and an upgrade, made before either side is
+  connected, deletes the copies an earlier build installed under one
+  named release and module root, the root given to the install as
+  `INSTALL_MOD_PATH`, before the new ones are installed (an install of
+  the same form goes to the same paths; old copies are looked for under
+  the whole module directory, compressed ones too, through links, and a
+  failed search stops the upgrade), runs `depmod` for that release and
+  root after the install, rebuilds that release's initramfs, and checks
+  each side's running kernel, after a checked reboot into a replaced
+  kernel or image of a running release, for neither driver registered on
+  the auxiliary bus, a check that fails or cannot be made holding the
+  connection, booting an image without one that stays: a driver still
+  loaded or built in binds a new channel with no load. They are built
+  only for a bench BMC, and a bench USB device, whose boot command line,
+  module options and aliases, initramfs, mounts and crash-log or UBI
+  configuration the integrator controls and has checked. There no
+  storage consumer selects one of this driver's MTD devices: by name
+  (each name they take, the channel's or the parent's above, as the
+  device actually sends it, again after the device is reconfigured or
+  replaced: an mtd-id of `mtdparts=` or `cmdlinepart.mtdparts=`, the
+  text given to `mtdoops.mtddev=` or `pstore_blk.blkdev=` (a number
+  given to these is also compared as a name, first: a channel named `3`
+  is taken by `mtdoops.mtddev=3`), the board's flash MTD names, the
+  names its scripts search `/proc/mtd` for); by number (the MTD core
+  gives a new device the lowest number free, and `mtdoops` keeps the
+  number of a device it found by name after that device is removed); by
+  block or character device number or path (with `pstore_blk` built in
+  and `pstore_blk.best_effort=Y`, `pstore_blk.blkdev=31:3` or `1f03` is
+  `/dev/mtdblock3`; a module passes the text on as a path; `ubi.mtd=`
+  takes `/dev/mtd<n>`); through an option given under a module alias; or
+  by a mount or `block2mtd`. A match is a selection: the consumer takes
+  this driver's MTD device, and its attach, its writes or its log may
+  then fail. A consumer that starts later takes this driver's MTD device
+  when it starts (`pstore_blk` best effort at its init; `ubi.mtd=` when
+  UBI attaches: at its module's load, or at late init when built in;
+  `block2mtd` at its init or a later parameter write). The pstore MTD
+  back end (`mtdpstore`) keeps the number of a device it matched by name
+  or number while it had none attached and then cannot use (smaller than
+  twice its `kmsg_size`, 128 KiB at the default, or of an erase or write
+  size it cannot take), and that device's removal then crashes the
+  kernel: wherever that back end can run, also with no log device
+  attached, keep this driver's names, and its numbers in any form it
+  reads as a number, out of the effective `pstore_blk.blkdev=` before
+  its MTD device can register. The checks in `TESTING.md`, "Memory
+  device host", help there; they do not cover every way a kernel selects
+  a storage device, so passing them does not clear a board. A
+  `blacklist` line in a `.conf` file of `/etc/modprobe.d/` is an
+  optional extra control, not a fallback: it stops a load by the
+  device's alias, not one as another module's dependency, from an
+  initramfs built without it or by hand, nor a driver built into the
+  kernel (`=y`).
+- If your setup differs: a tool that walks every MTD device reads or
+  writes ours; one that opens a fixed number may open ours. A channel
+  whose name matches an mtd-id of `mtdparts=` or the text given to
+  `mtdoops.mtddev=` or `pstore_blk.blkdev=`, or whose MTD device takes
+  a number one of these selects (a number given to it, or one
+  `mtdoops` kept from a device it found by name), is partitioned as its
+  MTD device registers, or the kernel's oops log or pstore records are
+  directed to it as it is added, before udev or a flash tool sees it,
+  or when `mtdoops` or the pstore MTD backend loads later; on the host
+  its oops or pstore records go to the image being staged and reach
+  the device only if a later commit takes them. A match the pstore MTD
+  back end then cannot use crashes the kernel at this driver's MTD
+  device's removal where that back end had no device attached; where
+  it had the board's device attached, a name match moves the match to
+  this driver's device, and its removal detaches pstore from the
+  board's device. On the device the MTD
+  device is read only, so no oops or pstore record is
+  written to it (the device's own records are lost), but a matched
+  mtd-id of `mtdparts=` still partitions it. With
+  `CONFIG_MTD_PARTITIONED_MASTER` unset, a matched mtd-id of
+  `mtdparts=` registers only the partitions, never the whole device,
+  so a reader that looks for the channel name finds none.
+- Closes when: each integrator confirms its BMC's flash tools, or a run
+  on each BMC image shows them unaffected.
+
+## AS-119: the memory device host's MTD device writes bytes as given, not with flash's clear-bits-only semantics
+
+- Specification: none; NOR flash only clears bits until erased, and the
+  host's image is RAM.
+- Options: bytes as given, as on a RAM MTD device (chosen); emulate
+  NOR's clear-bits-only writes.
+- This driver: a write replaces the bytes of the staged image, which the
+  device is served only once a writer's close commits a write of every
+  byte since the last commit; an erase sets whole blocks to 0xFF; the
+  MTD device is of type RAM (`MTD_RAM`), its flags `MTD_CAP_RAM`, which
+  add `MTD_NO_ERASE` to the flags of NOR flash: no erase is needed, and
+  a write replaces the bytes. `MTD_BIT_WRITEABLE` alone does not tell
+  the two apart: NOR flash sets it too.
+- Prerequisites: the provisioning writes whole images only through a
+  checked writer: a checked read open of the MTD device found under its
+  parent, then a write open made from it and checked again before a byte
+  goes (AS-120; `TESTING.md`, "Memory device host"), not with a tool
+  given the path such as `dd` or `flashcp`.
+- If your setup differs: a tool that expects clear-bits-only writes
+  leaves the bytes it wrote, with no error; a partial write commits
+  nothing, so the device keeps the image it is served, and a whole-image
+  write is served as written.
+- Closes when: the integrator names its provisioning tool, and it writes
+  whole images.
+
+## AS-120: readers find this driver's MTD devices under their parent device, not by number or name
+
+- Specification: none; MTD device numbers are reused at once, and with
+  `CONFIG_MTD_PARTITIONED_MASTER=y` an MTD device held open keeps its
+  number and name until closed.
+- Options: find it under its parent each time (chosen); a udev symlink
+  on the name; by number.
+- This driver: on the device, the MTD device is the `mtd/mtdN` child of
+  the auxiliary device `usb_f_obmf.memdev.<I>`, added each time the
+  channel comes online; `<I>` is the lowest free id, not the channel
+  number, so match the channel by the auxiliary device's `name` or
+  `channel`; a new image switches the channel off and on, so it is a new
+  device each time. On the host, it is the child of
+  `obmf.memdev_host.<N>`, added at each bind. Each MTD device is named
+  after its channel (for example `fru`).
+- Prerequisites: the reader and the provisioning find the MTD device
+  under its parent each time (the host's by its USB interface and
+  channel number, the device's by its gadget and channel number, from
+  exactly one match), and again after each connect, bind or channel
+  switch (a directory found before one can be another channel's, and the
+  checks cover the directory given, not the channel), and use it only
+  through checked opens: they note the directory (named `mtd` and
+  digits) and its inode number, open the device for reading and, to
+  write, again for writing through `/proc/self/fd/N`; after each open,
+  before a byte moves, that open file is a character device with the
+  device number in the directory's `dev` file and the directory still
+  has the inode number noted (`TESTING.md`, "Memory device host"); they
+  then use that open file only, not the path again nor the nvmem view
+  `/sys/bus/nvmem/devices/mtdN/nvmem` (both named by a number another
+  MTD device can take once this one goes), close it on `ENODEV` and find
+  it again. One writer at a time, with or without
+  `CONFIG_MTD_PARTITIONED_MASTER`: the record of the bytes written is
+  the device's, and a writer's close syncs the whole device, so two
+  writers can mix their images and either close commits a full stage.
+  Without `CONFIG_MTD_PARTITIONED_MASTER` a write open that reached a
+  device which took the number between the opens is refused, but its
+  close still syncs that device, which with no other writer commits
+  nothing; a registration change is what can put another device on the
+  number, so no MTD device may be added or removed on that side from
+  the pick to the end of the write; with 32-bit inode numbers the inode
+  number can come back after a wrap, so the check holds for a bench
+  procedure, not as a lasting identity.
+- If your setup differs: a reader by number or name, or one that finds
+  it under its parent and then opens its path or nvmem view again, may
+  open another MTD device, or a held one that reads `ENODEV`.
+- Closes when: the integrators confirm their readers, or a run on each
+  side across a reconnect.
+
+## AS-121: a kernel caller's erase of the gadget function's MTD device gets `-ENOTSUPP`
+
+- Specification: none; the MTD core checks for an erase operation before
+  it checks for a writeable device.
+- Options: no erase operation, so `-ENOTSUPP` (chosen); an erase that
+  returns `-EROFS`.
+- This driver: the gadget function's MTD device is read only, with no
+  erase operation; user space is refused at an open for writing
+  (`EACCES`), and an erase ioctl on a read-only open (`EPERM`), before
+  it reaches the MTD device.
+- Prerequisites: no kernel user on the device erases it, or it takes any
+  error as a refusal.
+- If your setup differs: a kernel user that tests for `-EROFS` alone
+  sees error 524.
+- Closes when: a write path is planned, or the device's image has no
+  in-kernel user of this MTD device.
+
+## AS-122: no in-kernel user holds the MTD core's nvmem view of this driver's MTD devices
+
+- Specification: none; the MTD core adds a read-only nvmem view to every
+  MTD device, and a held view outlives the MTD device.
+- Options: no device tree node, cells or layout, so no consumer finds
+  the view (chosen); keep the state until the view is gone.
+- This driver: sets no device tree node on its MTD devices, and frees
+  their state at the last MTD reference.
+- Prerequisites: no kernel driver, device tree or nvmem layout on the
+  device or the host binds a consumer to these MTD devices.
+- If your setup differs: a read through a held view after removal
+  touches freed memory.
+- Closes when: the device's and the host's platforms are read and have
+  no such consumer.
+
+## AS-123: an owed answer comes, or a failing state edge drops it on both sides
+
+- Specification: answers carry no tag (OBMF-ICP 1.0.0, Table 62,
+  p58), one request is outstanding per channel (Table 1 #15, p12), and
+  CHANNEL_RESET has no stated effect on an owed answer (Table 65, p64).
+  OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026), Issue 7, states that a channel
+  reset "is expected to drop all pending requests and responses" (for
+  a 1.0.0 device, AS-140). It states no effect on a pending request of
+  an apply that disables a channel.
+- Options: hold the channel until the answer or a state edge (chosen);
+  a timed hold; a reset that drops owed answers.
+- This driver: a timeout fails the caller and leaves the request
+  outstanding; a new request on the channel waits up to its own timeout,
+  then fails with `EBUSY`, counted and not sent. The late answer, a
+  disconnect, the interface disabled or reset, or an unbind ends the
+  hold; an unbind or a disable ends it on the host only, the device is
+  not told (KI-47). Taking the channel offline does not end it. The host
+  counts a late answer and keeps it for the request that timed out alone
+  (AS-54). From this drop on, no timer ends the hold: drop 5 held a
+  channel for at most 1 s after a timeout. The gadget function holds a
+  channel the same way, and drops and counts a late answer. A host's
+  CHANNEL_RESET ends a hold on the gadget. In a build for the 1.0.0
+  layout the gadget's reader then sends a read the reset dropped again,
+  as a new request, up to 5 times; in a build for Errata 1 (3 Dec 2026)
+  the reset disables the channel and the read fails. A read already at
+  the gadget's USB device controller still reaches the host, which drops
+  the channel's device requests until its reset write is answered. The
+  gadget keeps an owed request across an apply that disables the
+  channel: of the host's channel control writes only a reset ends it;
+  the late answer and an interface reset end it too. The host built for
+  Errata 1 (3 Dec 2026) resets a memory device channel after a lost
+  answer whatever the channel's enable, so it never takes an apply as
+  the end of a hold; an answer lost while the host binds schedules no
+  reset (KI-60).
+- Prerequisites: a peer answers every request it has read exactly
+  once, or gives it up only with a state edge both sides see: a
+  disconnect or replug, a USB reset, or for a data channel a
+  CHANNEL_RESET. A device that takes a host's CHANNEL_RESET drops the
+  channel's pending requests, and sends none of them, before it answers
+  the CHANNEL_RESET write: the host treats every request of the channel
+  after that answer as new. The specification does not order the
+  answer and the reset.
+- If your device differs: the channel stays held, its requests failing
+  with `EBUSY`, until a state edge; after a response timeout, no wrong
+  data within one binding, but for the reset order below (a request
+  whose bulk OUT transfer fails after the USB core accepted it, with a
+  transfer error, a short transfer or a stall, or does not finish
+  within its wait, leaves the channel unheld, so a late answer to it
+  can answer the next request within the same binding: KI-48, KI-1);
+  across a rebind a late answer can answer a request of the next
+  binding (KI-47). A device that answers
+  the CHANNEL_RESET write before it drops the channel's old requests
+  can, after a host answer that was lost although the device received
+  it, have a read from before the reset answered after it; each later
+  read of the same size then gets the data of the read before it,
+  within one binding (KI-58).
+- Closes when: the specification authors settle the rest of the
+  CHANNEL_RESET path; Errata 1 (3 Dec 2026) settles the drop of pending
+  requests and responses at a reset.
+
+## AS-124: run-time configuration writes wait for APPLY_CONFIGURATION, and an apply reports whether it took
+
+- Specification: OBMF-ICP 1.0.0, 5.15 (p60), buffers run-time writes
+  until APPLY_CONFIGURATION and reports the apply in
+  CONFIGURATION_VALID and HEALTH_STATUS, but does not say what a read
+  returns before the apply, whether CHANNEL_NAME is applied, what state
+  a refused apply leaves, what CONFIGURATION_VALID 0 then describes, or
+  the order of the bytes of one write. OBMF-ICP 1.0.0 Errata 1 (3 Dec
+  2026) says that a read "returns the currently applied configuration,
+  not buffered values that have not been applied yet", and that
+  CONFIGURATION_VALID alone reports the apply; whether CHANNEL_NAME is
+  applied, the state a refused apply leaves and the byte order stay
+  open.
+- Options: writes buffered, reads showing the configuration in force,
+  every apply reported, the channel serving on after a refusal
+  (chosen); a read returns the buffered bytes; a refused apply stops
+  the channel; CHANNEL_NAME outside the apply.
+- This driver: the gadget function, in both builds, buffers CHANNEL_NAME
+  and CONFIGURATION_DATA writes until APPLY_CONFIGURATION, a read still
+  showing the configuration in force. It takes an apply with nothing
+  written or with what is in force, and refuses any other:
+  CONFIGURATION_VALID 0, HEALTH_STATUS 3, CHANNEL_ERROR_INDICATOR set,
+  counted (`apply_rejected`) and logged
+  (`obmf: channel <n>: configuration change refused`), the channel
+  serving on; the written bytes are dropped either way. A refused apply
+  clears RUNTIME_CONFIG_APPLIED in a build for the 1.0.0 layout and
+  leaves it as it was in a build for Errata 1 (3 Dec 2026). In a build
+  for Errata 1 every channel reports RUNTIME_CONFIG_SUPPORTED 1, and
+  Channel 0's OBMF_DEVICE_NAME is buffered the same way and refused with
+  CONFIGURATION_VALID 0 in CONFIG_STATUS and one log line only (AS-128).
+  The host writes no channel's CHANNEL_NAME or CONFIGURATION_DATA.
+- Prerequisites: a device buffers writes until the apply, reads back
+  the bytes in force, reports every apply, keeps serving after a
+  refusal, and stores every byte of one write before its
+  CHANNEL_CONTROL acts.
+- If your device differs: a read-back shows a change no apply took, or
+  a refused change stops a working channel until a valid apply or an
+  interface reset.
+- Closes when: the specification authors answer these points.
+
+## AS-126: a channel reset reapplies the configuration in force
+
+- Specification: OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026), Issue 7, says
+  a channel reset resets the channel's state machine and reapplies
+  the channel configuration from its persistent values, and Table 64
+  clears RUNTIME_CONFIG_APPLIED "on reset"; it does not say what
+  becomes of a refused apply's error state, CHANNEL_ERROR_INDICATOR,
+  the global RUNTIME_CONFIG_APPLIED or CHANNEL_ENABLE. Errata 1 also
+  says "A rejected apply does not change this bit" of
+  RUNTIME_CONFIG_APPLIED.
+- Options: the unapplied bytes and the refused state dropped, the
+  indicator and RUNTIME_CONFIG_APPLIED kept (chosen); the indicator
+  cleared too; the refused state kept.
+- This driver: in the gadget function, a CHANNEL_RESET drops the
+  buffered bytes and the refused state, so HEALTH_STATUS and
+  CONFIGURATION_VALID describe the configuration in force;
+  CHANNEL_ERROR_INDICATOR stays set until CLEAR_CHANNEL_ERROR, and
+  RUNTIME_CONFIG_APPLIED is kept. In a build for the 1.0.0 layout
+  CHANNEL_ENABLE is what the reset's own write sets it to: the register
+  is written whole, so a host writes CHANNEL_ENABLE with CHANNEL_RESET
+  to keep the channel on, and a write of CHANNEL_RESET alone switches
+  it off. In a build for Errata 1 (3 Dec 2026) the
+  gadget keeps no persistent value of the enable, so the reset leaves
+  the channel disabled until the host's next apply with CHANNEL_ENABLE.
+- Prerequisites: the configuration in force is the persistent one (the
+  gadget refuses every change a host applies, AS-124); a host clears
+  the indicator with CLEAR_CHANNEL_ERROR.
+- If your host differs: one more write to clear the indicator, or the
+  channel reads valid where the specification reads refused until the
+  next apply; no wrong data.
+- Closes when: the specification authors say what a reset does to
+  these points.
+
+## AS-127: in one CHANNEL_CONTROL write the request bits act as CLEAR_CHANNEL_ERROR, then APPLY_CONFIGURATION, then CHANNEL_RESET
+
+- Specification: OBMF-ICP 1.0.0 Table 65 (p64-65) gives
+  CHANNEL_CONTROL three write-1 requests and no order between them
+  within one write. OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026) states no
+  order either; there CHANNEL_ENABLE is a latch an apply uses and a
+  reset clears, so the order also decides whether a combined write's
+  apply sees the enable.
+- Options: clear, apply, reset (chosen); reset first (a refused change
+  reads as taken); apply before clear (the write hides its own
+  refusal).
+- This driver: the gadget function acts in that order: an apply is
+  judged on the bytes written before a reset in the same write drops
+  them, and in a build for Errata 1 (3 Dec 2026) it takes the
+  CHANNEL_ENABLE of the same write, which a reset in that write then
+  clears again (AS-126). A reset with an apply of a differing
+  configuration leaves the refusal shown by CHANNEL_ERROR_INDICATOR. The
+  host never sets two of these bits in one write.
+- Prerequisites: a host that needs a definite order sets the bits in
+  separate writes, or reads CHANNEL_STATUS after a combined write.
+- If your host differs: a host that judges the refused apply of a write
+  that also carries CHANNEL_RESET by CONFIGURATION_VALID and
+  HEALTH_STATUS alone (5.15, runtime step 4; Errata 1 (3 Dec 2026) names
+  CONFIGURATION_VALID alone) reads success; CHANNEL_ERROR_INDICATOR
+  shows the refusal, and in a build for the 1.0.0 layout
+  RUNTIME_CONFIG_APPLIED 0 too. None for a host that writes the bits
+  separately.
+- Closes when: the specification states an order, or a host that sets
+  two of these bits in one write is seen.
+
+## AS-128: a device without configuration lock support advertises runtime configuration of Channel 0 and may still refuse every change of it
+
+- Specification: OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026) makes Channel
+  0's RUNTIME_CONFIG_SUPPORTED "Always 1 when
+  MANUF_CONFIG_LOCK_SUPPORTED = 0" and lets an apply be refused ("A
+  rejected apply does not change this bit"), but does not say whether
+  such a device may refuse every change of Channel 0's configuration.
+- Options: advertise 1 and refuse every changed name at the apply
+  (chosen); take a changed name at the apply; a rule of the
+  specification authors' own.
+- This driver: the gadget function, in a build for Errata 1 (3 Dec
+  2026), buffers OBMF_DEVICE_NAME writes until APPLY_CONFIGURATION,
+  takes an apply of the name in force and refuses any other
+  (CONFIGURATION_VALID 0, RUNTIME_CONFIG_APPLIED left as it was, one
+  `obmf: channel 0: configuration change refused` line); the gadget
+  has no configuration lock support.
+- Prerequisites: a host that writes OBMF_DEVICE_NAME reads
+  CONFIGURATION_VALID after its apply and treats 0 as refused, the
+  name in force kept.
+- If your host differs: a host that takes RUNTIME_CONFIG_SUPPORTED 1
+  as a promise sees every name change refused and the old name kept;
+  no wrong data.
+- Closes when: the specification authors say whether such a device may
+  refuse every change of Channel 0's configuration.
+
+## AS-129: once an apply, a commit or a reset has consumed a CHANNEL_CONTROL latch, the bit reads 0
+
+- Specification: OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026) makes
+  CHANNEL_ENABLE, MANUF_CONFIG_LOCK_REQUEST and RUNTIME_CONFIG_DISABLE
+  "Write-1, self-clearing" latches and says what a read returns before
+  the apply or commit ("the value written"), not after it;
+  CHANNEL_STATUS[9] CHANNEL_ENABLED is the enable status (p30-32).
+- Options: the bits read 0 once consumed, the enable read from
+  CHANNEL_STATUS[9] (chosen); they keep the last value written (a host
+  would need another sign of a pending option).
+- This driver: built for Errata 1 (3 Dec 2026), the host reads
+  CHANNEL_CONTROL before each apply of a memory device channel and
+  writes nothing while bit 0, 1, 2, 3 or 5 reads 1, deferring the
+  switch; it takes the channel's enable from CHANNEL_STATUS[9].
+- Prerequisites: a device clears these bits to 0 when the apply, the
+  global commit or a reset consumes them.
+- If your device differs: a bit 0 that keeps reading 1 after the apply
+  that enabled the channel makes every later switch defer (one info
+  line, then at most one line a minute); image swaps and the switch off
+  at unbind do not go out.
+- Closes when: the specification authors say what these bits read
+  after they are consumed.
+
+## AS-130: an apply uses the CHANNEL_ENABLE written in the same CHANNEL_CONTROL write
+
+- Specification: OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026) says the apply
+  "uses the values of CHANNEL_ENABLE and RUNTIME_CONFIG_DISABLE that
+  are set when this bit is written" (p31), not whether values written
+  in that same write count.
+- Options: one write of CHANNEL_ENABLE with APPLY_CONFIGURATION
+  (chosen); two writes, the enable first (one more exchange, and a
+  window in which another party's apply consumes the host's enable).
+- This driver: built for Errata 1 (3 Dec 2026), the host writes
+  CHANNEL_CONTROL 0x0005 (CHANNEL_ENABLE and APPLY_CONFIGURATION) to
+  switch a memory device channel on and 0x0004 (APPLY_CONFIGURATION
+  alone) to switch it off, then checks CHANNEL_STATUS[9].
+- Prerequisites: a device applies with the CHANNEL_ENABLE and
+  RUNTIME_CONFIG_DISABLE of the write that sets APPLY_CONFIGURATION.
+- If your device differs: the host's switch-on disables the channel;
+  the host reads CHANNEL_ENABLED 0, the switch fails and is retried,
+  after five tries it is reported failed, and the image is not served.
+- Closes when: the specification authors say whether one write's
+  enable is the one its apply uses.
+
+## AS-131: a read of CHANNEL_CONTROL or CONFIG_CONTROL has no side effect
+
+- Specification: OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026) names a read
+  side effect only for CHANNEL_RESET_DONE ("cleared when it is read",
+  p29); for CHANNEL_CONTROL and CONFIG_CONTROL it names none, and it
+  does not ask a host to read CHANNEL_CONTROL at all.
+- Options: a read changes nothing, and the host reads before it
+  applies (chosen); write without reading (the host's apply would then
+  consume another party's pending options).
+- This driver: built for Errata 1 (3 Dec 2026), the host reads
+  CHANNEL_STATUS with CHANNEL_CONTROL in one read before each apply,
+  CONFIG_CONTROL too on a device that supports configuration locking
+  and is not yet locked, and polls CHANNEL_CONTROL until the apply
+  completes.
+- Prerequisites: a device's read of these registers returns their
+  value and changes nothing.
+- If your device differs: a read that clears a latch loses another
+  party's pending option or lock selection at the host's check.
+- Closes when: the specification authors say whether a host may read
+  these registers without side effect.
+
+## AS-132: APPLY_CONFIGURATION reads 1 until the apply completes
+
+- Specification: OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026) says the bit
+  "self-clears when the apply completes" (p17) and that completion is
+  reported by CONFIGURATION_VALID (p31), not whether the device answers
+  the write before or after the apply, nor whether a read in between
+  returns 1.
+- Options: the bit reads 1 until the apply completes (chosen); the
+  apply completes before the write's answer (no change needed); the bit
+  clears at once while the apply runs (the host may read the old
+  enable).
+- This driver: built for Errata 1 (3 Dec 2026), the host polls
+  APPLY_CONFIGURATION until it reads 0, within its 1 s reset bound,
+  then reads CHANNEL_STATUS once; CHANNEL_ENABLED not as asked fails
+  the switch (`EIO`; the memory device host retries it and reports it
+  after five tries). An apply that never completes leaves the switch
+  pending without a report (KI-56).
+- Prerequisites: a device keeps APPLY_CONFIGURATION at 1 until the
+  apply's result can be read, or completes the apply before it answers
+  the write.
+- If your device differs: a switch that was taken is reported as
+  failed and retried by the memory device host; at worst the image is
+  not served after its tries.
+- Closes when: the specification authors say when the apply bit clears
+  relative to the apply and the write's answer.
+
+## AS-133: a CLEAR_FEATURE(ENDPOINT_HALT) is not an "OBMF/interface reset"
+
+- Specification: OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026), runtime step
+  6, discards runtime overrides "On every OBMF/interface reset" (p18);
+  OBMF-ICP over USB 1.0, 8.2, says a halt clear and a bus reset "MAY
+  result in OBMF-ICP protocol recovery". Which USB events are such a
+  reset is not stated; for now this point is not put to the
+  specification authors.
+- Options: a halt clear is not one, the channels stay as they were
+  (chosen); it is one, and the host switches its channels again after
+  it.
+- This driver: clears a stalled endpoint's halt and lets later
+  transfers through (the message whose send stalled is not sent
+  again); it neither runs discovery again nor switches channels again.
+  Built for Errata 1 (3 Dec 2026), it keeps a memory device channel it
+  switched on taken as on.
+- Prerequisites: a device keeps its channels' enable and applied
+  configuration across a halt clear of its OBMF-ICP endpoints.
+- If your device differs: a channel the host had switched on may be
+  off until the host switches it on again (at a commit of a different
+  image, the first commit after a rebind, or a channel reset of its
+  own); the memory device's reads stop meanwhile.
+- Closes when: the specification says which USB events are an
+  interface reset.
+
+## AS-134: CHANNEL_SPECIFIC_CONTROL is not configuration buffered until an apply
+
+- Specification: OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026) buffers
+  "configuration fields" in Manufacturing configuration until an apply
+  and lists "channel-specific settings" among what a tool writes
+  (p16); runtime step 5 offers recovery "anytime via ...
+  CHANNEL_SPECIFIC_CONTROL" (p18). Whether that register is buffered
+  in Manufacturing configuration is not stated.
+- Options: not buffered, writes act at once (chosen); buffered (the
+  host's read-modify-write writes the applied bits over a tool's
+  buffered ones); skip the recovery during a tool's flow (not built).
+- This driver: starts an I2C bus recovery with read-modify-writes of
+  CHANNEL_SPECIFIC_CONTROL (clear status, then trigger) after an answer
+  that reports a held bus, whatever the device's manufacturing state.
+- Prerequisites: a device acts on CHANNEL_SPECIFIC_CONTROL writes at
+  once and reads back its current value, in both configurations.
+- If your device differs: on a device that supports configuration
+  locking, during a tool's flow on that I2C channel, the host's
+  recovery writes the applied bits over the tool's buffered ones
+  (KI-51), and the recovery itself may not act until an apply, so the
+  bus stays held until then.
+- Closes when: the specification authors say whether
+  CHANNEL_SPECIFIC_CONTROL is buffered in Manufacturing configuration.
+
+## AS-135: a CHANNEL_RESET of a disabled channel completes and sets CHANNEL_RESET_DONE
+
+- Specification: OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026) offers a reset
+  "while the channel is enabled" (runtime step 5, p18) and does not say
+  what a reset written to a disabled channel does.
+- Options: it completes and sets CHANNEL_RESET_DONE (chosen); it is
+  ignored and CHANNEL_RESET_DONE stays 0; reset only an enabled channel
+  (not taken: a disabled channel still owes the lost request).
+- This driver: built for Errata 1 (3 Dec 2026), after a lost answer
+  once the interface is live (not while it binds: KI-60), the host
+  writes CHANNEL_RESET to the memory device channel whatever its enable
+  and waits up to 1 s for CHANNEL_RESET_DONE; a timeout is reported
+  once, the drop of device requests ends, and `obmf/state` reads
+  `needs_reset` until an answer on the channel goes out or a later
+  reset of the channel succeeds.
+- Prerequisites: a device carries out a reset of a disabled channel,
+  ends the request it owed there, and sets CHANNEL_RESET_DONE.
+- If your device differs: a failed reset is reported and `obmf/state`
+  reads `needs_reset` until an answer on the channel goes out or a later
+  reset of the channel succeeds (the host switches the channel on again
+  after the failed reset when it wants it on, except a channel the
+  device switches after the reset, KI-53, which stays as the device has
+  it); a device still waiting for the lost answer fails its reads until
+  a USB reset or a replug (KI-50).
+- Closes when: the specification authors say what a reset of a
+  disabled channel does.
+
+## AS-136: a device sends requests on a channel only while the channel is enabled
+
+- Specification: OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026) offers runtime
+  operations "while the channel is enabled" (p18) and gives
+  CHANNEL_STATUS[9] as the enable status (p30); it does not say that a
+  device sends no request on a disabled channel.
+- Options: requests only while enabled, so a lost answer shows the
+  channel was enabled (chosen); gate the reset on the host's last read
+  of the enable (stale on a channel the device switches); no reset on
+  such a channel.
+- This driver: built for Errata 1 (3 Dec 2026), the host resets a
+  memory device channel the device switches after a lost answer on it
+  once the interface is live (not while it binds: KI-60), whatever its
+  last read of the enable said.
+- Prerequisites: a device sends no request on a channel whose
+  CHANNEL_STATUS[9] reads 0.
+- If your device differs: a reset is written to a disabled channel
+  (AS-135); on a channel the device switches, the reset also reloads
+  its persistent configuration (KI-50).
+- Closes when: the specification authors say whether a device may send
+  requests on a disabled channel.
+
+## AS-138: in a build for Errata 1 (3 Dec 2026) the gadget function reports HEALTH_STATUS 1 on a disabled channel, not 2
+
+- Specification: OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026), Table 65 as
+  updated, adds CHANNEL_STATUS [9] CHANNEL_ENABLED (p30) and keeps
+  HEALTH_STATUS with "2 - Channel Disabled" and "3 - Channel not
+  ready, configuration not present or configuration error" (p29). It
+  does not say whether HEALTH_STATUS must read 2 whenever
+  CHANNEL_ENABLED reads 0, nor which of 2 and 3 a disabled channel
+  with a refused apply reports.
+- Options: HEALTH_STATUS as in 1.0.0, the enable state in
+  CHANNEL_ENABLED only (chosen); HEALTH_STATUS 2 while CHANNEL_ENABLED
+  is 0 (and 2 or 3 for a disabled channel with a refused apply), which
+  changes every expectation of a disabled channel's status.
+- This driver: the gadget function, built for Errata 1 (3 Dec 2026),
+  reports HEALTH_STATUS 1 while the configuration in force is valid
+  and 3 after a refused apply, enabled or not, and sets CHANNEL_ENABLED
+  for an enabled channel. The host built for Errata 1 (3 Dec 2026)
+  takes the enable state from CHANNEL_ENABLED, never from
+  HEALTH_STATUS, which it only reports in a warning (at discovery,
+  and after a switch-on that leaves CONFIGURATION_VALID 0).
+- Prerequisites: a host of the gadget reads the enable state from
+  CHANNEL_ENABLED, never from HEALTH_STATUS 2.
+- If your host differs: one that waits for HEALTH_STATUS 2 before
+  enabling a channel, or takes 1 as enabled, misreads a disabled
+  channel of the gadget as ready.
+- Closes when: the specification authors say whether HEALTH_STATUS
+  must read 2 while CHANNEL_ENABLED is 0, and which of 2 and 3 wins.
+
+## AS-139: the gadget refuses an MMIO write with no Data, and any Long Write, with status 0x01
+
+- Specification: OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026), Issue 1 (p7),
+  says a Short Write and a Long Write Request "shall carry at least one
+  byte of Data", and names no status for a device that gets one
+  without; OBMF-ICP 1.0.0 Table 4 (p26) has 0x01 and 0x06, neither
+  named for it.
+- Options: 0x01 for a write with no Data and for any transaction the
+  gadget does not serve (chosen); 0x06 (request size not supported)
+  for a write with no Data.
+- This driver: the gadget function, in both builds, answers a Short
+  Write with no Data byte after its address, and every Long Read or Long
+  Write, with 0x01, and writes no register; it keeps 0x06 for a Short
+  Read whose answer does not fit a message. The host never sends a write
+  with no Data.
+- Prerequisites: a host of the gadget sends no write without Data and
+  no Long transaction on channel 0, or takes 0x01 as the refusal.
+- If your host differs: one that expects 0x06 gets 0x01; both are
+  refusals, and no register changes.
+- Closes when: the specification authors say which status a device
+  returns for a write with no Data.
+
+## AS-140: a 1.0.0 device, like an Errata 1 device, drops the requests and responses pending on a channel at its CHANNEL_RESET
+
+- Specification: OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026), Issue 7 (p31):
+  "Channel reset is expected to drop all pending requests and
+  responses"; OBMF-ICP 1.0.0 Table 65 (p64) names the reset and its
+  completion only.
+- Options: a 1.0.0 device drops them too (chosen); it keeps a device
+  request it sent across the reset (the host would answer the
+  discarded ones after it); it still sends an answer it owed (the host
+  would drop the first answer after it).
+- This driver: built for the 1.0.0 layout, after a lost answer on a
+  memory device channel the device consumes, once the interface is
+  live (not while it binds: KI-60), the host drops the channel's device
+  requests, resets the channel alone, discards every request it had
+  queued or owed there without answering it (counted in
+  `reset_discarded`) and ends its hold on its own lost request; built
+  for Errata 1 (3 Dec 2026) it does the same under Issue 7.
+- Prerequisites: a 1.0.0 device, at a channel's reset, drops the
+  requests it sent there and waits for no answer to them, and sends no
+  answer it owed from before the reset.
+- If your device differs: a device that keeps its request waits for
+  an answer the host discarded (a memory device read stays held until
+  a USB reset or a replug); one that still answers can complete the
+  host's next request with the old answer.
+- Closes when: the specification authors, who have been asked, say
+  what a 1.0.0 channel reset does to pending requests and responses.

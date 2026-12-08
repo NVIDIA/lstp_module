@@ -32,14 +32,23 @@
 #include <linux/unaligned.h>
 #include <linux/usb/obmf.h>
 
-/* OBMF-ICP 1.0.0, 5.15.2, Table 77 */
+/*
+ * OBMF-ICP 1.0.0, 5.15.2, Table 77, with Errata 1 (3 Dec 2026), Issue 2's
+ * values
+ */
 #define OBMF_GPIO_DIR_OUT 0
 #define OBMF_GPIO_DIR_IN 1
+#define OBMF_GPIO_DIR_DISABLED 2
+#define OBMF_GPIO_OUT_HIGH 1
+#define OBMF_GPIO_OUT_HIZ 2
 #define OBMF_GPIO_DRIVE_MAX 2
 #define OBMF_GPIO_BIAS_MAX 2
 
 /* GPIO_MAX_NAME_SIZE of the GPIO uAPI, which cuts a longer chip label */
 #define OBMF_GPIO_LABEL_SIZE 32
+
+/* Not a Table 18 trigger: what the device took is not known */
+#define OBMF_GPIO_IRQ_UNKNOWN 0xff
 
 /**
  * struct obmf_gpio - one GPIO channel
@@ -59,7 +68,8 @@
  * @irq_unmasked: the lines whose interrupt is unmasked
  * @irq_armed: the lines the device may report, read without a lock
  * @irq_type: the Set Interrupt Config trigger of each line, 0 if none
- * @irq_dev: the trigger the device last took for each line
+ * @irq_dev: the trigger the device last took for each line, or
+ *	%OBMF_GPIO_IRQ_UNKNOWN
  * @label: the chip label
  */
 struct obmf_gpio {
@@ -199,11 +209,12 @@ static int obmf_gpio_get(struct gpio_chip *gc, unsigned int offset)
  * Callers may drop the errno of a Set (leds-gpio does), so a failure is
  * reported: of line @line, or of several lines when it is -1. A Set of a
  * line that is not an output, refused here or by the device (-EPERM), and
- * a device that is gone are not. The report keeps the core's errno.
+ * a device that is gone, before the Set (-ENODEV) or during it
+ * (-ESHUTDOWN), are not. The report keeps the core's errno.
  */
 static int obmf_gpio_set_done(struct obmf_gpio *og, long line, int ret)
 {
-	if (ret && ret != -ENODEV && ret != -EPERM)
+	if (ret && ret != -ENODEV && ret != -ESHUTDOWN && ret != -EPERM)
 		obmf_fdev_report(og->fdev, OBMF_EV_GPIO_SET, line, ret);
 	return obmf_gpio_errno(ret);
 }
@@ -384,10 +395,16 @@ static void obmf_gpio_irq_bus_lock(struct irq_data *d)
 /*
  * The only place the device is configured: the line's trigger while it is
  * unmasked, else disable, sent when it differs from what the device last
- * took. A failure keeps that, so the next sync tries again; no caller
- * sees it, so it is reported, apart from a device that is gone. An
- * unmasked line is armed before the device can report it; one masked, or
- * whose trigger the device did not take, is not.
+ * took. A trigger the device refused leaves the record of what it took as
+ * it was, so the next sync sends it again. One with no answer in time or a
+ * malformed answer may have been taken: the record is then unknown, which
+ * no trigger matches, so the next sync sends the trigger whatever it is. A
+ * failed disable is taken as sent: the line is masked, so what the device
+ * still reports is dropped, and the next trigger is sent whatever the
+ * device took. No caller sees a failure, so it is reported, apart from a
+ * device that is gone. An unmasked line is armed before the device can
+ * report it; one masked, or whose first trigger the device refused, is
+ * not.
  */
 static void obmf_gpio_irq_bus_sync_unlock(struct irq_data *d)
 {
@@ -407,9 +424,11 @@ static void obmf_gpio_irq_bus_sync_unlock(struct irq_data *d)
 		ret = obmf_request(og->fdev, OBMF_GPIO_SET_INTERRUPT_CONFIG,
 				   &ent, sizeof(ent), NULL, 0, NULL,
 				   OBMF_DEFAULT_TIMEOUT_MS);
-		if (!ret)
+		if (!ret || !want)
 			og->irq_dev[line] = want;
-		else if (ret != -ENODEV)
+		else if (ret == -ETIMEDOUT || ret == -EPROTO)
+			og->irq_dev[line] = OBMF_GPIO_IRQ_UNKNOWN;
+		if (ret && ret != -ENODEV && ret != -ESHUTDOWN)
 			obmf_fdev_report(og->fdev, OBMF_EV_GPIO_IRQ, line, ret);
 	}
 	if (!want || !og->irq_dev[line])
@@ -442,11 +461,12 @@ static const struct irq_chip obmf_gpio_irq_chip = {
 
 /*
  * An Interrupt Notify or a Datagram (Table 18): an entry for each line
- * that saw its edge, data 0. One bad entry makes the request malformed:
- * none is taken. A Notify is answered before the handlers run, as they
- * may read lines from a device that waits for the answer. An edge on a
- * line the device was not asked to report is counted and dropped. The
- * other commands get the core's answer. Takes neither lock.
+ * that saw its edge; Table 18 reserves the data, which is not read. One
+ * bad entry makes the request malformed: none is taken. A Notify is
+ * answered before the handlers run, as they may read lines from a device
+ * that waits for the answer. An edge on a line the device was not asked
+ * to report is counted and dropped. The other commands get the core's
+ * answer. Takes neither lock.
  */
 static int obmf_gpio_device_request(struct obmf_fdev *fdev,
 				    struct obmf_dreq *dreq)
@@ -462,8 +482,7 @@ static int obmf_gpio_device_request(struct obmf_fdev *fdev,
 	for (k = 0; k < n && !bad; k++) {
 		e = get_unaligned_le16(dreq->data + 2 * k);
 		line = FIELD_GET(OBMF_GPIO_INDEX, e);
-		bad = FIELD_GET(OBMF_GPIO_DATA, e) || line >= og->gc.ngpio ||
-		      !test_bit(line, og->valid);
+		bad = line >= og->gc.ngpio || !test_bit(line, og->valid);
 	}
 	if (bad)
 		obmf_fdev_bad_request(fdev, 1 + dreq->len);
@@ -494,8 +513,15 @@ static const struct obmf_fdev_ops obmf_gpio_ops = {
 
 static bool obmf_gpio_line_ok(const struct obmf_gpio_line_cfg *l)
 {
-	return l->direction <= OBMF_GPIO_DIR_IN && l->default_output <= 1 &&
+	return l->direction <= OBMF_GPIO_DIR_DISABLED &&
+	       l->default_output <= OBMF_GPIO_OUT_HIZ &&
 	       l->drive <= OBMF_GPIO_DRIVE_MAX && l->bias <= OBMF_GPIO_BIAS_MAX;
+}
+
+/* A line the configuration offers: not "Disabled" (Errata 1, Issue 2) */
+static bool obmf_gpio_line_used(const struct obmf_gpio_line_cfg *l)
+{
+	return obmf_gpio_line_ok(l) && l->direction != OBMF_GPIO_DIR_DISABLED;
 }
 
 /*
@@ -520,11 +546,13 @@ static const char *obmf_gpio_name(struct device *dev, const u8 *raw,
 }
 
 /*
- * Table 76: GPIO_COUNT, then a Table 77 entry for each line. A count above
- * 4096, an index with reserved bits set or one listed twice refuses the
- * channel. A line with a direction, default output, drive or bias out of
- * range is left out. The lines are numbered by their index; an index not
- * listed is a hole.
+ * Table 76: GPIO_COUNT, then a Table 77 entry for each line, its index in
+ * GPIO_INDEX bits [11:0]. A count above 4096 or an index listed twice
+ * refuses the channel. A line with a direction, default output, drive or
+ * bias out of range is left out, with a warning; a Disabled line is left
+ * out without one. The lines are numbered by their index; an index not
+ * listed or not offered is a hole. A High impedance default output is
+ * not a value: the line's value stays unknown, read as 0, until set.
  */
 static int obmf_gpio_parse(struct obmf_gpio *og, struct device *dev)
 {
@@ -554,18 +582,14 @@ static int obmf_gpio_parse(struct obmf_gpio *og, struct device *dev)
 	if (!seen)
 		return -ENOMEM;
 	for (i = 0; i < count; i++) {
-		idx = le16_to_cpu(e[i].index);
-		if (idx >= OBMF_GPIO_LINES)
-			return dev_err_probe(dev, -EINVAL,
-					     "GPIO_INDEX %#x out of range\n",
-					     idx);
+		idx = FIELD_GET(OBMF_GPIO_INDEX, le16_to_cpu(e[i].index));
 		if (__test_and_set_bit(idx, seen))
 			return dev_err_probe(dev, -EINVAL,
 					     "GPIO_INDEX %u listed twice\n",
 					     idx);
-		if (obmf_gpio_line_ok(&e[i].line))
+		if (obmf_gpio_line_used(&e[i].line))
 			ngpio = max(ngpio, idx + 1);
-		else
+		else if (!obmf_gpio_line_ok(&e[i].line))
 			bad++;
 	}
 	if (bad)
@@ -591,13 +615,14 @@ static int obmf_gpio_parse(struct obmf_gpio *og, struct device *dev)
 		return -ENOMEM;
 
 	for (i = 0; i < count; i++) {
-		if (!obmf_gpio_line_ok(&e[i].line))
+		if (!obmf_gpio_line_used(&e[i].line))
 			continue;
-		idx = le16_to_cpu(e[i].index);
+		idx = FIELD_GET(OBMF_GPIO_INDEX, le16_to_cpu(e[i].index));
 		__set_bit(idx, og->valid);
 		__assign_bit(idx, og->out,
 			     e[i].line.direction == OBMF_GPIO_DIR_OUT);
-		__assign_bit(idx, og->value, e[i].line.default_output);
+		__assign_bit(idx, og->value,
+			     e[i].line.default_output == OBMF_GPIO_OUT_HIGH);
 		name = obmf_gpio_name(dev, e[i].line.name,
 				      sizeof(e[i].line.name));
 		if (IS_ERR(name))
