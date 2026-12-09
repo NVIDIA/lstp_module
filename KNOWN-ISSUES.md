@@ -455,7 +455,9 @@ about code that is not in this drop.
   request refused", then "chip select <n> not released: -EBUSY"; nothing
   is sent). The device answers the SPI request only once the serial
   traffic stops. SPI with only one other busy channel is served. The
-  driver drops and counts the late answers; no data is corrupted.
+  driver drops and counts the late answers; no data is corrupted. The
+  late SPI answer is translated back with the chip select release's
+  lengths (KI-83), which changes nothing a caller sees.
 - Why: this firmware serves the serial and I2C requests ahead of a
   pending SPI request: a USB capture showed the request taken and its
   answer 20 s later, right after the serial stream ended.
@@ -1391,6 +1393,242 @@ about code that is not in this drop.
   full queue answers a Notify busy, or the success answer is kept by a
   recorded decision; and each owed answer carries its own request's
   command (planned for the next drop).
+
+## KI-78: on some USB device controllers, a receive transfer cancelled on a link that stays up waits for the host to select the interface again
+
+- Effect: the gadget function has two receive (OUT) requests. One of
+  the current interface setting that the USB device controller gives
+  back cancelled, shut down or aborted (`-ECONNRESET`, `-ESHUTDOWN`,
+  `-ECONNABORTED`) while the interface stays selected is not queued
+  again until the host next selects the interface. Once both have
+  ended so (on lpc32xx one DMA error may be enough: after it, lpc32xx
+  does not start the next queued request), the function receives
+  nothing: the host's requests to it go unanswered, so its reads of
+  the memory device time out, until the host selects the interface
+  again (a `SET_CONFIGURATION` or `SET_INTERFACE` that succeeds, as at
+  a re-enumeration), or the gadget is unbound and bound again; a bus
+  reset alone, without that selection, leaves the device
+  unconfigured. The function has no counter or log line for the
+  waiting requests; the lpc32xx and Xilinx controller drivers log the
+  DMA error itself. Both register layouts.
+  It takes a controller that ends one transfer with such a status on
+  a link that stays up: by reading, dwc3 after a bus error on the
+  transfer (`-ECONNRESET`), lpc32xx after a DMA error on a data
+  endpoint (`-ECONNABORTED`) and the Xilinx controller after a DMA
+  error on a bulk OUT endpoint (`-ECONNRESET`). The gadget function
+  is validated for aspeed-vhub only, so far without hardware (the fix
+  checked against the aspeed-vhub driver and exercised with KUnit and a
+  USB/IP software controller; `CHANGELOG.md`, drop 7).
+  aspeed-vhub and dwc2 give these statuses only when the device
+  disconnects or stops, when the endpoint is disabled, or for a
+  dequeue, which the function does not issue: a selection follows, or
+  the function is gone. Not seen in a run.
+- Why: this is the rule that fixes KI-77, in this drop: a request
+  given back so is not queued from its completion, so the drain of a
+  controller that empties the endpoint with these statuses ends.
+  Nothing yet queues it again from outside the completion while the
+  interface stays selected.
+- Until then: on such a controller, when reads of the gadget's memory
+  device time out while the link is up, reconnect or re-enumerate the
+  device so that the host selects the interface again (a
+  `SET_CONFIGURATION` or `SET_INTERFACE` that succeeds, or an unbind
+  and bind of the gadget); a bus reset alone, without that selection,
+  leaves the device unconfigured.
+- Closes when: such a request is queued again from process context
+  while the interface stays selected, and counted (planned for a later
+  drop).
+
+## KI-79: on dwc3, the Xilinx controller and PXA25x, a receive transfer given back inside the queue call can hang the gadget function on its own lock
+
+- Effect: the function queues its receive (OUT) requests while it
+  holds its own lock, with interrupts off. Some controllers can give a
+  request back inside that queue call, from the same thread, which the
+  gadget interface does not allow: dwc3 when its Start Transfer
+  command fails with an error other than `-EAGAIN`, on a queue after
+  the endpoint needs a new transfer start, with no End Transfer
+  pending (it ends the request with `-ECONNRESET` before the call
+  returns); the Xilinx controller and PXA25x when the queue is empty
+  and the controller's FIFO is ready with data from the host that
+  lets the newly queued request complete at once (a short packet, for
+  example). The function's completion then waits for good for the
+  lock its own thread holds: that CPU hangs. Both register layouts.
+  It takes one of these controllers and such a give-back; by reading,
+  not seen in a run. The gadget function is validated for aspeed-vhub
+  only, so far without hardware (the fix checked against the
+  aspeed-vhub driver and exercised with KUnit and a USB/IP software
+  controller; `CHANGELOG.md`, drop 7). aspeed-vhub has no path that
+  gives a request back inside this queue call, so it is not affected;
+  dwc2 is not either, by reading.
+- Why: the transmit side already queues outside that lock; the
+  receive side does not yet. Present in drop 6 too.
+- Until then: a hung device needs a reset; avoid the trigger. Where
+  it cannot be controlled (on the Xilinx controller and PXA25x
+  ordinary host traffic can leave such data waiting), the available
+  preventive action is to use aspeed-vhub.
+- Closes when: the receive requests are queued outside the lock, with
+  a test whose stand-in controller gives a request back inside the
+  queue call (planned for a later drop).
+
+## KI-80: on dwc2, a read of the gadget's memory device sent while the host has the bus suspended fails at once
+
+- Effect: while the host keeps the USB bus suspended, dwc2 refuses to
+  queue new transfers. A read of the gadget's memory device sent then
+  fails with `EIO` at once, counted in the function's `tx_errors`,
+  instead of waiting for the resume; a read after the host resumes
+  the bus is sent as usual. A receive request the controller refuses
+  then is retried, with no loss. Both register layouts.
+  It takes dwc2 and a read of the MTD device while the host has the
+  bus suspended, as during a system suspend of the host (this driver's
+  host side does not autosuspend the device). By reading, not seen in
+  a run.
+- Why: the function fails a read the controller refuses to queue; it
+  does not tell a suspended bus from other refusals. Present in drop 6
+  too.
+- Until then: retry the read after the bus resumes, or do not suspend
+  the host while the gadget's memory device is read.
+- Closes when: a read refused for a suspended bus waits for the
+  resume (planned for a later drop).
+
+## KI-81: on Tegra XUDC, an endpoint drain after a babble or a stopped transfer can still requeue the same receive request without end
+
+- Effect: the same kind of hang as the one this drop fixes (unbind
+  with a never-ending drain, `CHANGELOG.md`, drop 7, KI-77), with other
+  statuses: when Tegra XUDC empties an enabled bulk OUT endpoint with
+  `-EIO` (after a babble) or `-ECONNREFUSED` (a stopped transfer),
+  giving back one request at a time while it still takes new ones, the
+  function queues the same receive request again at each give-back, so
+  the drain need not end. Both register layouts.
+  It takes Tegra XUDC; by reading, not seen in a run. The gadget
+  function is validated for aspeed-vhub only, so far without hardware
+  (the fix checked against the aspeed-vhub driver and exercised with
+  KUnit and a USB/IP software controller; `CHANGELOG.md`, drop 7); the
+  mainline aspeed-vhub driver drains the function's endpoints with the
+  shutdown status only, which this drop handles; a request it gives
+  back with another error outside a drain (an overflow, for example)
+  is queued again, as before.
+- Why: this drop stops the requeue for the cancel, shutdown and abort
+  statuses only, per receive request the controller takes, in the
+  same drain and under the same interface setting; any other error
+  still queues the request again at once.
+- Until then: do not use the gadget function on Tegra XUDC until a
+  later drop; a hung device needs a reset.
+- Closes when: a receive request given back with any error is queued
+  again only after a bound, outside the completion (planned for a
+  later drop).
+
+## KI-82: a bulk IN error as the host starts reception can fail a system resume or a bind
+
+- Effect: when the host starts reception, at a bind and at a system
+  resume, it submits its two bulk IN transfers in turn, and a bulk IN
+  error makes it retry 250 ms later. If the first transfer fails at
+  once and the host has not finished submitting the second within
+  those 250 ms, the retry and the start can meet. Neither form below
+  has been seen in a run: read from the code.
+  - At a system resume, after any bulk IN error (a stall, an overflow
+    or another transfer error), the retry can submit the second
+    transfer first. The host's own submission of it is then refused:
+    the kernel logs "URB ... submitted while active" (on a system with
+    `panic_on_warn` set, this warning panics the kernel), the resume
+    fails ("resume error -16", "transport failed: -EBUSY, device
+    stopped"), every request of the device's functions fails with
+    `EIO` and `obmf/state` reads `needs_reset`. If the suspend came
+    while the host was still reading the device's channel table, the
+    host gives the interface up instead. In the other order the
+    retry's submission is refused, with the same warning; the retry
+    counts `rx_urb_errors` and runs again every 250 ms until the device
+    sends bulk IN data, and ten bulk IN errors in a row (about 2.25 s
+    with no data) stop the device ("transport failed: -EIO, device
+    stopped").
+  - At a system resume or a bind, after a stall ("bulk in stalled"):
+    the retry cancels both transfers to clear the halt, and a
+    submission of the second still in progress in the USB core (held,
+    for example, by a memory allocation that waits) is refused with
+    `EPERM`, without a warning. A resume fails as above ("transport
+    failed: -EPERM, device stopped", "resume error -1"); a bind fails
+    ("probe with driver obmf failed with error -1"): the interface stays
+    without a driver and the device's functions do not appear.
+  - The driver does not autosuspend, so the resume in both forms is a
+    system resume; after a reset-resume the interface is bound again,
+    and that bind can meet the second form.
+- Why: the host submits each bulk IN transfer as it starts reception
+  without checking whether the retry already has, and fails the bind
+  or the resume on a submission that the retry's halt clear refused.
+  Present in every earlier drop.
+- Until then: after a resume that logs "URB ... submitted while
+  active" or "transport failed" for this interface, bind the interface
+  again (unbind and bind through sysfs) or replug the device; that
+  brings the functions back. After a bind that failed ("probe with
+  driver obmf failed with error -1"), bind the interface again
+  through sysfs, or replug the device. What KI-47 says about a rebind
+  applies.
+- Closes when: the start of reception and the retry each submit only
+  a transfer they have claimed, and a submission refused by the
+  retry's halt clear is left to the retry instead of failing the bind
+  or the resume (planned for the next drop).
+
+## KI-83: on LSTP, the late answer to a request that timed out is decoded with the next request's lengths
+
+- Effect: on an LSTP device, after a request gets no answer in time
+  and its channel is held, a late answer that comes once the host has
+  translated another request on that channel is translated back with
+  the lengths of the last request translated there instead of its own,
+  for example after an SPI transfer that times out and the chip select
+  release that follows it (KI-40). No wrong data reaches a
+  caller: the late answer is not delivered to any I2C, SPI or GPIO
+  caller, and the serial port sends nothing else while it waits for
+  the answer to a write (after a flush, which gives that answer up,
+  the late answer is dropped). What can be seen: a GPIO Get answered
+  late after a Get of more lines was translated counts one
+  `protocol_errors` on the channel, with no log line; on I2C and SPI a
+  dynamic-debug line "read, <n> bytes ignored" (on GPIO "get, <n>
+  bytes ignored"). On a kernel built with KCSAN the translation and
+  the late answer's decoding can be reported as a data race. OBMF-ICP
+  devices are not affected, nor is any build without LSTP support: the
+  out-of-tree build without `OBMF_LSTP=y`, or a kernel tree without
+  `CONFIG_OBMF_LSTP`. Present since drop 6. Found by reading the code;
+  not seen in a run.
+- Why: the next request on the channel, one that waits for the hold or
+  one the hold refuses, is translated before it waits for the hold,
+  and the translation keeps the lengths it expects back (the read
+  count of an I2C or SPI request, the lines of a GPIO Get, the count
+  of a serial write). The late answer is translated with the lengths
+  kept then. In earlier drops a late answer that came while no request
+  waited was dropped before it was translated back.
+- Until then: no action is needed for data. `rx_late` counts the late
+  answer; read a GPIO channel's `protocol_errors` that rose together
+  with its `timeouts`, with no other sign of a malformed answer, as
+  this issue.
+- Closes when: the next request waits out the hold before it is
+  translated (planned for the next drop).
+
+## KI-85: on LSTP, the late answer to a configuration read or an I2C bus recovery that timed out is decoded as a translated answer
+
+- Effect: on an LSTP device, when a configuration read at discovery
+  or an I2C bus recovery gets no answer in time, the channel waits for
+  its late answer, and that answer is then translated as if it
+  answered a translated request. What can be seen: on an adapter with
+  a configuration read at discovery that is answered late, the kernel
+  log shows "discovery: late response, retrying" and channel 0 counts
+  one `protocol_errors`; discovery runs again and the adapter binds.
+  A late answer to an I2C bus recovery is counted in `rx_late`, as
+  every late answer is, moves no other counter and reaches no caller.
+  No wrong data reaches a caller. OBMF-ICP devices are not affected,
+  nor is any build without LSTP support: the out-of-tree build
+  without `OBMF_LSTP=y`, or a kernel tree without `CONFIG_OBMF_LSTP`.
+  Present since drop 6. Found by reading the code; not seen in a run.
+- Why: the driver sends these LSTP messages as they are, without
+  translating them to and from OBMF-ICP, and marks the channel as
+  carrying such a message only while the message waits for its
+  answer. When the message times out, that mark ends with the wait,
+  so the late answer is translated as the answer to a translated
+  request. On channel 0, where the configuration reads go, that
+  translation fails and is counted.
+- Until then: no action is needed. Read a count of 1 in debugfs
+  `ch0/protocol_errors` next to the log line "discovery: late
+  response, retrying", with no other sign of a malformed answer, as
+  this issue.
+- Closes when: the late answer to such a message is taken as it is
+  received (planned for the next drop).
 
 ## Known limits without a number yet
 

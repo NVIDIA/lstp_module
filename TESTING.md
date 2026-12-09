@@ -65,7 +65,8 @@ Both runs build the 1.0.0 layout, the default. For the Errata 1
 
 Each layout skips the cases of the other layout's rules: the 1.0.0
 build skips 15 cases marked "Errata 1 layout only", the Errata 1 build
-none. For this drop, at Linux v7.3-rc6 on x86_64: with the
+none.
+For this drop, at Linux v7.3-rc6 on x86_64: with the
 `.kunitconfig` as it is, 518 cases, 503 passed and 15 skipped with the
 1.0.0 layout, 518 passed with Errata 1; the native suites alone, 418
 cases, 403 passed and 15 skipped, and 418 passed. Every test that is
@@ -140,12 +141,26 @@ device. They run at Linux v7.3-rc6 as they are. At 6.18, add
 function's: before 6.19 a configfs item type takes its item operations
 as non-const.
 
-For this drop, at Linux v7.3-rc6 on x86_64, with each layout: the two
-suites 86 cases, 83 passed and 3 skipped with the 1.0.0 layout, 77
-passed and 9 skipped with Errata 1, with `CONFIG_MTD_PARTITIONED_MASTER`
-off and on; the gadget function's alone 71 passed and 4 skipped of 75
-with the 1.0.0 layout, 65 passed and 10 skipped with Errata 1; no kernel
-report.
+For this drop, at Linux v7.3-rc6 on x86_64, single CPU, without KASAN
+or lockdep (spinlock debugging on): the gadget function's suite alone
+84 cases, 80 passed and 4 skipped with the 1.0.0 layout, 74 passed and
+10 skipped with Errata 1; no kernel report. The two suites together,
+in the same configuration: 95 cases, 92 passed and 3 skipped with the
+1.0.0 layout, 86 passed and 9 skipped with Errata 1, with
+`CONFIG_MTD_PARTITIONED_MASTER` off and on; no kernel report.
+
+The gadget function's suite on 4 CPUs with KASAN and lockdep: the
+1.0.0 layout had one test failure in each run (2 runs, 79 passed, 4
+skipped, 1 failed: `f_obmf_test_reset_at_udc`, a check in the test
+itself, its fix planned for a later drop), with no kernel reports;
+Errata 1 skips that test (1 run, 74 passed, 10 skipped).
+Two cases of the same suite, `f_obmf_test_in_cancel_refill` (new in
+this drop) and `f_obmf_test_out_held`, can fail falsely under a
+schedule no run has shown, more likely with preemption or several
+CPUs: each clears an injected refusal of a receive request before it
+stops the function's retry work, which can queue that request in
+between; a failure of the test only, whose fix is planned for a later
+drop.
 
 ## Build and load
 
@@ -1434,7 +1449,9 @@ Besides KUnit, the memory device host and the gadget
 function ran against each other in one QEMU guest at Linux v7.3-rc6
 with KASAN and lockdep, the gadget on `dummy_hcd`'s device controller
 and the host on its host controller, with both layouts (the host and
-the gadget built for the same one):
+the gadget built for the same one). The first two sets below were run
+again on this drop's code, with drop 6's result in every row; the
+third is drop 6's, not run again:
 
 - the memory device scenarios, 47 in each layout (with 1.0.0, 40
   passed, 4 skipped as superseded by the host's present switching, and
@@ -1461,11 +1478,23 @@ the gadget built for the same one):
   answer the host could not send, with the device kept and every read
   served in the 1.0.0 layout and, in the Errata 1 layout, the device
   removed and added again;
-- the layout check in each layout, passed, and with Errata 1, 6
-  scenarios of the channel switch and reset: 5 passed and 1 not built
-  (a suspend between the reset and the switch on).
+- drop 6's: the layout check in each layout, passed, and with Errata
+  1, 6 scenarios of the channel switch and reset: 5 passed and 1 not
+  built (a suspend between the reset and the switch on).
 
 No run had a kernel report.
+
+For the fix of the unbind hang, the gadget function also ran on a
+USB/IP software device controller (usbip-vudc) in a QEMU guest at
+v7.3-rc6 with KASAN, lockdep and two CPUs, read by the memory device
+host over `vhci_hcd` under traffic, on this drop's code before a
+comment-only revision of the fix, in four rows: an unbind, a detach,
+40 alternating unbinds and detaches, and a row with no event. Drop 6's
+gadget function hung in the drain in each of the three rows with an
+event; this one passed all four, with no kernel report. The USB/IP
+client retried its reconnect once in the detach row and nine times in
+the alternating row, by reading a USB/IP effect, not the function's
+(`CHANGELOG.md`, drop 7).
 
 Reached only by KUnit: a channel 0 request the function refuses, the
 read halved after a 0x41, and a host's run-time configuration change

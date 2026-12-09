@@ -16,12 +16,208 @@ the earlier ones are here.
 
 | drop | date | commit |
 |---|---|---|
-| 6 | 2026-12-08 | this commit |
+| 7 | 2026-12-09 | this commit |
+| 6 | 2026-12-08 | `69e5811` |
 | 5 | 2026-11-19 | `14f5cfe` |
 | 4 | 2026-11-13 | `38b3dca` |
 | 3 | 2026-11-12 | `5393048` |
 | 2 | 2026-11-12 | `4fd340c` |
 | 1 | 2026-11-06 | `7e2fc98` |
+
+## Drop 7 (2026-12-09)
+
+Drop 6 with one fix, in the gadget function (`usb_f_obmf.ko`), and the
+known issues around it; `KNOWN-ISSUES.md` also has three issues on
+the host side found since drop 6 (KI-82; KI-83 and KI-85, with LSTP
+devices only), and `ASSUMPTIONS.md` a changed rule for a
+provisioning that writes the MTD device at its `add` event.
+Nothing else changed: the host side, the MTD driver and the build are
+drop 6's, and the fixes that drop 6's `KNOWN-ISSUES.md` planned for
+the next drop follow in a later drop.
+Where the documents say "this drop" or "new in this drop" about a
+change since drop 5, the change came with drop 6 and is in this drop
+too.
+
+The fix addresses the aspeed-vhub pull-down requeue loop behind the
+reported hang (KI-77, below). The gadget function is validated for
+one USB device controller, the Aspeed vhub device controller
+(aspeed-vhub), by these checks only: a reading of the mainline
+aspeed-vhub driver, KUnit with a stand-in controller, and a USB/IP
+software controller (usbip-vudc) in QEMU, where drop 6 hung in the
+drain and this drop did not ("Tested on", below). Confirmation on the
+target hardware, with its vendor kernel, is pending: no hardware USB
+device controller was tested with this drop. On other controllers
+the known issues KI-78 to KI-81 apply (below).
+
+Fixed:
+
+- KI-77, found after drop 6 and present in it (drop 5 has no gadget
+  function): unbinding the gadget could hang the USB device for good.
+  A USB device controller that empties an endpoint by giving back its
+  queued requests one at a time, and still takes new ones meanwhile,
+  never finished: the function's receive completion queued its other
+  receive request again before it looked at the status, so the two
+  requests took turns. Interrupts stay off, the kernel reports an RCU
+  stall, and only a hard reset recovers. Reported on aspeed-vhub
+  at every unbind of the gadget (`echo > UDC`, or a
+  reboot that removes the configfs gadget). By reading: aspeed-vhub
+  only at the device's own disconnect; dwc2 only while the link is
+  active (L0), at the device's own disconnect, a bus reset of a
+  configured device or a system suspend, at vbus off only where a
+  transceiver driver reports it, and at a cable pull only if no USB
+  suspend came first; usbip-vudc at an unbind and a dropped
+  connection. dwc3 and `dummy_hcd` refuse new requests once
+  disconnected and are not affected. Now a receive request of the
+  current interface setting that the controller gives back cancelled,
+  shut down or aborted (`-ECONNRESET`, `-ESHUTDOWN`, `-ECONNABORTED`)
+  waits for the host's next selection of the interface, and a
+  transmit completion with one of these statuses no longer queues
+  again the receive requests the controller refused (only those: it
+  still answers held messages, whose receive requests are queued
+  again, and sends what waits). A request queued under an earlier
+  setting is still queued again once, with the current setting, and a
+  held or refused receive request can still be queued by another path,
+  a refused one maybe more than once until the controller takes it.
+  The bound is per receive request the controller takes, in the same
+  drain and under the same interface setting: when it comes back with
+  one of these statuses, or after the interface is deselected, its
+  completion queues nothing and nothing queues it again in that drain,
+  so the drain ends; the mainline aspeed-vhub driver drains with
+  `-ESHUTDOWN`. A request that comes back with another error status is
+  queued again, as before (KI-81). On a link that stays up this has a
+  cost on some controllers (KI-78, below).
+  New KUnit cases run a stand-in controller that empties the receive
+  endpoint this way, with each of the three statuses, during a
+  transmit completion and with a request of an earlier setting, and
+  fail if it does not end.
+
+Known issues:
+
+- New and already closed: KI-77 (Fixed, above).
+- New: KI-78 (with the fix of KI-77): on a USB device controller that
+  ends one receive transfer with a cancel or abort status while the
+  link stays up (dwc3 after a bus error, lpc32xx after a DMA error on
+  a data endpoint, the Xilinx controller after a DMA error), that
+  receive request waits for the host's next selection of the
+  interface; once both of the function's receive requests have ended
+  so (on lpc32xx one DMA error may be enough: after it, lpc32xx does
+  not start the next queued request), host requests to the function
+  go unanswered until the host selects the interface again. The
+  function has no counter or log line for the waiting requests; the
+  lpc32xx and Xilinx controller drivers log the DMA error itself.
+  Reconnect or re-enumerate the device so that the host selects the
+  interface again (a `SET_CONFIGURATION` or `SET_INTERFACE` that
+  succeeds, or an unbind and bind of the gadget); a bus reset alone,
+  without that selection, leaves the device unconfigured. aspeed-vhub
+  and dwc2 give these statuses only when the device disconnects or
+  the endpoint is disabled, and are not affected.
+- New: KI-79, present in drop 6 too: on dwc3, the Xilinx controller
+  and PXA25x, a receive transfer the controller gives back inside the
+  queue call leaves the function waiting for good, interrupts off, on
+  a lock it already holds: on dwc3 when its Start Transfer command
+  fails with an error other than `-EAGAIN`, on a queue after the
+  endpoint needs a new transfer start, with no End Transfer pending;
+  on the Xilinx controller and PXA25x when the queue is empty and the
+  controller's FIFO is ready with data from the host that lets the
+  newly queued request complete at once (a short packet, for
+  example). Found by reading, not seen in a run. aspeed-vhub has no
+  path that gives a request back inside this queue call and is not
+  affected. A hung device needs a reset; avoid the trigger. Where it
+  cannot be controlled (on the Xilinx controller and PXA25x ordinary
+  host traffic can leave such data waiting), the available preventive
+  action is to use aspeed-vhub.
+- New: KI-80, present in drop 6 too: on dwc2, a read of the gadget's
+  memory device sent while the host has the bus suspended fails with
+  `EIO` at once instead of waiting for the resume. Retry the read
+  after the bus resumes.
+- New: KI-81, present in drop 6 too: on Tegra XUDC, the same kind of
+  drain as in the unbind hang fixed above (KI-77), with `-EIO` (after
+  babble) or `-ECONNREFUSED`, still makes the function queue the same
+  receive request again at each give-back, so the drain need not end.
+  Found by reading, not seen in a run. Do not use the gadget function
+  on Tegra XUDC until a later drop; a hung device needs a reset.
+- New: KI-82, present in every earlier drop, on the host side: a bulk
+  IN error as the host starts reception can fail a system resume (a
+  receive transfer submitted twice, with a kernel warning) or, after a
+  stall, a system resume or a bind (a submission refused, without a
+  warning). Found by reading, not seen in a run. Bind the interface
+  again through sysfs, or replug the device.
+- New: KI-83, present in drop 6 too, on the host side with an LSTP
+  device: the late answer to a request that timed out is translated
+  back with the lengths of the last request translated on its channel
+  instead of its own. No wrong data reaches a caller; on a GPIO
+  channel it can count one `protocol_errors`, with no log line. Found
+  by reading, not seen in a run. OBMF-ICP devices and builds without
+  LSTP are not affected. No workaround is needed for data; read a
+  GPIO channel's `protocol_errors` that rose with its `timeouts` as
+  this issue (KI-40's entry now points to it for the late SPI answer).
+- New: KI-85, present in drop 6 too, on the host side with an LSTP
+  device: the late answer to a configuration read at discovery or an
+  I2C bus recovery that timed out is translated as if it answered a
+  translated request. No wrong data reaches a caller; when a
+  configuration read at discovery is answered late, the kernel log
+  shows "discovery: late response, retrying", channel 0 counts one
+  `protocol_errors` and the adapter binds. Found by reading, not seen
+  in a run. OBMF-ICP devices and builds without LSTP are not
+  affected. No action is needed; read that count as this issue.
+- Changed in `ASSUMPTIONS.md`, the assumption on how readers find this
+  driver's MTD devices: a write by hand or on the bench keeps every MTD
+  device on that side as it is from the pick to the end of the write; a
+  provisioning that starts at each MTD device's `add` event cannot keep
+  that rule and relies on one writer at a time instead: run it under a
+  lock.
+- The counts: 67 issues listed in `KNOWN-ISSUES.md`, 94 assumptions in
+  `ASSUMPTIONS.md`.
+
+Tested on: the gadget function's KUnit suite on x86_64 at Linux
+v7.3-rc6, on this drop's code (run before a comment-only revision of
+the fix), single CPU, without KASAN or lockdep (spinlock debugging
+on): 84 cases, with the 1.0.0 layout 80 passed and 4 skipped, with
+Errata 1 74 passed and 10 skipped, all nine new cases passing, and the
+same counts in a second run with no kernel report; eight of the nine
+fail when run against the drop 6 driver (the new tests on the old
+code); the gadget function with the MTD driver in the same
+configuration, with `CONFIG_MTD_PARTITIONED_MASTER` off and on: 95
+cases, with the 1.0.0 layout 92 passed and 3 skipped, with Errata 1 86
+passed and 9 skipped, no kernel report; the host suites, 418 cases
+and 518 with LSTP, with the 1.0.0 layout all but the 15 cases of the
+Errata 1 layout's rules, which that build skips, and with Errata 1 all
+passed: without KASAN or lock debugging, with KASAN and debug objects
+(518), with lock debugging (418), with `FORTIFY_SOURCE` (518) and with
+`CONFIG_MTD_PARTITIONED_MASTER` (418), no kernel report;
+the builds of drop 6 again on this tree, W=1, with and without LSTP
+on five kernels in each layout (20 builds), 0 warnings. In a QEMU guest
+at v7.3-rc6 with KASAN, lockdep and two CPUs, the gadget function on
+usbip-vudc, read by the memory device host over `vhci_hcd` under
+traffic, in four rows (an unbind, a detach, 40 alternating unbinds and
+detaches, and a row with no event): drop 6's gadget function stalled
+in the drain in each of the three rows with an event (3 of 3); with
+this one those three and the row with no event passed (4 of 4), with
+no kernel reports; the USB/IP client retried its reconnect once in the
+detach row and nine times in the alternating row, by reading a USB/IP
+effect, not the function's. Run again on this drop's code: drop 6's
+memory device and two-channel scenarios against the gadget function in
+QEMU over `dummy_hcd`, 47 and 9 in each layout, with drop 6's result in
+every row (1.0.0: 49 passed, 4 skipped, 3 showed KI-45; Errata 1: 50
+passed, 5 skipped, 1 showed KI-45), no kernel report. Not run again,
+drop 6's results: the layout check and the channel switch and reset
+scenarios against the gadget function, the host against a model of a
+device, and the hardware runs (the host side's code is drop 6's, the
+gadget function's differs by this fix). Not run on a hardware USB
+device controller.
+The gadget function's KUnit suite on 4 CPUs with KASAN and lockdep,
+on this drop's code: the 1.0.0 layout had one test failure in each
+run (2 runs, 79 passed, 4 skipped, 1 failed:
+`f_obmf_test_reset_at_udc`, a check in the test itself, its fix
+planned for a later drop), with no kernel reports; Errata 1 skips that
+test (1 run, 74 passed, 10 skipped).
+Two cases of the same suite, `f_obmf_test_in_cancel_refill` (new in
+this drop) and `f_obmf_test_out_held`, can fail falsely under a
+schedule no run has shown, more likely with preemption or several
+CPUs: each clears an injected refusal of a receive request before it
+stops the function's retry work, which can queue that request in
+between; a failure of the test only, whose fix is planned for a later
+drop.
 
 ## Drop 6 (2026-12-08)
 

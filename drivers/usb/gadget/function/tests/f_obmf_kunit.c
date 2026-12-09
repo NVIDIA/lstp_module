@@ -190,6 +190,22 @@ struct f_obmf_test {
 	 */
 	bool out_queued[F_OBMF_OUT_REQS];
 	bool out_kept[F_OBMF_OUT_REQS];
+	/* when each OUT request was last queued, for the UDC's queue order */
+	int out_seq[F_OBMF_OUT_REQS];
+	int seq;
+	/*
+	 * an IN request the UDC ends with @nuke_in_status after the first OUT
+	 * completion of f_obmf_test_nuke_out()
+	 */
+	struct usb_request *nuke_in;
+	int nuke_in_status;
+	/*
+	 * a disable gives the OUT requests back until none is queued, taking
+	 * new ones meanwhile, as aspeed-vhub's does; endpoint disables that
+	 * found the interface still selected
+	 */
+	bool drain_loop;
+	int disabled_selected;
 	/* a disable ends queued OUT requests with this message, status 0 */
 	const u8 *out_disable_msg;
 	size_t out_disable_len;
@@ -335,6 +351,7 @@ static int f_obmf_test_queue(struct usb_ep *ep, struct usb_request *req)
 				KUNIT_FAIL(t->test,
 					   "OUT request %d queued twice", i);
 			t->out_queued[i] = true;
+			t->out_seq[i] = ++t->seq;
 		}
 		t->requeued++;
 		return 0;
@@ -575,8 +592,10 @@ static int f_obmf_test_ep_disable(struct usb_ep *ep)
 {
 	struct f_obmf_test *t = ep->driver_data;
 	struct usb_request *req;
-	int i;
+	int i, pass = 0;
 
+	if (t->opts->active)
+		t->disabled_selected++;
 	if (ep == &t->in_ep) {
 		if (t->in_kept_flush)
 			return 0;
@@ -603,6 +622,22 @@ static int f_obmf_test_ep_disable(struct usb_ep *ep)
 			req->actual = t->out_disable_len;
 		}
 		f_obmf_out_complete(ep, req);
+	}
+	if (!t->drain_loop)
+		return 0;
+	for (i = 0; i < F_OBMF_OUT_REQS; i++) {
+		if (!t->out_queued[i] || t->out_kept[i])
+			continue;
+		if (++pass > 2 * F_OBMF_OUT_REQS) {
+			KUNIT_FAIL(t->test, "disable livelock");
+			return 0;
+		}
+		t->out_queued[i] = false;
+		req = &t->out_req[i];
+		req->status = -ESHUTDOWN;
+		req->actual = 0;
+		f_obmf_out_complete(ep, req);
+		i = -1;
 	}
 	return 0;
 }
@@ -708,7 +743,10 @@ static void f_obmf_test_out_done(struct f_obmf_test *t, int i, int status,
 	f_obmf_out_complete(&t->out_ep, req);
 }
 
-/* Each OUT request is in one place: at the UDC, on out_free or out_held */
+/*
+ * Each OUT request is in one place: at the UDC, on out_free, out_held or
+ * out_cancelled
+ */
 static void f_obmf_test_out_places(struct kunit *test, struct f_obmf_test *t)
 {
 	int n[F_OBMF_OUT_REQS] = {};
@@ -726,10 +764,53 @@ static void f_obmf_test_out_places(struct kunit *test, struct f_obmf_test *t)
 			if (i >= 0)
 				n[i]++;
 		}
+		list_for_each_entry(req, &t->obmf->out_cancelled, list) {
+			i = f_obmf_test_out_idx(t, req);
+			if (i >= 0)
+				n[i]++;
+		}
 	}
 	for (i = 0; i < F_OBMF_OUT_REQS; i++)
 		KUNIT_EXPECT_EQ_MSG(test, n[i] + t->out_queued[i], 1,
 				    "OUT request %d", i);
+}
+
+/*
+ * As a UDC that empties the OUT endpoint by giving back its first queued
+ * request with @status until none is left, taking new ones meanwhile
+ * (ast_vhub_nuke() at a pull-down). After the first completion, @nuke_in
+ * ends with @nuke_in_status, as an IN completion may come in the window
+ * the UDC drops its lock for each completion. Returns the completions;
+ * more than @bound fails the case: the UDC would never stop.
+ */
+static int f_obmf_test_nuke_out(struct f_obmf_test *t, int status, int bound)
+{
+	struct usb_request *in;
+	int n = 0, i, first;
+
+	for (;;) {
+		first = -1;
+		for (i = 0; i < F_OBMF_OUT_REQS; i++) {
+			if (t->out_queued[i] &&
+			    (first < 0 || t->out_seq[i] < t->out_seq[first]))
+				first = i;
+		}
+		if (first < 0)
+			return n;
+		if (++n > bound) {
+			KUNIT_FAIL(t->test,
+				   "nuke livelock after %d completions", bound);
+			return n;
+		}
+		f_obmf_test_out_done(t, first, status, NULL, 0);
+		in = t->nuke_in;
+		if (in) {
+			t->nuke_in = NULL;
+			in->status = t->nuke_in_status;
+			in->actual = 0;
+			f_obmf_in_complete(&t->in_ep, in);
+		}
+	}
 }
 
 /* No retry runs once the case's function is gone */
@@ -774,6 +855,7 @@ static struct f_obmf_test *f_obmf_test_init(struct kunit *test)
 	INIT_LIST_HEAD(&t->obmf->in_ready);
 	INIT_LIST_HEAD(&t->obmf->out_held);
 	INIT_LIST_HEAD(&t->obmf->out_free);
+	INIT_LIST_HEAD(&t->obmf->out_cancelled);
 	/* As a bind leaves it: enabled */
 	INIT_DELAYED_WORK(&t->obmf->out_retry, f_obmf_out_retry);
 	t->obmf->retry_ms = F_OBMF_RETRY_MS;
@@ -2021,6 +2103,247 @@ static void f_obmf_test_out_owner(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t->out_queued[1]);
 	KUNIT_EXPECT_EQ(test, t->requeued, F_OBMF_OUT_REQS + 4);
 	KUNIT_EXPECT_EQ(test, t->nsent, 0);
+	f_obmf_test_out_places(test, t);
+}
+
+/* The bound of f_obmf_test_nuke_out(): each request given back twice */
+#define F_OBMF_TEST_NUKE_BOUND (2 * F_OBMF_OUT_REQS)
+
+/*
+ * The UDC empties the OUT endpoint with @status while the interface is
+ * selected: each request comes back once and waits on out_cancelled; no
+ * send, retry or IN completion queues one, and the next selection queues
+ * both
+ */
+static void f_obmf_test_nuke_status(struct kunit *test, int status)
+{
+	struct f_obmf_test *t = f_obmf_test_init(test);
+	struct f_obmf *obmf = t->obmf;
+	struct usb_request *in = &t->in_req[0];
+	int calls;
+
+	f_obmf_test_alt(test, t);
+	KUNIT_ASSERT_EQ(test, t->requeued, F_OBMF_OUT_REQS);
+	calls = t->out_calls;
+	KUNIT_EXPECT_EQ(test,
+			f_obmf_test_nuke_out(t, status, F_OBMF_TEST_NUKE_BOUND),
+			F_OBMF_OUT_REQS);
+	KUNIT_EXPECT_EQ(test, t->out_calls, calls);
+	KUNIT_EXPECT_EQ(test, list_count_nodes(&obmf->out_cancelled),
+			F_OBMF_OUT_REQS);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&obmf->out_retry));
+	f_obmf_test_out_places(test, t);
+
+	/* A send's refill, the retry and an IN completion leave them */
+	scoped_guard(spinlock_irqsave, &t->opts->read_spinlock)
+		f_obmf_out_refill(obmf);
+	f_obmf_out_retry(&obmf->out_retry.work);
+	scoped_guard(spinlock_irqsave, &t->opts->read_spinlock)
+		list_del_init(&in->list);
+	in->status = 0;
+	f_obmf_in_complete(&t->in_ep, in);
+	KUNIT_EXPECT_EQ(test, t->out_calls, calls);
+	f_obmf_test_out_places(test, t);
+
+	KUNIT_ASSERT_EQ(test, f_obmf_set_alt(&obmf->func, 0, 0), 0);
+	KUNIT_EXPECT_TRUE(test, list_empty(&obmf->out_cancelled));
+	KUNIT_EXPECT_TRUE(test, t->out_queued[0]);
+	KUNIT_EXPECT_TRUE(test, t->out_queued[1]);
+	KUNIT_EXPECT_EQ(test, t->requeued, 2 * F_OBMF_OUT_REQS);
+	f_obmf_test_out_places(test, t);
+}
+
+static void f_obmf_test_nuke_shutdown(struct kunit *test)
+{
+	f_obmf_test_nuke_status(test, -ESHUTDOWN);
+}
+
+static void f_obmf_test_nuke_reset(struct kunit *test)
+{
+	f_obmf_test_nuke_status(test, -ECONNRESET);
+}
+
+static void f_obmf_test_nuke_aborted(struct kunit *test)
+{
+	f_obmf_test_nuke_status(test, -ECONNABORTED);
+}
+
+/*
+ * An answer's IN transfer ends with @in_status during the nuke: it queues
+ * no OUT request
+ */
+static void f_obmf_test_nuke_in_status(struct kunit *test, int in_status)
+{
+	struct f_obmf_test *t = f_obmf_test_init(test);
+	struct f_obmf *obmf = t->obmf;
+	int calls;
+
+	f_obmf_test_alt(test, t);
+	/* The host has not read a channel 0 answer: at the UDC */
+	t->hold_in = true;
+	f_obmf_test_mmio_read(t, OBMF_MMIO_SHORT_READ, 0, 2);
+	KUNIT_ASSERT_EQ(test, t->nkept, 1);
+	t->nkept = 0;
+	t->nuke_in = t->in_kept[0];
+	t->nuke_in_status = in_status;
+	calls = t->out_calls;
+	KUNIT_EXPECT_EQ(test,
+			f_obmf_test_nuke_out(t, -ESHUTDOWN,
+					     F_OBMF_TEST_NUKE_BOUND),
+			F_OBMF_OUT_REQS);
+	KUNIT_EXPECT_NULL(test, t->nuke_in);
+	KUNIT_EXPECT_EQ(test, t->out_calls, calls);
+	KUNIT_EXPECT_EQ(test, list_count_nodes(&obmf->out_cancelled),
+			F_OBMF_OUT_REQS);
+	f_obmf_test_out_places(test, t);
+}
+
+static void f_obmf_test_nuke_in_reset(struct kunit *test)
+{
+	f_obmf_test_nuke_in_status(test, -ECONNRESET);
+}
+
+static void f_obmf_test_nuke_in_shutdown(struct kunit *test)
+{
+	f_obmf_test_nuke_in_status(test, -ESHUTDOWN);
+}
+
+/*
+ * Request 0 is still at the UDC from the setting before when the UDC
+ * empties the endpoint: it is queued again once, under the new count, and
+ * comes back with the other
+ */
+static void f_obmf_test_nuke_stale(struct kunit *test)
+{
+	struct f_obmf_test *t = f_obmf_test_init(test);
+	struct f_obmf *obmf = t->obmf;
+	int calls;
+
+	f_obmf_test_alt(test, t);
+	t->out_kept[0] = true;
+	KUNIT_ASSERT_EQ(test, f_obmf_set_alt(&obmf->func, 0, 0), 0);
+	KUNIT_ASSERT_TRUE(test, t->out_queued[0]);
+	KUNIT_ASSERT_TRUE(test, t->out_queued[1]);
+	KUNIT_ASSERT_NE(test, *f_obmf_out_stamp(obmf, &t->out_req[0]),
+			t->opts->setting);
+	calls = t->out_calls;
+	KUNIT_EXPECT_EQ(test,
+			f_obmf_test_nuke_out(t, -ESHUTDOWN,
+					     F_OBMF_TEST_NUKE_BOUND),
+			F_OBMF_OUT_REQS + 1);
+	KUNIT_EXPECT_EQ(test, t->out_calls, calls + 1);
+	KUNIT_EXPECT_EQ(test, t->opts->stats.rx_stale, 0);
+	KUNIT_EXPECT_EQ(test, list_count_nodes(&obmf->out_cancelled),
+			F_OBMF_OUT_REQS);
+	f_obmf_test_out_places(test, t);
+}
+
+/*
+ * One transfer cancelled on a selected interface: its request waits for
+ * the next selection, while the other's normal completions queue it
+ * again each time
+ */
+static void f_obmf_test_cancel_one(struct kunit *test)
+{
+	struct f_obmf_test *t = f_obmf_test_init(test);
+	struct f_obmf *obmf = t->obmf;
+	u8 msg[12] = { 0, 0, 8, 0, OBMF_MMIO_SHORT_READ, 0, 0, 0, 0, 0, 2, 0 };
+	int i;
+
+	f_obmf_test_alt(test, t);
+	f_obmf_test_out_done(t, 0, -ECONNRESET, NULL, 0);
+	for (i = 0; i < 3; i++) {
+		f_obmf_test_out_done(t, 1, 0, msg, sizeof(msg));
+		KUNIT_EXPECT_TRUE(test, t->out_queued[1]);
+	}
+	KUNIT_EXPECT_EQ(test, t->nsent, 3);
+	f_obmf_test_ch0_ans(t, OBMF_MMIO_SHORT_READ, 0, 2);
+	f_obmf_out_retry(&obmf->out_retry.work);
+	KUNIT_EXPECT_FALSE(test, t->out_queued[0]);
+	KUNIT_EXPECT_EQ(test, t->requeued, F_OBMF_OUT_REQS + 3);
+	f_obmf_test_out_places(test, t);
+
+	KUNIT_ASSERT_EQ(test, f_obmf_set_alt(&obmf->func, 0, 0), 0);
+	KUNIT_EXPECT_TRUE(test, t->out_queued[0]);
+	KUNIT_EXPECT_TRUE(test, t->out_queued[1]);
+	KUNIT_EXPECT_TRUE(test, list_empty(&obmf->out_cancelled));
+	f_obmf_test_out_places(test, t);
+}
+
+/*
+ * A cancelled IN transfer does not queue the OUT request the UDC refused;
+ * the next IN completion that is not cancelled does
+ */
+static void f_obmf_test_in_cancel_refill(struct kunit *test)
+{
+	static const int st[] = { -ESHUTDOWN, -ECONNRESET, -ECONNABORTED };
+	struct f_obmf_test *t = f_obmf_test_init(test);
+	struct f_obmf *obmf = t->obmf;
+	u8 msg[12] = { 0, 0, 8, 0, OBMF_MMIO_SHORT_READ, 0, 0, 0, 0, 0, 2, 0 };
+	struct usb_request *in;
+	int calls, i;
+
+	f_obmf_test_alt(test, t);
+	/* The answer stays at the UDC until the case ends it */
+	t->hold_in = true;
+	t->out_queue_err = -EINVAL;
+	f_obmf_test_out_done(t, 1, 0, msg, sizeof(msg));
+	t->out_queue_err = 0;
+	cancel_delayed_work_sync(&obmf->out_retry);
+	KUNIT_ASSERT_FALSE(test, t->out_queued[1]);
+	KUNIT_ASSERT_EQ(test, list_count_nodes(&obmf->out_free), 1);
+	KUNIT_ASSERT_EQ(test, t->nkept, 1);
+	in = t->in_kept[0];
+	t->nkept = 0;
+	calls = t->out_calls;
+	for (i = 0; i < ARRAY_SIZE(st); i++) {
+		in->status = st[i];
+		f_obmf_in_complete(&t->in_ep, in);
+		KUNIT_EXPECT_EQ_MSG(test, t->out_calls, calls, "IN status %d",
+				    st[i]);
+		scoped_guard(spinlock_irqsave, &t->opts->read_spinlock)
+			list_del_init(&in->list);
+	}
+	f_obmf_test_out_places(test, t);
+	in->status = 0;
+	f_obmf_in_complete(&t->in_ep, in);
+	KUNIT_EXPECT_EQ(test, t->out_calls, calls + 1);
+	KUNIT_EXPECT_TRUE(test, t->out_queued[1]);
+	f_obmf_test_out_places(test, t);
+}
+
+/*
+ * A selection and a disable deselect the interface before they disable
+ * the endpoints, so that the completions the disables run queue nothing,
+ * on a UDC that keeps taking requests until its endpoint is empty
+ */
+static void f_obmf_test_disable_order(struct kunit *test)
+{
+	struct f_obmf_test *t = f_obmf_test_init(test);
+	struct f_obmf *obmf = t->obmf;
+
+	f_obmf_test_alt(test, t);
+	t->drain_loop = true;
+	/* An answer the host has not read: at the UDC */
+	t->hold_in = true;
+	f_obmf_test_mmio_read(t, OBMF_MMIO_SHORT_READ, 0, 2);
+	KUNIT_ASSERT_EQ(test, t->nkept, 1);
+	KUNIT_ASSERT_EQ(test, f_obmf_set_alt(&obmf->func, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, t->disabled_selected, 0);
+	KUNIT_EXPECT_EQ(test, t->nkept, 0);
+	KUNIT_EXPECT_TRUE(test, t->out_queued[0]);
+	KUNIT_EXPECT_TRUE(test, t->out_queued[1]);
+	KUNIT_EXPECT_EQ(test, t->requeued, 2 * F_OBMF_OUT_REQS);
+	f_obmf_test_out_places(test, t);
+
+	f_obmf_disable(&obmf->func);
+	KUNIT_EXPECT_EQ(test, t->disabled_selected, 0);
+	KUNIT_EXPECT_EQ(test, list_count_nodes(&obmf->out_free),
+			F_OBMF_OUT_REQS);
+	KUNIT_EXPECT_EQ(test, t->requeued, 2 * F_OBMF_OUT_REQS);
+	f_obmf_test_out_places(test, t);
+	KUNIT_ASSERT_EQ(test, f_obmf_set_alt(&obmf->func, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, t->requeued, 3 * F_OBMF_OUT_REQS);
 	f_obmf_test_out_places(test, t);
 }
 
@@ -4114,6 +4437,7 @@ static void f_obmf_test_in_pool(struct kunit *test)
 	INIT_LIST_HEAD(&o->in_ready);
 	INIT_LIST_HEAD(&o->out_held);
 	INIT_LIST_HEAD(&o->out_free);
+	INIT_LIST_HEAD(&o->out_cancelled);
 	o->msg_len = f_obmf_transfer_size(t->opts);
 	KUNIT_EXPECT_EQ(test, f_obmf_alloc_reqs(o), 0);
 	KUNIT_EXPECT_EQ(test, list_count_nodes(&o->in_free), F_OBMF_IN_REQS);
@@ -6118,6 +6442,15 @@ static struct kunit_case f_obmf_test_cases[] = {
 	KUNIT_CASE(f_obmf_test_set_alt),
 	KUNIT_CASE(f_obmf_test_set_alt_fails),
 	KUNIT_CASE(f_obmf_test_out_owner),
+	KUNIT_CASE(f_obmf_test_nuke_shutdown),
+	KUNIT_CASE(f_obmf_test_nuke_reset),
+	KUNIT_CASE(f_obmf_test_nuke_aborted),
+	KUNIT_CASE(f_obmf_test_nuke_in_reset),
+	KUNIT_CASE(f_obmf_test_nuke_in_shutdown),
+	KUNIT_CASE(f_obmf_test_nuke_stale),
+	KUNIT_CASE(f_obmf_test_cancel_one),
+	KUNIT_CASE(f_obmf_test_in_cancel_refill),
+	KUNIT_CASE(f_obmf_test_disable_order),
 	KUNIT_CASE(f_obmf_test_queue_window),
 	KUNIT_CASE_SLOW(f_obmf_test_out_retry),
 	KUNIT_CASE(f_obmf_test_out_disable_data),

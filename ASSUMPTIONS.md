@@ -1779,12 +1779,18 @@ platform as a whole.
   writers can mix their images and either close commits a full stage.
   Without `CONFIG_MTD_PARTITIONED_MASTER` a write open that reached a
   device which took the number between the opens is refused, but its
-  close still syncs that device, which with no other writer commits
-  nothing; a registration change is what can put another device on the
-  number, so no MTD device may be added or removed on that side from
-  the pick to the end of the write; with 32-bit inode numbers the inode
-  number can come back after a wrap, so the check holds for a bench
-  procedure, not as a lasting identity.
+  close still syncs that device. A registration change is what can put
+  another device on the number, so a write by hand or on the bench
+  keeps every MTD device on that side as it is from the pick to the end
+  of the write (no connect, bind, channel switch or flash change). A
+  provisioning that starts at each MTD device's `add` event cannot keep
+  that rule, since a bind during its run can add a device; it relies on
+  one writer at a time instead (run it under a lock): a device added
+  during the run has nothing written to it, since each MTD device starts
+  with an empty record of the bytes written and its own run waits for
+  the lock, so the sync of a refused write open commits nothing. With
+  32-bit inode numbers the inode number can come back after a wrap, so
+  the check holds for a bench procedure, not as a lasting identity.
 - If your setup differs: a reader by number or name, or one that finds
   it under its parent and then opens its path or nvmem view again, may
   open another MTD device, or a held one that reads `ENODEV`.

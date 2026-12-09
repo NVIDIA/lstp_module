@@ -179,8 +179,11 @@ struct f_obmf_ch_type {
  *	queues @in_ready before it returns
  * @out_held: OUT messages waiting for an IN request for their answer
  * @out_free: OUT requests neither queued, in their completion nor in
- *	@out_held; each OUT request is in one of these places, and moves
- *	between them under read_spinlock
+ *	@out_held or @out_cancelled; each OUT request is in one of these
+ *	places, and moves between them under read_spinlock
+ * @out_cancelled: OUT requests queued under the setting still current at
+ *	their completion, whose transfer the UDC cancelled, shut down or
+ *	aborted; queued again only at the next selection of the interface
  * @out_stamp: the instance's setting count each OUT request was last
  *	queued under, by its index in @out_req
  * @out_retry: queues @out_free again after a refusal, as no completion or
@@ -205,6 +208,7 @@ struct f_obmf {
 	bool in_busy;
 	struct list_head out_held;
 	struct list_head out_free;
+	struct list_head out_cancelled;
 	unsigned int out_stamp[F_OBMF_OUT_REQS];
 	struct delayed_work out_retry;
 	unsigned int retry_ms;
@@ -1300,9 +1304,10 @@ static void f_obmf_out_again(struct f_obmf *obmf, struct usb_request *req)
 
 /*
  * The OUT requests the UDC refused are queued again, once, while the
- * function's interface is selected: from each completion and each send,
- * so that a refusal does not shrink the pool until the interface is next
- * selected
+ * function's interface is selected: from each send and each completion,
+ * except an OUT one cancelled under the current setting and a cancelled
+ * IN one, so that a refusal does not shrink the pool until the interface
+ * is next selected
  */
 static void f_obmf_out_refill(struct f_obmf *obmf)
 {
@@ -1408,24 +1413,55 @@ static void f_obmf_park(struct f_obmf *obmf, struct usb_request *req)
 }
 
 /*
- * A request given back or ended by the UDC while the function is not the
- * selected one, or at a disconnect, waits on @out_free for the next
- * selection of the interface or the next refill. One queued before the
- * current setting holds data of an interface that was reset since, if
- * any: it is dropped unread, and the request queued again.
+ * The UDC cancelled the transfer (-ECONNRESET), or shut down (-ESHUTDOWN)
+ * or reset (-ECONNABORTED) the endpoint; some UDCs also end a transfer
+ * that met a bus or DMA error with -ECONNRESET or -ECONNABORTED
+ */
+static bool f_obmf_cancelled(int status)
+{
+	return status == -ECONNRESET || status == -ESHUTDOWN ||
+	       status == -ECONNABORTED;
+}
+
+/*
+ * A request given back while the function is not the selected one waits
+ * on @out_free for the next selection of the interface. One queued before
+ * the current setting holds data of an interface that was reset since, if
+ * any: it is dropped unread, and the request queued again, whatever its
+ * status, as the selection left it to do.
+ *
+ * One queued under the current setting and cancelled waits on
+ * @out_cancelled for the next selection, and its completion queues
+ * nothing: a UDC may empty an endpoint by giving back its requests one at
+ * a time until none is left, still taking new ones meanwhile (aspeed-vhub
+ * does at a pull-down, before it disables the device), so a request
+ * queued from such a completion would come back at once, and the UDC
+ * would never stop. Other OUT requests may still be queued while it
+ * empties the endpoint: a stale one here, a held one once an IN request
+ * is free for its answer, a refused one from the retry, a send or another
+ * completion. Each one the UDC takes comes back once more, and if it is
+ * cancelled, or the interface is no longer selected, that completion
+ * queues nothing. A cancel on a link that stays up parks the request the
+ * same way, until the host selects the interface again.
  */
 static void f_obmf_out_complete(struct usb_ep *ep, struct usb_request *req)
 {
 	struct f_obmf *obmf = req->context;
 	struct f_obmf_opts *opts = obmf->opts;
+	bool stale;
 
 	guard(spinlock_irqsave)(&opts->read_spinlock);
 	if (opts->active != obmf) {
 		list_add_tail(&req->list, &obmf->out_free);
 		return;
 	}
+	stale = *f_obmf_out_stamp(obmf, req) != opts->setting;
+	if (!stale && f_obmf_cancelled(req->status)) {
+		list_add_tail(&req->list, &obmf->out_cancelled);
+		return;
+	}
 	f_obmf_out_refill(obmf);
-	if (*f_obmf_out_stamp(obmf, req) != opts->setting) {
+	if (stale) {
 		if (!req->status)
 			opts->stats.rx_stale++;
 		f_obmf_out_again(obmf, req);
@@ -1438,10 +1474,6 @@ static void f_obmf_out_complete(struct usb_ep *ep, struct usb_request *req)
 		else
 			f_obmf_out_again(obmf, req);
 		break;
-	case -ECONNRESET:
-	case -ESHUTDOWN:
-		list_add_tail(&req->list, &obmf->out_free);
-		return;
 	default:
 		/* OBMF-ICP over USB 1.0, 8.1: a broken transfer is discarded */
 		opts->stats.rx_malformed++;
@@ -1475,7 +1507,15 @@ static void f_obmf_in_complete(struct usb_ep *ep, struct usb_request *req)
 	}
 	if (ch && ch->rd_req == req)
 		ch->rd_req = NULL;
-	f_obmf_out_refill(obmf);
+	/*
+	 * A cancelled transfer refills nothing: the refused OUT requests are
+	 * left to the retry, which runs while the interface stays selected.
+	 * The held messages are still handled below while an IN request is
+	 * free for the answer, and their OUT requests queued again; the IN
+	 * messages ready are sent
+	 */
+	if (!f_obmf_cancelled(req->status))
+		f_obmf_out_refill(obmf);
 	/* A message held for want of an IN request is answered now */
 	while (opts->active == obmf) {
 		out = list_first_entry_or_null(&obmf->out_held,
@@ -1633,8 +1673,9 @@ static int f_obmf_set_alt(struct usb_function *f, unsigned int intf,
 	 * The IN requests stay on their lists: disabling the endpoint gave
 	 * the queued ones back, one a UDC kept goes back to its list when it
 	 * completes, and a sender may still hold one. Of the OUT requests,
-	 * only those on @out_free are queued: one whose completion has not run
-	 * yet queues itself, so none is queued twice.
+	 * those on @out_free, @out_held and @out_cancelled are queued: one
+	 * whose completion has not run yet queues itself, so none is queued
+	 * twice.
 	 */
 	guard(spinlock)(&opts->read_spinlock);
 	/* Before the queue calls, so that a refusal among them arms it anew */
@@ -1642,6 +1683,7 @@ static int f_obmf_set_alt(struct usb_function *f, unsigned int intf,
 	obmf->retry_ms = F_OBMF_RETRY_MS;
 	f_obmf_in_drop_ready(obmf);
 	list_splice_tail_init(&obmf->out_held, &obmf->out_free);
+	list_splice_tail_init(&obmf->out_cancelled, &obmf->out_free);
 	dev_dbg(opts->parent, "obmf: interface up, messages up to %zu bytes\n",
 		obmf->msg_len);
 	opts->active = obmf;
@@ -1680,6 +1722,7 @@ static void f_obmf_free_reqs(struct f_obmf *obmf)
 	INIT_LIST_HEAD(&obmf->in_ready);
 	INIT_LIST_HEAD(&obmf->out_held);
 	INIT_LIST_HEAD(&obmf->out_free);
+	INIT_LIST_HEAD(&obmf->out_cancelled);
 }
 
 static struct usb_request *
@@ -3038,6 +3081,7 @@ static struct usb_function *f_obmf_alloc(struct usb_function_instance *fi)
 	INIT_LIST_HEAD(&obmf->in_ready);
 	INIT_LIST_HEAD(&obmf->out_held);
 	INIT_LIST_HEAD(&obmf->out_free);
+	INIT_LIST_HEAD(&obmf->out_cancelled);
 	/* Enabled by each bind, disabled by each unbind */
 	INIT_DELAYED_WORK(&obmf->out_retry, f_obmf_out_retry);
 	disable_delayed_work(&obmf->out_retry);

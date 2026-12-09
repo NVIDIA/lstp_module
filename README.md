@@ -1,4 +1,4 @@
-# OBMF-ICP over USB: Linux drivers (evaluation drop 6)
+# OBMF-ICP over USB: Linux drivers (evaluation drop 7)
 
 This is a Linux driver for USB devices that implement the OCP Open
 Boot and Management Framework Interface Consolidation Protocol
@@ -21,8 +21,9 @@ the driver, so the function drivers and user space see OBMF-ICP only.
 
 ## Status
 
-This is the sixth evaluation drop of work in progress toward upstream
-Linux. It is not a release. Module names, device names, sysfs, configfs
+This is the seventh evaluation drop of work in progress toward upstream
+Linux: drop 6 with one fix of the gadget function (`CHANGELOG.md`).
+It is not a release. Module names, device names, sysfs, configfs
 and debugfs files, and the in-kernel interface for function drivers can
 still change, before or during upstream review. We share it to get your
 feedback on the design, the requirements on devices and firmware
@@ -355,6 +356,75 @@ taints the kernel. `TESTING.md` covers loading and checking them.
 what was tested for every drop; this section describes the changes
 you act on.
 
+Drop 7 over drop 6: code changes in the gadget function only. The
+gadget function is validated for one USB device controller, the Aspeed
+vhub device controller (aspeed-vhub), by these checks only: a reading
+of the mainline aspeed-vhub driver, KUnit with a stand-in controller,
+and a USB/IP software controller (usbip-vudc) in QEMU, where drop 6
+hung in the drain and this drop did not. Confirmation on the target
+hardware, with its vendor kernel, is pending: no hardware USB device
+controller was tested with this drop. `KNOWN-ISSUES.md` lists what
+applies on other controllers.
+
+- The fix addresses the aspeed-vhub pull-down requeue loop behind the
+  reported hang at an unbind of the gadget (`echo > UDC`) or a
+  reboot, present in drop 6: a receive request of the current
+  interface setting that the controller gives back cancelled, shut
+  down or aborted while it drains the endpoint is no longer queued
+  again from its completion (`CHANGELOG.md`, drop 7).
+- A receive transfer of the current interface setting that the
+  controller cancels, shuts down or aborts now waits for the host's
+  next selection of the interface. On a controller that ends a
+  transfer so on a link that stays up (dwc3 after a bus error, lpc32xx
+  or the Xilinx controller after a DMA error), the function receives
+  nothing once both receive requests have ended so (on lpc32xx one DMA
+  error may be enough: after it, lpc32xx does not start the next
+  queued request), until the host selects the interface again. The
+  function has no counter or log line for the waiting requests; the
+  lpc32xx and Xilinx controller drivers log the DMA error itself.
+  Reconnect or re-enumerate the device so that the host selects the
+  interface again (a `SET_CONFIGURATION` or `SET_INTERFACE` that
+  succeeds, or an unbind and bind of the gadget); a bus reset alone,
+  without that selection, leaves the device unconfigured
+  (`KNOWN-ISSUES.md`).
+- Three known issues of drop 6's gadget function on other controllers
+  are new in `KNOWN-ISSUES.md`: on dwc3, the Xilinx controller and
+  PXA25x, a receive transfer given back inside the queue call can hang
+  the function on its own lock; on dwc2, a read sent while the host
+  has the bus suspended fails at once; on Tegra XUDC, a drain after a
+  babble or a stopped endpoint can still requeue without end: do not
+  use the gadget function on Tegra XUDC until a later drop.
+- One known issue on the host side, present in every earlier drop,
+  is new in `KNOWN-ISSUES.md`: a bulk IN error as the host starts
+  reception can fail a system resume or a bind; bind the interface
+  again through sysfs, or replug the device.
+- One known issue of drop 6's host side with LSTP devices is new in
+  `KNOWN-ISSUES.md`: the late answer to a request that timed out is
+  translated back with another request's lengths. No wrong data
+  reaches a caller; read a GPIO channel's `protocol_errors` that rose
+  with its `timeouts` as this issue. OBMF-ICP devices and builds
+  without LSTP are not affected.
+- Another known issue of drop 6's host side with LSTP devices is new
+  in `KNOWN-ISSUES.md`: the late answer to a configuration read at
+  discovery or an I2C bus recovery that timed out is translated as if
+  it answered a translated request. No wrong data reaches a caller;
+  read a count of 1 in `protocol_errors` on channel 0 next to the log
+  line "discovery: late response, retrying" as this issue. OBMF-ICP
+  devices and builds without LSTP are not affected.
+- One rule in `ASSUMPTIONS.md` changed, in the assumption on how
+  readers find this driver's MTD devices: a provisioning that writes
+  the MTD device at its `add` event (a udev rule, for example) runs
+  one writer at a time, under a lock, since a bind during its run can
+  add a device; a write by hand or on the bench still keeps every MTD
+  device on that side as it is from the pick to the end of the write.
+
+Please confirm on your BMC that unbinding the gadget (`echo > UDC`)
+completes, that the BMC boots again after a reboot, and that host
+traffic resumes after the gadget is bound again.
+
+Everything below came with drop 6, over drop 5, and is in this drop
+too.
+
 The memory device host, new in this drop:
 
 - `obmf_memdev_host.ko` serves each memory device channel the device
@@ -398,7 +468,8 @@ The memory device host, new in this drop:
   image takes the channel off, answers every read of the old image and
   switches it on again with the new one. The image is lost when the
   driver unbinds: write it again after each bind (a udev rule on the MTD
-  device's `add` can do that). In the Errata 1 build a channel whose
+  device's `add` can do that, one run at a time under a lock:
+  `ASSUMPTIONS.md`). In the Errata 1 build a channel whose
   RUNTIME_CONFIG_SUPPORTED reads 0 is the device's to switch: it may
   read before the first image, answered busy, and a new image goes in
   place while it may read (`KNOWN-ISSUES.md`).
@@ -561,8 +632,30 @@ line: reset or replug then as well.
 
 ## What was tested
 
-These modules, built from this tree:
+These modules, built from this tree. The gadget function's KUnit
+runs, with its new cases for the fix of the unbind hang, and the
+usbip-vudc run below are this drop's, run on its code before a
+comment-only revision of the fix, and so are the host suites (418
+cases, 518 with LSTP, passed except the 15 cases that the 1.0.0 layout
+skips, no kernel report: `CHANGELOG.md`, "Tested on"), and so are
+the builds (W=1, on five kernels, each in both layouts, 0 warnings);
+the memory device and two-channel scenarios against the gadget
+function below were run again on this drop's code, with drop 6's
+result in every row. Drop 6's results, not run again: the layout
+check and the channel switch and reset scenarios against the gadget
+function, the host against a model of a device, and the hardware
+runs; the host side's code is the same, the gadget function's differs
+by the fix.
 
+- The fix of the unbind hang in a QEMU guest at v7.3-rc6 with KASAN,
+  lock debugging and two CPUs: the gadget function on usbip-vudc, read
+  by the memory device host over `vhci_hcd` under traffic. With drop
+  6's gadget function the unbind row, the detach row and the row of 40
+  alternating unbinds and detaches each hung in the drain (the last at
+  its first unbind); with this one those three and a row with no event
+  passed, no kernel report; the USB/IP client retried its reconnect
+  once in the detach row and nine times in the alternating row, by
+  reading a USB/IP effect.
 - KUnit on x86_64 at Linux v7.3-rc6: the native suites with the I2C,
   serial, GPIO and SPI drivers and the memory device host built in,
   and with LSTP, each with the 1.0.0 layout and with Errata 1: 418
@@ -576,7 +669,9 @@ These modules, built from this tree:
   (arm64), without and with LSTP, and the `memdev-host` profile: 0
   warnings; the build stop on a kernel without the auxiliary bus.
 - The memory device host against the gadget function
-  and its MTD driver of this tree, both in one QEMU guest at v7.3-rc6
+  and its MTD driver (of this tree for the memory device and
+  two-channel scenarios; drop 6's for the layout check and the channel
+  switch and reset scenarios), both in one QEMU guest at v7.3-rc6
   with KASAN and lockdep, over `dummy_hcd`, with the 1.0.0 layout and
   with Errata 1 on both sides: the memory device scenarios (bind,
   image and new image, read-only access, an image past the end, host
@@ -605,10 +700,12 @@ These modules, built from this tree:
   answers the channel reset write before it resets (our gadget
   function resets first). No kernel report.
 - The gadget function and its MTD driver: KUnit at Linux v7.3-rc6 with
-  both layouts, 86 cases, 75 of them the gadget function's, also run
+  both layouts, 95 cases, 84 of them the gadget function's, also run
   alone (1 skipped without the MTD driver built in), and in each layout
-  the cases of the other layout's rules skipped (3 in the 1.0.0 build, 9
-  in the Errata 1 build); the gadget function built with `W=1 C=1`
+  the cases of the other layout's rules skipped (with the MTD driver 3
+  in the 1.0.0 build, 9 in the Errata 1 build; the gadget function
+  alone 4 in the 1.0.0 build, 10 in the Errata 1 build); the gadget
+  function built with `W=1 C=1`
   against Linux v7.3-rc6 and v6.18.34 (x86_64) and the Raspberry Pi 6.12
   kernel (arm64), its MTD driver against the Raspberry Pi 6.12 kernel, 0
   warnings, and the `gadget` profile against Linux v7.3-rc6.
@@ -632,7 +729,7 @@ on a device (KUnit runs it on the fake transport); `obmf/state` and
 its uevents on a device; a held channel after a real response timeout
 on a device; the channel reset of a memory device channel on a device;
 the gadget function on a hardware USB device controller (it has run
-only on `dummy_hcd`); a mixed pair of layouts
+only on `dummy_hcd`, and on usbip-vudc in QEMU for the unbind fix); a mixed pair of layouts
 on hardware; a build against a kernel header package, and the
 `TESTING.md` recipes as a whole (their copy steps were replayed into
 a clean Linux v7.3-rc6 tree and checked with the preprocessor only,

@@ -1117,9 +1117,26 @@ next completion or send (`rx_requeue`, `rx_requeue_fail`), and, when
 nothing else comes, by a retry from 10 ms, doubling up to once a
 minute while the interface stays selected; if the controller still
 refuses after 1 s, one warning per binding says so (`obmf: OUT
-requests refused by the UDC, retrying`). A host request that finds no
-IN request free waits for one (`obmf: no IN request free, host
-requests wait`, `rx_parked`).
+requests refused by the UDC, retrying`). An OUT completion of the
+current interface setting given back cancelled, shut down or aborted
+(`-ECONNRESET`, `-ESHUTDOWN`, `-ECONNABORTED`) is not queued again: the
+request waits, apart from the others, for the host's next selection of
+the interface. Such a completion, and an IN one given back so, queue
+none of the refused OUT requests either: those are left to the retry
+(only those: an IN one still answers the held messages, queueing their
+OUT requests again, and sends what waits). Other OUT requests can
+still be queued while a controller empties the endpoint: one of an
+earlier setting, which is queued again once, a held one once an IN
+request is free for its answer, and a refused one from the retry, a
+send or another completion, maybe more than once until the controller
+takes it. The bound is per OUT request the controller takes, in the
+same drain and under the same interface setting: when it comes back
+with one of these statuses, or after the interface is deselected, its
+completion queues nothing and nothing queues it again in that drain,
+so the drain ends. Other error statuses still queue the request again
+(`KNOWN-ISSUES.md` has those and the cost on a link that stays up). A
+host request that finds no IN request free waits for one (`obmf: no IN
+request free, host requests wait`, `rx_parked`).
 
 **The register layout.** The function builds its register image in the
 layout of OBMF-ICP 1.0.0, or in that of its Errata 1 (3 Dec 2026),
