@@ -14,16 +14,17 @@ not supported yet. It builds on 6.18 stable releases whose
 `kzalloc_obj()` takes the allocation flags as a required argument
 (v6.18.34), as on those where they are optional.
 
-The gadget function was built against the same kernels as the host
-modules, its MTD driver against Linux v7.3-rc6 and the Raspberry Pi 6.12
-kernel, and both run in KUnit at Linux v7.3-rc6, each time against a
-kernel source and build tree: the gadget function includes
-`drivers/usb/gadget/configfs.h`, which a kernel header package can
-lack, so it may not build against headers alone (there, `make
-OBMF_GADGET=n OBMF_GADGET_MTD=n OBMF_MEMDEV_HOST=n` builds the host
-side). Before Linux 6.19 a configfs item type takes its item
-operations as non-const; the out-of-tree build checks the kernel's
-`configfs.h` and builds for either.
+In drop 7's runs (their sources have not changed since), the gadget
+function was built against the same kernels as the host modules, its MTD
+driver against Linux v7.3-rc6 and the Raspberry Pi 6.12 kernel, and both
+ran in KUnit at Linux v7.3-rc6, each time against a kernel source and
+build tree: the gadget function includes
+`drivers/usb/gadget/configfs.h`, which a kernel header package can lack,
+so it may not build against headers alone (there, `make OBMF_GADGET=n
+OBMF_GADGET_MTD=n OBMF_MEMDEV_HOST=n` builds the host side). Before
+Linux 6.19 a configfs item type takes its item operations as non-const;
+the out-of-tree build checks the kernel's `configfs.h` and builds for
+either.
 
 `compat/obmf-compat.h` lets the same sources build against kernels
 older than v7.3. The out-of-tree `Kbuild` includes it in every file.
@@ -103,6 +104,7 @@ In a kernel tree, `drivers/usb/misc/obmf/Kconfig` has:
 | `CONFIG_USB_OBMF` | tristate | `obmf.ko`; depends on `USB`, selects `AUXILIARY_BUS` |
 | `CONFIG_USB_OBMF_LAYOUT_1_0_0` | bool, default `y` | the register layout of OBMF-ICP 1.0.0; `n` builds for the layout of OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026) ("The register layout", below); depends on `USB_OBMF` |
 | `CONFIG_USB_OBMF_MEMDEV_HOST` | tristate | `obmf_memdev_host.ko`; depends on `USB_OBMF` and `MTD` |
+| `CONFIG_USB_OBMF_MMIO` | tristate | `obmf_mmio.ko`, the MMIO window; depends on `USB_OBMF` |
 | `CONFIG_OBMF_DIALECTS` | bool | the dialect support |
 | `CONFIG_OBMF_LSTP` | bool | LSTP devices; depends on `OBMF_DIALECTS` |
 | `CONFIG_OBMF_KUNIT_TEST` | bool | the KUnit suites; depends on `KUNIT`, selects `DTC` |
@@ -127,32 +129,35 @@ and the MTD entries beside `MTD_INTEL_DG` in
 
 Out of tree, the `make` switches set the same options:
 `OBMF_LAYOUT_1_0_0=n` (the Errata 1 layout; unset or `y`, the 1.0.0
-layout), `OBMF_DIALECTS=y`,
-`OBMF_LSTP=y` (which also sets the dialect support),
-`OBMF_KUNIT_TEST=y` (which needs a kernel with `CONFIG_KUNIT` and
-`CONFIG_DTC`, and with `OBMF_LSTP=y` adds the LSTP suite), and
+layout), `OBMF_DIALECTS=y`, `OBMF_LSTP=y` (which also sets the dialect
+support), `OBMF_KUNIT_TEST=y` (which needs a kernel with `CONFIG_KUNIT`
+and `CONFIG_DTC`, and with `OBMF_LSTP=y` adds the LSTP suite), and
 `OBMF_DEBUG=y`, which builds every file with `DEBUG`. One variable per
 module (`OBMF_CORE`, `OBMF_I2C`, `OBMF_TTY`, `OBMF_GPIO`, `OBMF_SPI`,
-`OBMF_MEMDEV_HOST`) chooses whether it is built: `y` builds it and
-stops the build if the kernel lacks what it needs, `n` leaves it out,
-unset builds it when the kernel can take it; for `OBMF_CORE`,
+`OBMF_MEMDEV_HOST`, `OBMF_MMIO`) chooses whether it is built: `y` builds
+it and stops the build if the kernel lacks what it needs, `n` leaves it
+out, unset builds it when the kernel can take it; for `OBMF_CORE`,
 `OBMF_I2C` and `OBMF_TTY`, "what it needs" is only the core, not
-`CONFIG_USB`, `CONFIG_I2C` or `CONFIG_TTY` (above).
-`OBMF_PROFILE=memdev-host` builds only `obmf.ko` and
-`obmf_memdev_host.ko`, for a bench BMC only ("Memory device channels",
-below); a variable on the `make` line wins over the profile.
-`OBMF_GADGET` (`usb_f_obmf.ko`) and `OBMF_GADGET_MTD` (`mtd_obmf.ko`)
-choose the device modules in the same way; `OBMF_PROFILE=gadget`
-builds them only; add `OBMF_GADGET_MTD=n` except on a bench. The
-out-of-tree build has no switch for the device
-KUnit suites: they run in a kernel tree (`TESTING.md`).
-`OBMF_LAYOUT_1_0_0` chooses their layout as it
-does the host's.
+`CONFIG_USB`, `CONFIG_I2C` or `CONFIG_TTY` (above). With `OBMF_LSTP=y`,
+the MMIO window also serves an LSTP device's vendor MMIO channel unless
+`OBMF_LSTP_VENDOR_MMIO=n` is given; a kernel tree has no option for it
+and leaves the channel unserved. `OBMF_PROFILE=memdev-host` builds only
+`obmf.ko` and `obmf_memdev_host.ko`, for a bench BMC only ("Memory
+device channels", below); a variable on the `make` line wins over the
+profile. `OBMF_GADGET` (`usb_f_obmf.ko`) and `OBMF_GADGET_MTD`
+(`mtd_obmf.ko`) choose the device modules in the same way;
+`OBMF_PROFILE=gadget` builds them only; add `OBMF_GADGET_MTD=n` except
+on a bench. The out-of-tree build has no switch for the device KUnit
+suites: they run in a kernel tree (the drop's `TESTING.md`, "KUnit: the
+gadget function and its MTD driver"; a snapshot's `BRINGUP.md` does not
+run them). `OBMF_LAYOUT_1_0_0` chooses their layout as it does the
+host's.
 
 The KUnit cases of the function drivers and of the memory device host
 are built only when the driver is built into the kernel
 (`CONFIG_I2C_OBMF=y`, `CONFIG_OBMF_TTY=y`, `CONFIG_GPIO_OBMF=y`,
-`CONFIG_SPI_OBMF=y`, `CONFIG_USB_OBMF_MEMDEV_HOST=y`), so an
+`CONFIG_SPI_OBMF=y`, `CONFIG_USB_OBMF_MEMDEV_HOST=y`,
+`CONFIG_USB_OBMF_MMIO=y`), so an
 out-of-tree KUnit build has none of them. `.kunitconfig` enables every
 suite, with the dialects and LSTP. The KUnit build is for test kernels
 only: do not load it on a system that drives real devices. The serial
@@ -225,6 +230,18 @@ through the `new_id` file; the probe refuses it with `-ENODEV`.
 The interface must have:
 
 - a bulk IN and a bulk OUT endpoint (the first of each is used);
+- optionally an Interrupt IN endpoint (the first is used), for the
+  notifications only (OBMF-ICP over USB 1.0, 6), such as a GPIO
+  Interrupt Notify or Interrupt Notify Datagram (OBMF-ICP 1.0.0, 5.4.1).
+  It is read when the functional descriptor's wMaxRdInterruptSize is not
+  0 and fits what the endpoint moves in one service interval (OBMF-ICP
+  over USB 1.0, 5.2). A device without the endpoint sets
+  wMaxRdInterruptSize to 0 and sends its GPIO interrupts on bulk IN; one
+  that has it sends no response there (a response there is dropped). A
+  device whose wMaxRdInterruptSize exceeds the endpoint's packet size
+  ends a message that fills its last packet and is shorter than
+  wMaxRdInterruptSize with a zero-length packet (`ASSUMPTIONS.md`; the
+  specification does not say);
 - the OBMF-ICP functional descriptor (OBMF-ICP over USB 1.0, 5.2) with
   no multimessage support, a version of 1.x, and write and read
   transfer sizes of at least 64 bytes. The host uses at most 4 KiB of
@@ -274,22 +291,31 @@ Messages:
   takes the fields it asked for and drops the rest; a response shorter
   than its fields, or with a payload above the channel's limit, fails
   the request;
-- before discovery, the host reads for at least 1 s what the device
-  still sends for an earlier binding, and drops the responses. It sends
-  the device no `SET_INTERFACE` and no reset, nor does an unbind (which
-  sends only the channel switch-offs and default answers), so a device
-  cannot tell a new binding from the old one. A device request the
-  device still holds, or sends before the host has read the channels,
-  is kept, one per channel, and answered after it (a serial device may
-  send it again; a GPIO Interrupt Notify Datagram, and on an LSTP
-  device any GPIO interrupt, needs no answer and is dropped); if the
-  bind fails, or the interface is unbound, before the channels are
-  read, it is not answered, and the platform
-  resets the USB device or replugs it. An answer the device
-  sends after the drain can answer a request of the new binding; after
-  a request was held or in progress at the unbind or at a transport
-  failure, the platform resets the USB device or replugs it instead of
-  binding again (`KNOWN-ISSUES.md`);
+- before discovery, the host waits until 1 s passes with no late answer,
+  no message for an unknown channel and no early device request, for at
+  most about 30 s (an unbind or a suspend ends the wait at once), and
+  drops the responses the device still sends for an earlier binding
+  meanwhile; the wait does not clear what the device still owes, and a
+  retried discovery pass waits the same way. It sends the device no
+  `SET_INTERFACE` and no reset, nor does an unbind (which sends only the
+  channel switch-offs and default answers), so a device cannot tell a
+  new binding from the old one. A device request the device still holds,
+  or sends before the host has read the channels, is kept, one per
+  channel, and answered after it (a serial device may send it again; a
+  GPIO Interrupt Notify Datagram, and on an LSTP device any GPIO
+  interrupt, needs no answer and is dropped); if the bind fails, or the
+  interface is unbound, before the channels are read, it is not
+  answered, and the platform replugs the USB device, or resets it and
+  then binds the interface if it has no driver (a reset alone does not
+  bind it again) and checks that discovery completed. An answer the
+  device sends after the wait can answer a request of the new binding;
+  after a request was held or in progress at the unbind or at a
+  transport failure, the platform replugs the USB device, or resets it
+  and then, if the interface has no driver (no `driver` link under
+  `/sys/bus/usb/devices/<interface>/`), binds it, and checks that
+  discovery completed, instead of only binding again (a reset alone does
+  not bind an unbound, released or never bound interface;
+  `KNOWN-ISSUES.md`);
 - requests and answers of different channels can follow each other on
   the bulk OUT endpoint without waiting for one another: each is its
   own bulk transfer (OBMF-ICP over USB 1.0, 6). The time a message
@@ -433,19 +459,18 @@ The serial driver expects this of a device:
 - Answer within the wait: the default response timeout (1000 ms) plus
   twice the characters' time on the wire at ten bits a character, the
   same for every request. Without an answer in time the host does not
-  send the characters again: it waits for the late answer, however
-  late, and nothing else is sent on the channel meanwhile; that
-  answer's count says how many characters the device took. At a close,
-  a hangup, a flush or an unbind before the late answer, the host
-  forgets the characters. Within the binding the late answer is then
-  dropped; after an unbind it reaches the next binding, which drops it
-  during its drain before discovery or while no write is in progress,
-  and otherwise can take it for the answer to the write then in
-  progress (characters lost or sent twice; `KNOWN-ISSUES.md`). A
-  timeout
-  status is an answer in time: the characters are sent again 10 ms
-  later. A device that took characters it answers with a timeout
-  status gets them twice (`ASSUMPTIONS.md`).
+  send the characters again: it waits for the late answer, however late,
+  and nothing else is sent on the channel meanwhile; that answer's count
+  says how many characters the device took. At a close, a hangup, a
+  flush or an unbind before the late answer, the host forgets the
+  characters. Within the binding the late answer is then dropped; after
+  an unbind of the interface it reaches the next binding, which drops it
+  during its wait before discovery or while no write is in progress, and
+  otherwise can take it for the answer to the write then in progress
+  (characters lost or sent twice; `KNOWN-ISSUES.md`). A timeout status
+  is an answer in time: the characters are sent again 10 ms later. A
+  device that took characters it answers with a timeout status gets them
+  twice (`ASSUMPTIONS.md`).
 - Apply the channel's configured flow-control mode (UART_FLOW_CONTROL,
   Table 78) on its own line, and with XON/XOFF consume the XON and
   XOFF characters it receives there, never forwarding them to the
@@ -509,10 +534,41 @@ The SPI driver expects this of a device:
 - The chip select bits of each request are followed: assert before,
   release after, or neither (the chip select stays as it is until the
   next request). A Write with no data and the release bit releases the
-  chip select and nothing else; the host sends one after a failed
+  chip select and nothing else; the host may send one after a failed
   transfer.
 - An answer within the default wait of 1 s: a transfer is cut to at
   most 400 ms on the wire at the configured clock.
+
+### MMIO channels
+
+An MMIO channel the device produces (DEVICE_ROLE 0) gets the MMIO
+window, `/dev/obmf-mmio<id>`, when `obmf_mmio.ko` is loaded. The
+device:
+
+- gives the channel's configuration of OBMF-ICP 1.0.0 Table 75, 12
+  bytes, with a MMIO_WINDOW_SIZE that is not 0; a shorter
+  configuration or a size of 0 gets no node;
+- gives a MAX_MMIO_READ_SIZE and a MAX_MMIO_WRITE_SIZE, and channel
+  payload limits, that fit at least one transaction in one direction;
+  a size of 0 means the channel takes no transaction that way
+  (`ASSUMPTIONS.md`); a window that reaches past 4 GiB needs limits
+  that fit a Long transaction in the direction too;
+- answers each Short or Long Read and Write (5.3, Tables 5 to 14) with
+  the 2-byte head of Table 5 before the data, unless the channel's
+  response payload limit is 1 byte, within the host's default wait
+  of 1 s, and refuses an access it cannot do with address out of range
+  (0x40), access denied for privilege level (0x41) or request size not
+  supported (0x06), not with invalid (0x01) or permanent error (0x04)
+  (`ASSUMPTIONS.md`);
+- carries out an aligned access of 1, 2, 4 or 8 bytes as one access of
+  that width (`ASSUMPTIONS.md`); the window splits no such access when
+  its limit for that direction (for a Long transaction, from 4 GiB on,
+  its own limit) is 8 bytes or more (`TESTING.md`, "MMIO window"; in a
+  snapshot, `BRINGUP.md`, "MMIO window"; says how to access a device
+  with a smaller limit).
+
+`ASSUMPTIONS.md` lists the readings the window takes where the
+specification leaves a point open, and what each needs of a device.
 
 ### Memory device channels
 
@@ -582,29 +638,34 @@ out. A channel may end at most 683 slices short, and a discovery pass
 at most 5461; past either, the channel is left out with "over
 budget".
 
-I2C, UART, GPIO and SPI
-channels get function devices. An I2C write-read is one byte shorter
-on the wire than in OBMF-ICP form and a plain write three; the
-adapter's write limit is that of a write-read. An I2C configuration
-needs at least its first byte, the speed; the fields it lacks read as
-0. The UART configuration starts with the bytes of OBMF-ICP Table 78,
-needs at least those 7, and follows the serial rules above: the host
-sends a write again that the device answers `LSTP_NACK` (0x04),
-`LSTP_BUSY` (0x03) or `LSTP_TIMEOUT` (0x02), and drops one answered
-with another error status. The host refuses a device write with
-`LSTP_NACK`. A GPIO table (LSTP 1.0, 4.3.1) gives the lines, a line's
-index its position across the table's blocks; an output with LED
-support is left out of the GPIO chip. GET_VALUE is answered with the
-states in the order of the request. SET_IRQ_CONFIG carries one line;
-an IRQ_EVENT lists lines whose offsets fit 12 bits, each with a state
-of 0 or 1, which the host checks and does not use.
-An SPI configuration (LSTP 1.0, 4.2.1) needs at least its first 5
-bytes, the device count and the clock; the fields after them are not
-used (`ASSUMPTIONS.md`). A shorter one leaves the channel out, with
-one warning ("short config"). More than two chip selects are cut to
-two, with one warning. SPI requests use the chip select bits of LSTP
-1.0, 4.2.2; no posted write is sent. LSTP SPI is taken as mode 0 and 8
-bits per word (`ASSUMPTIONS.md`).
+I2C, UART, GPIO and SPI channels get function devices, and, out of
+tree unless the build gives `OBMF_LSTP_VENDOR_MMIO=n`, the vendor MMIO
+channel (LSTP 1.0, 4.7) gets the MMIO window: a window at base 0 of
+0xffffffff bytes, whose transactions the channel's limits size; the
+device answers a read with at least the bytes asked (fewer is a
+malformed answer, `EPROTO`), and an offset its firmware does not map
+with an error status (`ASSUMPTIONS.md`). No Interrupt IN endpoint is
+read on an LSTP device. An I2C write-read is one byte shorter on the
+wire than in OBMF-ICP form and a plain write three; the adapter's
+write limit is that of a write-read. An I2C configuration needs at
+least its first byte, the speed; the fields it lacks read as 0. The
+UART configuration starts with the bytes of OBMF-ICP Table 78, needs
+at least those 7, and follows the serial rules above: the host sends a
+write again that the device answers `LSTP_NACK` (0x04), `LSTP_BUSY`
+(0x03) or `LSTP_TIMEOUT` (0x02), and drops one answered with another
+error status. The host refuses a device write with `LSTP_NACK`. A GPIO
+table (LSTP 1.0, 4.3.1) gives the lines, a line's index its position
+across the table's blocks; an output with LED support is left out of
+the GPIO chip. GET_VALUE is answered with the states in the order of
+the request. SET_IRQ_CONFIG carries one line; an IRQ_EVENT lists lines
+whose offsets fit 12 bits, each with a state of 0 or 1, which the host
+checks and does not use. An SPI configuration (LSTP 1.0, 4.2.1) needs
+at least its first 5 bytes, the device count and the clock; the fields
+after them are not used (`ASSUMPTIONS.md`). A shorter one leaves the
+channel out, with one warning ("short config"). More than two chip
+selects are cut to two, with one warning. SPI requests use the chip
+select bits of LSTP 1.0, 4.2.2; no posted write is sent. LSTP SPI is
+taken as mode 0 and 8 bits per word (`ASSUMPTIONS.md`).
 
 ## Gadget function requirements: the USB device and its host
 
@@ -873,7 +934,7 @@ On the USB interface:
 
 On the auxiliary bus, one device per function channel, named
 `obmf.i2c.<id>`, `obmf.serial.<id>`, `obmf.gpio.<id>`,
-`obmf.spi.<id>` or `obmf.memdev_host.<id>` in
+`obmf.spi.<id>`, `obmf.memdev_host.<id>` or `obmf.mmio.<id>` in
 `/sys/bus/auxiliary/devices/`, each with:
 
 - `name`: the channel name (CHANNEL_NAME, Table 65);
@@ -929,6 +990,18 @@ failed Sets (`gpio_set_failed`), refused interrupt configurations
 (`gpio_irq_config_failed`) and interrupt events for lines with no
 interrupt set up (`gpio_irq_unused`).
 
+
+MMIO window: one character device, `/dev/obmf-mmio<id>`, below each
+`obmf.mmio.<id>`, root's, mode 0600 (0400 or 0200 for a channel that
+takes one direction only), read and written at an offset into the
+window, with `window_base` and `window_size` in
+`/sys/class/misc/obmf-mmio<id>/`
+(`Documentation/ABI/testing/sysfs-class-misc-obmf-mmio`). `TESTING.md`,
+"MMIO window" (in a snapshot, `BRINGUP.md`, "MMIO window"), gives how a
+call becomes transactions and what each error means. The interface's
+`events/` counts kept errors (`mmio_partial`), the device's own requests
+on the channel (`mmio_device_write`, `mmio_device_refused`) and its
+window status at bind (`mmio_disc_not_ready`, `mmio_disc_size_error`).
 
 Memory device: one MTD device, `/dev/mtd<n>`, below each
 `obmf.memdev_host.<id>`, in

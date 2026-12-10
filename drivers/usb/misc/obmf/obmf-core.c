@@ -18,6 +18,7 @@
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/kobject.h>
+#include <linux/math.h>
 #include <linux/minmax.h>
 #include <linux/overflow.h>
 #include <linux/property.h>
@@ -144,10 +145,6 @@ static u8 obmf_echo_mask(u8 type)
 	}
 	return 0;
 }
-
-/* OBMF-ICP 1.0.0, 5.3, Table 5: the transaction and a reserved byte */
-#define OBMF_MMIO_HEAD_LEN 2
-#define OBMF_MMIO_TRANSACTION GENMASK(2, 0)
 
 static bool obmf_is_mmio(u8 type)
 {
@@ -499,19 +496,33 @@ void obmf_report_log(struct device *dev, enum obmf_event ev, int ch, long a,
 			ERR_PTR(a));
 		break;
 	case OBMF_EV_IN_STALL:
-		dev_warn(dev, "bulk in stalled\n");
+		if (a)
+			dev_warn(dev, "interrupt in stalled\n");
+		else
+			dev_warn(dev, "bulk in stalled\n");
 		break;
 	case OBMF_EV_OUT_STALL:
 		dev_warn(dev, "bulk out stalled\n");
 		break;
 	case OBMF_EV_IN_CLEAR_HALT:
-		dev_warn(dev, "bulk in clear halt failed: %pe\n", ERR_PTR(a));
+		if (b)
+			dev_warn(dev, "interrupt in clear halt failed: %pe\n",
+				 ERR_PTR(a));
+		else
+			dev_warn(dev, "bulk in clear halt failed: %pe\n",
+				 ERR_PTR(a));
 		break;
 	case OBMF_EV_OUT_CLEAR_HALT:
 		dev_warn(dev, "bulk out clear halt failed: %pe\n", ERR_PTR(a));
 		break;
 	case OBMF_EV_IN_OVERFLOW:
-		dev_warn(dev, "bulk in overflow: more than %ld bytes\n", a);
+		if (b)
+			dev_warn(dev,
+				 "interrupt in overflow: more than %ld bytes\n",
+				 a);
+		else
+			dev_warn(dev, "bulk in overflow: more than %ld bytes\n",
+				 a);
 		break;
 	case OBMF_EV_NO_RESPONSE:
 		dev_warn(dev, "channel %d: no response in %ld ms\n", ch, a);
@@ -586,6 +597,15 @@ void obmf_report_log(struct device *dev, enum obmf_event ev, int ch, long a,
 			 "%ld device requests not answered: reset the device\n",
 			 a);
 		break;
+	case OBMF_EV_NOTIFY_RESPONSE:
+		dev_warn(dev, "channel %d: response on interrupt in, dropped\n",
+			 ch);
+		break;
+	case OBMF_EV_NOTIFY_UNEXPECTED:
+		dev_warn(dev,
+			 "channel %d: unexpected request on interrupt in, delivered\n",
+			 ch);
+		break;
 	case OBMF_EV_TX_DROPPED:
 		dev_warn(dev, "dropped %ld bytes: %pe\n", a, ERR_PTR(b));
 		break;
@@ -630,8 +650,31 @@ void obmf_report_log(struct device *dev, enum obmf_event ev, int ch, long a,
 	case OBMF_EV_I2C_RECOVERY_NO_RESULT:
 		dev_warn(dev, "bus recovery: no result in %ld ms\n", a);
 		break;
+	case OBMF_EV_MMIO_DISC_NOT_READY:
+		dev_warn(dev,
+			 "window not ready at discovery, accesses may fail\n");
+		break;
+	case OBMF_EV_MMIO_DISC_SIZE_ERROR:
+		dev_warn(dev,
+			 "window size error set by the device at discovery\n");
+		break;
+	case OBMF_EV_MMIO_DEVICE_WRITE: {
+		/* @a < 0: -@a bytes at an address @b cannot hold */
+		char at[20] = "4 GiB or above";
+
+		if (a >= 0)
+			snprintf(at, sizeof(at), "%#lx", (unsigned long)b);
+		dev_warn(dev, "device write of %ld bytes at %s acknowledged\n",
+			 abs(a), at);
+		break;
+	}
+	case OBMF_EV_MMIO_DEVICE_REFUSED:
+		dev_warn(dev, "device request %#lx of %ld bytes refused\n", a,
+			 b);
+		break;
 	case OBMF_EV_GPIO_IRQ_UNUSED:
 	case OBMF_EV_MEMDEV_NOT_READY:
+	case OBMF_EV_MMIO_PARTIAL:
 	case OBMF_EV_NR:
 		break;
 	}
@@ -1029,8 +1072,32 @@ static void obmf_slot_refused(struct obmf_channel *ch)
 }
 
 /*
+ * Waits out a hold, under the slot lock, before a request is written to
+ * tx_buf. A dialect's encode keeps what the decode of the reply needs,
+ * and the late reply of a held channel is decoded with it; the encode
+ * runs only after that. The hold is read under rx_lock, as the decode
+ * runs under it, and none starts meanwhile: this caller holds the slot
+ * lock.
+ */
+int obmf_slot_wait_hold(struct obmf_channel *ch, unsigned int timeout_ms)
+{
+	struct obmf_core *core = ch->core;
+	int ret;
+
+	ret = obmf_slot_wait_late(core, &ch->slot,
+				  obmf_wait_ms(core, timeout_ms));
+	if (ret == -EBUSY) {
+		obmf_slot_refused(ch);
+		/* An unbinding core stops; a live one keeps the hold */
+		obmf_core_timed_out(core);
+	}
+	return ret;
+}
+
+/*
  * Arms the slot, sends the @len bytes in tx_buf and waits for the reply,
- * under the slot lock. Returns 0 with the reply in the slot.
+ * under the slot lock, the hold waited out (obmf_slot_wait_hold()).
+ * Returns 0 with the reply in the slot.
  */
 int obmf_slot_xfer(struct obmf_channel *ch, u8 cmd, size_t len,
 		   unsigned int timeout_ms)
@@ -1042,16 +1109,6 @@ int obmf_slot_xfer(struct obmf_channel *ch, u8 cmd, size_t len,
 	int ret, state;
 	long left;
 
-	if (READ_ONCE(slot->held)) {
-		ret = obmf_slot_wait_late(core, slot, wait);
-		if (ret == -EBUSY) {
-			obmf_slot_refused(ch);
-			/* An unbinding core stops; a live one keeps the hold */
-			obmf_core_timed_out(core);
-		}
-		if (ret)
-			return ret;
-	}
 	scoped_guard(spinlock_irqsave, &slot->rx_lock) {
 		ret = obmf_state_errno(READ_ONCE(core->state));
 		if (!ret) {
@@ -1087,6 +1144,7 @@ int obmf_slot_xfer(struct obmf_channel *ch, u8 cmd, size_t len,
 				slot->held = true;
 				slot->held_told = false;
 				slot->owed = true;
+				obmf_dialect_hold(slot);
 				ret = -ETIMEDOUT;
 			}
 		}
@@ -1161,6 +1219,9 @@ static int obmf_ch_request_one(struct obmf_channel *ch, u8 cmd, const void *req,
 	/* Not enabled, or disabled at its driver's unbind */
 	if (!ch->tx_buf)
 		return -ENODEV;
+	ret = obmf_slot_wait_hold(ch, timeout_ms);
+	if (ret)
+		return ret;
 
 	hdr = (struct obmf_hdr *)ch->tx_buf;
 	hdr->channel = ch->info.number;
@@ -1323,7 +1384,8 @@ int obmf_ch_owed(struct obmf_channel *ch, u8 cmd, void *resp, size_t resp_cap,
  *   no errno above; the transfer of the request failed, and the device may
  *   have taken it; or a transport error stopped the device
  * * %-EPIPE - the transport's OUT endpoint is halted, until the halt is
- *   cleared
+ *   cleared: the request was not sent; or its transfer stalled, and the
+ *   device may have taken it
  * * %-ENOMEM - no memory for the transfer
  * * %-ESHUTDOWN - the unbind of the interface or the unplug stopped the
  *   device while the request was in progress, or the transfer of the
@@ -1389,6 +1451,8 @@ EXPORT_SYMBOL_NS_GPL(obmf_request_status, "OBMF");
  * After obmf_request() fails with -ETIMEDOUT the device may still act on
  * the request and answer it late. This waits for that response, without
  * sending, as long as no other request was sent on the channel since.
+ * A wire request's late reply stays in the slot as received; this parses
+ * it as a response to @cmd and does not return it raw.
  *
  * Context: Sleeps.
  * Return: what obmf_request() returns for the response when it comes;
@@ -2552,6 +2616,77 @@ void obmf_core_rx(struct obmf_core *core, const u8 *buf, size_t len)
 				 buf + OBMF_HDR_LEN, size);
 	else
 		obmf_rx_dreq(ch, buf + OBMF_HDR_LEN, size);
+}
+
+/* OBMF-ICP 1.0.0, Table 35: the I3C commands the device sends */
+#define OBMF_I3C_EVT_IBI_NOTIFICATION 5
+#define OBMF_I3C_EVT_BUS_ERROR 7
+
+/*
+ * OBMF-ICP over USB 1.0, 6: "The channel that allows the use of Interrupt
+ * IN or Interrupt OUT MUST be defined in OBMF-ICP Specification". It names
+ * the GPIO Interrupt Notify (OBMF-ICP 1.0.0, 5.4.1) and the I3C events
+ * (Table 35, commands 5 to 7).
+ */
+static bool obmf_core_notify_allowed(const struct obmf_channel *ch,
+				     const u8 *data, size_t len)
+{
+	switch (ch->info.type) {
+	case OBMF_TYPE_GPIO:
+		return true;
+	case OBMF_TYPE_I3C:
+		return len && data[0] >= OBMF_I3C_EVT_IBI_NOTIFICATION &&
+		       data[0] <= OBMF_I3C_EVT_BUS_ERROR;
+	default:
+		return false;
+	}
+}
+
+/* Report a device request of a published channel that @buf should not be */
+static void obmf_core_notify_check(struct obmf_core *core, const u8 *buf,
+				   size_t len)
+{
+	const struct obmf_hdr *hdr = (const struct obmf_hdr *)buf;
+	size_t size = le16_to_cpu(hdr->size);
+	struct obmf_channel *ch;
+
+	/* obmf_core_rx() counts a size beyond the message as malformed */
+	if (size > len - OBMF_HDR_LEN)
+		return;
+	ch = obmf_core_lookup(core, hdr->channel);
+	if (ch && !obmf_core_notify_allowed(ch, buf + OBMF_HDR_LEN, size))
+		obmf_report(core, core->dev, OBMF_EV_NOTIFY_UNEXPECTED,
+			    hdr->channel, 0, 0);
+}
+
+/**
+ * obmf_core_rx_notify - one message from the transport's notification pipe
+ * @core: the core
+ * @buf: the message, header included
+ * @len: its length
+ *
+ * OBMF-ICP over USB 1.0, 6: the interrupt endpoints "are designated only
+ * to pass OBMF-ICP Messages as a notification". A response there is
+ * dropped, and the request it answers gets none. A device request of a
+ * channel or command the protocol does not send there is reported, then
+ * handled: the channel's driver still answers it. Any other message is
+ * taken as obmf_core_rx() takes it; a request for a channel not yet
+ * published is kept as there, unchecked.
+ *
+ * Any context.
+ */
+void obmf_core_rx_notify(struct obmf_core *core, const u8 *buf, size_t len)
+{
+	const struct obmf_hdr *hdr = (const struct obmf_hdr *)buf;
+
+	if (len >= OBMF_HDR_LEN && hdr->status & OBMF_HDR_RQRESP) {
+		obmf_report(core, core->dev, OBMF_EV_NOTIFY_RESPONSE,
+			    hdr->channel, 0, 0);
+		return;
+	}
+	if (len >= OBMF_HDR_LEN)
+		obmf_core_notify_check(core, buf, len);
+	obmf_core_rx(core, buf, len);
 }
 
 static void obmf_core_free(struct obmf_core *core)

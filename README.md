@@ -1,4 +1,4 @@
-# OBMF-ICP over USB: Linux drivers (evaluation drop 7)
+# OBMF-ICP over USB: Linux drivers (evaluation drop 8)
 
 This is a Linux driver for USB devices that implement the OCP Open
 Boot and Management Framework Interface Consolidation Protocol
@@ -6,8 +6,10 @@ Boot and Management Framework Interface Consolidation Protocol
 channels of the device through channel 0 and gives each channel that
 has a function driver its own device on the auxiliary bus. Function
 drivers for I2C controller, serial, GPIO and SPI controller channels
-are included, and a memory device host driver that serves an image
-to a device through a memory device channel the device consumes.
+are included, an MMIO window that reads and writes the window of an
+MMIO channel the device produces, and a memory device host driver that
+serves an image to a device through a memory device channel the device
+consumes.
 For the other end of that channel, a USB device running Linux, the
 tree also has a USB gadget function that presents such a memory device
 channel to the host and shows what it reads as a read-only MTD device.
@@ -21,8 +23,10 @@ the driver, so the function drivers and user space see OBMF-ICP only.
 
 ## Status
 
-This is the seventh evaluation drop of work in progress toward upstream
-Linux: drop 6 with one fix of the gadget function (`CHANGELOG.md`).
+This is the eighth evaluation drop of work in progress toward upstream
+Linux: drop 7 with the MMIO window, the reading of a device's
+Interrupt IN endpoint and three more fixes on the host side
+(`CHANGELOG.md`).
 It is not a release. Module names, device names, sysfs, configfs
 and debugfs files, and the in-kernel interface for function drivers can
 still change, before or during upstream review. We share it to get your
@@ -38,16 +42,17 @@ descriptions, and the behaviour on your hardware.
 | `obmf_tty.ko` | `drivers/tty/obmf_tty.c` | one `/dev/ttyOBMF<n>` per serial channel | auxiliary devices `obmf.serial` |
 | `gpio-obmf.ko` | `drivers/gpio/gpio-obmf.c` | one GPIO chip per GPIO channel, with edge interrupts on its inputs | auxiliary devices `obmf.gpio` |
 | `spi-obmf.ko` | `drivers/spi/spi-obmf.c` | one SPI controller per SPI channel | auxiliary devices `obmf.spi` |
+| `obmf_mmio.ko` | `drivers/usb/misc/obmf/obmf-mmio.c` | one character device `/dev/obmf-mmio<id>` per MMIO channel the device produces, read and written at an offset into the channel's window; with LSTP and out of tree, also an LSTP device's vendor MMIO channel | auxiliary devices `obmf.mmio` |
 | `obmf_memdev_host.ko` | `drivers/usb/misc/obmf/obmf-memdev-host.c` | one RAM-backed MTD device per memory device channel the device consumes; the device reads the image user space writes there | auxiliary devices `obmf.memdev_host` |
 | `usb_f_obmf.ko` | `drivers/usb/gadget/function/f_obmf.c` | on a USB device: the gadget function, one OBMF-ICP over USB interface whose channels are memory devices the device reads from the host; while the host has a channel enabled, one auxiliary device per channel | a configfs gadget's `obmf` function (`functions/obmf.<name>`) |
 | `mtd_obmf.ko` | `drivers/mtd/devices/mtd_obmf.c` | one read-only MTD device per memory device of the gadget function, named after its channel | auxiliary devices `usb_f_obmf.memdev` |
 
-The function drivers and the memory device host use symbols of
-`obmf.ko`, so load `obmf.ko` first. Out of tree, `gpio-obmf.ko` is
-built only against a kernel with `CONFIG_GPIOLIB_IRQCHIP`,
-`spi-obmf.ko` only against one with `CONFIG_SPI_MASTER`, and
-`obmf_memdev_host.ko` only against one with `CONFIG_MTD`, unless the
-build asks for them ("Build").
+The function drivers, the MMIO window and the memory device host use
+symbols of `obmf.ko`, so load `obmf.ko` first. Out of tree,
+`gpio-obmf.ko` is built only against a kernel with
+`CONFIG_GPIOLIB_IRQCHIP`, `spi-obmf.ko` only against one with
+`CONFIG_SPI_MASTER`, and `obmf_memdev_host.ko` only against one with
+`CONFIG_MTD`, unless the build asks for them ("Build").
 
 The gadget function and its MTD driver run on the USB device, not on
 the host: they need no `obmf.ko`. `mtd_obmf.ko` uses symbols of
@@ -92,8 +97,8 @@ driver built into the kernel (`=y`).
 
 The host sources sit where they would in a kernel tree:
 
-- `drivers/usb/misc/obmf/`: the core and the memory device host, with
-  their `Kconfig`, `Makefile` and `.kunitconfig`;
+- `drivers/usb/misc/obmf/`: the core, the MMIO window and the memory
+  device host, with their `Kconfig`, `Makefile` and `.kunitconfig`;
 - `include/linux/usb/obmf.h`: the interface for function drivers, and
   the wire structures the host and the gadget function share;
 - `drivers/i2c/busses/i2c-obmf.c`, `drivers/tty/obmf_tty.c`,
@@ -101,6 +106,8 @@ The host sources sit where they would in a kernel tree:
   function drivers;
 - `Documentation/ABI/testing/sysfs-bus-usb-devices-obmf`: the
   interface's `obmf/name` and `obmf/state`;
+- `Documentation/ABI/testing/sysfs-class-misc-obmf-mmio`: the MMIO
+  window's `window_base` and `window_size`;
 - `drivers/usb/gadget/function/f_obmf.c` and `u_obmf.h`: the gadget
   function, with `drivers/usb/gadget/Kconfig.obmf` and its KUnit
   suite under `drivers/usb/gadget/function/tests/`;
@@ -215,6 +222,7 @@ The switches go on the `make` line:
 | `OBMF_LAYOUT_1_0_0=n` | builds for devices of the Errata 1 (3 Dec 2026) register layout; unset or `y`, the 1.0.0 layout (below) |
 | `OBMF_DIALECTS=y` | builds the dialect support, for devices whose wire protocol is translated to OBMF-ICP |
 | `OBMF_LSTP=y` | also binds LSTP devices; implies `OBMF_DIALECTS=y` |
+| `OBMF_LSTP_VENDOR_MMIO=n` | with `OBMF_LSTP=y`: leaves an LSTP device's vendor MMIO channel unserved, as a kernel tree build does; unset, the MMIO window serves it |
 | `OBMF_DEBUG=y` | builds the `dev_dbg()` messages in, for kernels without dynamic debug |
 | `OBMF_KUNIT_TEST=y` | builds the KUnit cases into `obmf.ko`, with the LSTP cases when `OBMF_LSTP=y` is set too; the kernel needs `CONFIG_KUNIT` and `CONFIG_DTC`. **For test kernels only: do not load a KUnit build on a system that drives real devices** |
 | `OBMF_PROFILE=memdev-host` | builds `obmf.ko` and `obmf_memdev_host.ko` only, for a host that serves a memory device: a bench BMC only ("Memory device: bench BMC only") |
@@ -241,12 +249,14 @@ above); `n` leaves it out.
 | `OBMF_GPIO` | `gpio-obmf.ko` | `CONFIG_GPIO_OBMF` |
 | `OBMF_SPI` | `spi-obmf.ko` | `CONFIG_SPI_OBMF` |
 | `OBMF_MEMDEV_HOST` | `obmf_memdev_host.ko` | `CONFIG_USB_OBMF_MEMDEV_HOST` |
+| `OBMF_MMIO` | `obmf_mmio.ko` | `CONFIG_USB_OBMF_MMIO` |
 | `OBMF_GADGET` | `usb_f_obmf.ko` | `CONFIG_USB_CONFIGFS_F_OBMF` (selects `CONFIG_USB_F_OBMF`, the module) |
 | `OBMF_GADGET_MTD` | `mtd_obmf.ko` | `CONFIG_MTD_OBMF` |
 
-The function drivers and the memory device host need the core: with
-`OBMF_CORE=n` they are left out, and one of them set to `y` stops the
-build. A variable on the `make` line wins over the profile:
+The function drivers, the MMIO window and the memory device host need
+the core: with `OBMF_CORE=n` they are left out, and one of them set to
+`y` stops the build. The `gadget` and `memdev-host` profiles leave the
+MMIO window out. A variable on the `make` line wins over the profile:
 `make OBMF_PROFILE=memdev-host OBMF_I2C=y` adds the I2C driver (a
 bench BMC only, as the profile). `cat modules.order` lists what was
 built.
@@ -332,10 +342,10 @@ Errata 1 device also CHANNEL_ENABLED and RUNTIME_CONFIG_SUPPORTED.
 `KNOWN-ISSUES.md` lists the issues this avoids.
 
 In a kernel tree, `drivers/usb/misc/obmf/Kconfig` describes `obmf.ko`,
-the memory device host and their options, with the entries of the
-I2C, serial, GPIO and SPI drivers (`I2C_OBMF`, `OBMF_TTY`,
-`GPIO_OBMF`, `SPI_OBMF`); a kernel tree that takes them moves each
-entry to the `Kconfig` of the directory its driver sits in.
+the MMIO window, the memory device host and their options, with the
+entries of the I2C, serial, GPIO and SPI drivers (`I2C_OBMF`,
+`OBMF_TTY`, `GPIO_OBMF`, `SPI_OBMF`); a kernel tree that takes them
+moves each entry to the `Kconfig` of the directory its driver sits in.
 `.kunitconfig` builds every suite. `REQUIREMENTS.md` covers the kernel
 versions and the Kconfig options.
 
@@ -350,332 +360,276 @@ line leaves the parameter out.
 The modules are out of tree and unsigned, so the first `insmod`
 taints the kernel. `TESTING.md` covers loading and checking them.
 
-## What changed since drop 5
+## What changed since drop 7
 
 `CHANGELOG.md` lists every change, the fixed and new known issues and
 what was tested for every drop; this section describes the changes
-you act on.
+you act on. What drop 7 and drop 6 changed, and what you act on for
+them, is in `CHANGELOG.md`, "Drop 7" and "Drop 6".
 
-Drop 7 over drop 6: code changes in the gadget function only. The
-gadget function is validated for one USB device controller, the Aspeed
-vhub device controller (aspeed-vhub), by these checks only: a reading
-of the mainline aspeed-vhub driver, KUnit with a stand-in controller,
-and a USB/IP software controller (usbip-vudc) in QEMU, where drop 6
-hung in the drain and this drop did not. Confirmation on the target
-hardware, with its vendor kernel, is pending: no hardware USB device
-controller was tested with this drop. `KNOWN-ISSUES.md` lists what
-applies on other controllers.
+Drop 8 over drop 7: code changes on the host side only; the gadget
+function and its MTD driver are drop 7's.
 
-- The fix addresses the aspeed-vhub pull-down requeue loop behind the
-  reported hang at an unbind of the gadget (`echo > UDC`) or a
-  reboot, present in drop 6: a receive request of the current
-  interface setting that the controller gives back cancelled, shut
-  down or aborted while it drains the endpoint is no longer queued
-  again from its completion (`CHANGELOG.md`, drop 7).
-- A receive transfer of the current interface setting that the
-  controller cancels, shuts down or aborts now waits for the host's
-  next selection of the interface. On a controller that ends a
-  transfer so on a link that stays up (dwc3 after a bus error, lpc32xx
-  or the Xilinx controller after a DMA error), the function receives
-  nothing once both receive requests have ended so (on lpc32xx one DMA
-  error may be enough: after it, lpc32xx does not start the next
-  queued request), until the host selects the interface again. The
-  function has no counter or log line for the waiting requests; the
-  lpc32xx and Xilinx controller drivers log the DMA error itself.
-  Reconnect or re-enumerate the device so that the host selects the
-  interface again (a `SET_CONFIGURATION` or `SET_INTERFACE` that
-  succeeds, or an unbind and bind of the gadget); a bus reset alone,
-  without that selection, leaves the device unconfigured
-  (`KNOWN-ISSUES.md`).
-- Three known issues of drop 6's gadget function on other controllers
-  are new in `KNOWN-ISSUES.md`: on dwc3, the Xilinx controller and
-  PXA25x, a receive transfer given back inside the queue call can hang
-  the function on its own lock; on dwc2, a read sent while the host
-  has the bus suspended fails at once; on Tegra XUDC, a drain after a
-  babble or a stopped endpoint can still requeue without end: do not
-  use the gadget function on Tegra XUDC until a later drop.
-- One known issue on the host side, present in every earlier drop,
-  is new in `KNOWN-ISSUES.md`: a bulk IN error as the host starts
-  reception can fail a system resume or a bind; bind the interface
-  again through sysfs, or replug the device.
-- One known issue of drop 6's host side with LSTP devices is new in
-  `KNOWN-ISSUES.md`: the late answer to a request that timed out is
-  translated back with another request's lengths. No wrong data
-  reaches a caller; read a GPIO channel's `protocol_errors` that rose
-  with its `timeouts` as this issue. OBMF-ICP devices and builds
-  without LSTP are not affected.
-- Another known issue of drop 6's host side with LSTP devices is new
-  in `KNOWN-ISSUES.md`: the late answer to a configuration read at
-  discovery or an I2C bus recovery that timed out is translated as if
-  it answered a translated request. No wrong data reaches a caller;
-  read a count of 1 in `protocol_errors` on channel 0 next to the log
-  line "discovery: late response, retrying" as this issue. OBMF-ICP
-  devices and builds without LSTP are not affected.
-- One rule in `ASSUMPTIONS.md` changed, in the assumption on how
-  readers find this driver's MTD devices: a provisioning that writes
-  the MTD device at its `add` event (a udev rule, for example) runs
-  one writer at a time, under a lock, since a bind during its run can
-  add a device; a write by hand or on the bench still keeps every MTD
-  device on that side as it is from the pick to the end of the write.
+- The MMIO window, new: `obmf_mmio.ko` gives each MMIO channel the
+  device produces a character device, `/dev/obmf-mmio<id>`, with the
+  window's base and size in `window_base` and `window_size` under
+  `/sys/class/misc/obmf-mmio<id>/`. Offset k of the node is the device
+  address `window_base` plus k. `<id>` is the number of the channel's
+  function device, `obmf.mmio.<id>`, not the channel's number: find a
+  channel's node as `TESTING.md`, "MMIO window", shows. Read and write
+  it with one call of the size and at the offset you mean: a call that
+  fits one transaction and does not cross 4 GiB is one transaction with
+  that address and length, and a tool that reads ahead in large blocks
+  reads more of the window than you asked for. `TESTING.md` reads a
+  register with `dd` (`iflag=skip_bytes`) on a bench whose binding stays
+  put, and says what a write needs: a tool that makes one positioned
+  write and checks its count (in a test, GNU `dd` 9.4 wrote the rest of
+  a short write with a second call). **Write only an address whose
+  effect you know**: a write reaches the device's registers or memory.
+  The node is root's, mode 0600, and 0400 or 0200 for a channel that
+  takes one direction only; a udev rule may widen it.
+- Errors of the window: a call returns the bytes of the transactions the
+  device answered with Success and whose data it could copy; when a
+  transaction after the first fails, the call returns the bytes done,
+  and the next read or write of 1 byte or more on the same open file
+  that reaches the driver's check, or its close, returns the error (not
+  a bad buffer's `EFAULT`, a gone device's `ENODEV` or a stop for a
+  signal; after an unbind or an unplug that next call gets `ENODEV`
+  instead, and the error is dropped). `ETIMEDOUT`, `EIO`, `ENODEV`,
+  `EPROTO`, `ETIME` and `EPIPE` leave the outcome open (`EPIPE` sent
+  nothing when the endpoint was already halted, but a transfer that
+  stalled may have reached the device, and the two give the same error):
+  the device may have carried out the failed transaction. Check a write
+  that may have been carried out by another path than the window (the
+  device's own log or console, a vendor tool), above all for a register
+  whose effect cannot be undone (one-time-programmable memory). Make one
+  call at a time and check its result before the next; poll the window
+  only where the known issue below is accepted. Take a call that fails
+  with `ETIMEDOUT`, `EIO` or `EPIPE`, or one that returns fewer bytes
+  than asked without ending exactly at the window's end (a short return
+  that came with a signal included; its error comes at the next nonzero
+  call on that open file that reaches the driver's check, or at its
+  close, and some short returns keep none), as a failed USB transfer
+  unless evidence that belongs to that call shows the device's own
+  status (`EIO`) or a response timeout (`ETIMEDOUT`, which holds the
+  channel): the log lines `channel <n>: device error <status>` and
+  `channel <n>: no response in <ms> ms` name only the channel, so they
+  count only when nothing else used it in between, and a missing counter
+  or line never clears a failure. Then stop all traffic to the device,
+  all its channels, first: every result of the window can belong to an
+  earlier transaction, not only the next one, a check through the window
+  can take the same shifted answer, and a request on another channel of
+  the device can be affected too (a known issue, below). Keep the result
+  as possibly wrong, close the file and check the error its close
+  returns (the result stays suspect even when the close succeeds), then
+  reconnect the device, or reset it and check the interface
+  (`TESTING.md`, "Unbind, unplug and unload": by its current path, its
+  `driver` link, a bind only if it has none, then a completed
+  discovery), and send no more requests until a fresh discovery has
+  completed. Before discovery the new binding waits, for at most about
+  30 s, until 1 s passes with nothing late from the device; that does
+  not clear what the device still owes. `TESTING.md`, "MMIO window",
+  lists every error.
+- With LSTP, out of tree: an LSTP device's vendor MMIO channel is
+  served through the same node, a window the driver gives it at base
+  0 of 0xffffffff bytes, which says nothing of the registers the
+  device maps: read only the offsets the device's vendor documents.
+  The byte at offset 0xffffffff cannot be reached (a new known issue).
+  `OBMF_LSTP_VENDOR_MMIO=n` leaves the channel unserved.
+- The Interrupt IN endpoint is read: a device that sends its GPIO
+  Interrupt Notify there now delivers its GPIO interrupts (a known issue
+  since drop 6, fixed). A bind line "interrupt in endpoint with
+  wMaxRdInterruptSize 0, not read", `wMaxRdInterruptSize <n> over the
+  interrupt in endpoint's <m> bytes, not read` or `wMaxRdInterruptSize
+  <n> without an interrupt in endpoint` means that the device's
+  descriptors do not meet OBMF-ICP over USB 1.0, 5.2, and that the
+  endpoint is not read: report it with the firmware's version. `channel
+  <n>: response on interrupt in, dropped` means that the device sent a
+  response on the endpoint the binding keeps for notifications; the
+  request it may answer then times out unless a valid answer comes on
+  bulk IN.
+- Three more known issues of drop 7 on the host side are fixed: a bulk
+  IN error as the host starts reception (a receive transfer submitted
+  twice, or a submission refused by the clear of a halt) no longer fails
+  the OBMF-ICP interface's bind or resume, and with LSTP devices the
+  late answer to a request that timed out is no longer translated with
+  another request's lengths, nor, after a configuration read at
+  discovery or an I2C bus recovery, as a translated answer: the
+  `protocol_errors` counts that drop 7 asked you to read as these issues
+  no longer come from them.
+- Five known issues changed. A transaction of the MMIO window whose send
+  fails holds nothing, so if the device took it anyway its late answer
+  can complete the window's next transaction: a read can return another
+  address's data, and a write can be reported done; while calls follow
+  each other before the device answers, each can take the answer of the
+  one before (Low, not seen in any run; send one request at a time, and
+  scan or poll only where the issue is accepted; after such a failure
+  stop all traffic to the device, as above, unless evidence that belongs
+  to that request shows the device's own status or a response timeout;
+  its fix is planned for a later drop); the issue of a late response
+  after a timeout names the window as one more user of that path and
+  gives the same advice after a failed USB transfer. The window is among
+  the function drivers that exist, and with LSTP, out of tree, the
+  vendor MMIO channel is no longer dropped but served through the
+  window. After a failed bind or an unbind, a reset of the USB device
+  alone does not bind the interface again: reconnect the device, or
+  reset it and then check the interface (`TESTING.md`, "Unbind, unplug
+  and unload": by its current path, its `driver` link, a bind only if it
+  has none, then a completed discovery). The fixes that drop 7's
+  `KNOWN-ISSUES.md` planned for the next drop, or after it, but for the
+  four fixed here, are planned for a later drop.
+- New known issues, found by reading the code and not seen on a device
+  (KUnit, with the USB transfers stubbed, shows the first one's failures
+  when they are injected); their fixes are planned for the next drop. On
+  an OBMF-ICP device whose interface has an Interrupt IN endpoint that
+  the driver reads, a failure on that endpoint stops the device's
+  OBMF-ICP interface and all its functions (Medium): when the host
+  controller refuses the endpoint's first transfer (error -28, for
+  example from an EHCI controller with no periodic bandwidth left) the
+  bind or the OBMF-ICP interface's resume fails, and ten counted errors
+  on the endpoint (failed attempts to clear a halt among them), each
+  within 10 s of the one before and with no good transfer between, fail
+  every later request of every function with `EIO` ("transport failed:
+  -EIO, device stopped"). LSTP devices and devices without the endpoint
+  are not affected. To see whether your device is affected, find its
+  OBMF-ICP interface (class ef, subclass 09, protocol 01) and identify
+  the USB device it belongs to by its current bus and device number (the
+  `busnum` and `devnum` files of the interface's parent directory in
+  sysfs); `lsusb -v -s <busnum>:<devnum>` lists that device's
+  descriptors (`lsusb -v -d <vid>:<pid>` lists every unit with those
+  IDs). In its output take the interface by its number and the alternate
+  setting in use (the interface's `bInterfaceNumber` file, in
+  hexadecimal, and its `bAlternateSetting` file), and in that alternate
+  setting the first endpoint with "Transfer Type Interrupt" and an IN
+  address, and the interface's OBMF-ICP functional descriptor. The
+  driver reads that endpoint when the descriptor gives a
+  wMaxRdInterruptSize that is not 0 and fits what the endpoint moves in
+  one service interval; where `lsusb` does not decode that descriptor,
+  take the field from its raw bytes or from the device's documentation.
+  A bind line "not read" (`TESTING.md`, "The bind log") shows that it is
+  not read; absence of such a line proves nothing, since a bind that
+  fails before that check prints none. Leaving the endpoint unread does
+  not by itself fail the bind; another step of the bind can still fail
+  it. If the driver reads one, tell us: a device descriptor without the
+  Interrupt IN endpoint, with its wMaxRdInterruptSize 0 as OBMF-ICP over
+  USB 1.0, 5.2 asks, avoids the issue, since the driver then reads no
+  interrupt endpoint (whether the device then sends its GPIO Interrupt
+  Notify on the bulk endpoints depends on its firmware, so check that
+  path); where the host controller refuses the endpoint (a failed bind
+  with error -28), connecting the device to another host controller, or
+  disconnecting other interrupt or isochronous devices from the same
+  controller, may let the device bind; after "transport failed" or a
+  failed bind, reconnect the device, or reset it and then check the
+  interface (`TESTING.md`, "Unbind, unplug and unload": by its current
+  path, its `driver` link, a bind only if it has none, then a completed
+  discovery; `<interface>` is the name in the driver's log lines, such
+  as `1-1:1.0` in "obmf 1-1:1.0: transport failed: ..."): a reset alone
+  does not bind an interface the driver released or never bound, and the
+  device does not see a bind without the reset. Four Low ones: a device
+  that stalls a receive endpoint as the host starts reading, with the
+  start delayed, can fail the bind or the OBMF-ICP interface's resume
+  when the start's Interrupt IN transfer is refused (a bulk IN start
+  does not fail them), or have one message lost or repeated (for bulk
+  IN, in every earlier drop too); a GPIO request other than an Interrupt
+  Notify or an Interrupt Notify Datagram on the Interrupt IN endpoint is
+  not counted in `int_in_unexpected` and gets no "unexpected request on
+  interrupt in" line (it is otherwise handled as on bulk IN); the line
+  of a device MMIO write says "acknowledged" before the answer is
+  attempted, and stays when the answer fails (an "answer not sent" line
+  may follow, rate-limited and not when the device went, and can belong
+  to another answer on the same channel; neither line proves what the
+  device received; not with LSTP devices); and on a device whose MMIO
+  transaction limit for a direction is below 8 bytes, the window cuts a
+  longer call into pieces of the limit from the call's address, which
+  can split an aligned register (with a limit of 3, 5, 6 or 7 bytes, or
+  of 2 or 4 bytes and a call that does not start on a multiple of it;
+  from 4 GiB on the limit is the Long transactions' own, which can be
+  smaller, and the Long pieces of a call that crosses 4 GiB start at 4
+  GiB; a split can still return Success): read and write such a device's
+  registers one register per call, at its address and width, and only
+  where its full width fits both the rest of the window and the
+  direction's limit at that device address, without crossing 4 GiB; do
+  not use the window for an access that must be made at a width the
+  limit cannot carry. `KNOWN-ISSUES.md` has each.
+- A new known issue of the tests only, present in drops 2 to 7 too
+  (Low): a KUnit case of the host suite that waits, with a bound of the
+  guest's time, for an event that must happen can fail, with no driver
+  defect, when its QEMU guest runs without KVM on a loaded host and
+  stalls. Rerun the suite, or the failing case, on a quiet host or where
+  `kunit.py` can use KVM; the KUnit suites in this drop, the host's and
+  the gadget function's and MTD driver's, have other checks whose result
+  depends on how much guest time passes, and the same applies to them.
+  Its fix is planned for the next drop; `KNOWN-ISSUES.md` has it.
 
-Please confirm on your BMC that unbinding the gadget (`echo > UDC`)
+The gadget function is drop 7's, validated as `CHANGELOG.md`, "Drop
+7", says: confirmation on the target hardware is pending. Please
+confirm on your BMC that unbinding the gadget (`echo > UDC`)
 completes, that the BMC boots again after a reboot, and that host
 traffic resumes after the gadget is bound again.
 
-Everything below came with drop 6, over drop 5, and is in this drop
-too.
-
-The memory device host, new in this drop:
-
-- `obmf_memdev_host.ko` serves each memory device channel the device
-  consumes (DEVICE_ROLE 1, OBMF-ICP 1.0.0, 5.12, Table 59) from a
-  RAM-backed MTD device under the channel's auxiliary device,
-  `/sys/bus/auxiliary/devices/obmf.memdev_host.<id>/mtd/`, named after
-  the channel. Pad the image to the MTD device's size (the `size` of
-  its `mtd<n>` there), then write every byte of it and close the
-  device: the close commits it. Read it only through one open checked
-  to be the MTD device you found, and write it only through a writable
-  open made again from such a checked open and checked the same way
-  before a byte goes; never by its path with
-  `flashcp`, `dd`, `cat`, `cmp` or a shell `>`, nor through the MTD
-  core's nvmem view of it: when ours goes, another MTD device, another
-  channel's or one of the board's own flash, can take its number
-  before the path is opened (`TESTING.md`, "Memory device host", pads
-  the image and writes it so, refusing an image larger than the MTD
-  device).
-  An erase does not count as written: after a write of fewer bytes
-  than the size nothing is committed, the image served before stays,
-  and before the first image the only sign is the line `no image
-  committed 300 s after bind`. Find the MTD device under its parent,
-  not by its number or name alone.
-- The memory device host and the gadget's MTD driver are for a bench
-  BMC only. A plain `make` builds them where the kernel has MTD; the
-  build commands of this README pass
-  `OBMF_MEMDEV_HOST=n OBMF_GADGET_MTD=n` and leave them out; its profile
-  examples `make OBMF_PROFILE=memdev-host` and
-  `make OBMF_PROFILE=gadget`, marked bench only in the table of "Build",
-  build them ("Memory device: bench BMC only", "Build"). On such a
-  bench, `TESTING.md`, "Memory device host", has checks of the names and
-  numbers the kernel may select an MTD device by; they help, but do not
-  clear a board. The MTD device takes the channel's name, or for a
-  channel with no valid name (none, not valid UTF-8, or holding a
-  character below U+0020 or U+007F) its parent's,
-  `obmf.memdev_host.<id>`.
-- The host switches the channel on only with a committed image, so the
-  device reads a channel without one only when the channel is still on
-  from before the bind and the switch-off at bind is put off or fails
-  (answered busy until an image is in place; `KNOWN-ISSUES.md`); a new
-  image takes the channel off, answers every read of the old image and
-  switches it on again with the new one. The image is lost when the
-  driver unbinds: write it again after each bind (a udev rule on the MTD
-  device's `add` can do that, one run at a time under a lock:
-  `ASSUMPTIONS.md`). In the Errata 1 build a channel whose
-  RUNTIME_CONFIG_SUPPORTED reads 0 is the device's to switch: it may
-  read before the first image, answered busy, and a new image goes in
-  place while it may read (`KNOWN-ISSUES.md`).
-- When an answer to the device cannot be sent on such a channel, the
-  host resets that channel alone (CHANNEL_RESET, OBMF-ICP 1.0.0, 5.15,
-  Table 65), keeping it on while it is on with its image in place
-  (in the Errata 1 layout it switches the channel on again after the
-  reset, unless the device switches it then, or a suspend, a transport
-  failure or the device's loss cut the reset short); a device that
-  drops the request it waited for before it answers the reset write
-  goes on. Other channels are not touched. A device that answers the
-  reset write first can get the data of another read after the reset
-  (`KNOWN-ISSUES.md`), from the reset itself on, before any line is
-  logged. With firmware whose order is not known, or known to answer
-  first, an evaluation that relies on the bytes served leaves no room
-  for this automatic reset: once the channel has lost an answer
-  (`channel <n>: answer not sent`, the reset's trigger; the interface's
-  `events/answer_not_sent`, `events/channel_reset` and
-  `events/channel_reset_failed` count each one, also those the rate
-  limit keeps out of the log, but for the whole interface: a rise of
-  one that the log does not attribute to a channel holds every memory
-  device channel of the interface), take no memory device read since
-  then as right until the USB device was reset or replugged, the image
-  committed again and the bytes the device reads checked. Neither a
-  `channel <n>: reset` line, its absence nor `obmf/state` reading
-  `live` shows that they are right.
-
-The gadget function and its MTD driver, new in this drop:
-
-- On a USB device that runs Linux, `usb_f_obmf.ko` presents the
-  memory device channels made in its configfs directory
-  (`functions/obmf.<name>/memdev.<N>`, with `channel_name`,
-  `device_size`, `erase_size` and `max_read_size`), and `mtd_obmf.ko`
-  shows each one the host enables as a read-only MTD device under
-  `/sys/bus/auxiliary/devices/usb_f_obmf.memdev.<I>/mtd/`, named after
-  the channel. Find it under its parent, by the parent's `name`
-  attribute, not by its number or name alone: each enable gives a new
-  auxiliary device and a new MTD device.
-- With the memory device host of this drop on the other end, the
-  device's MTD device appears when the first image is committed on the
-  host, goes and comes back with each new image (`remove`, then `add`),
-  and stays across a reset of the channel; in the
-  Errata 1 layout a reset of the channel removes it, and it comes back
-  when the host enables the channel again, which this drop's host does
-  after the reset while it serves an image, retried as any switch,
-  except after a reset that a suspend, a transport failure or the
-  device's loss cut short (after a suspend the resume writes the reset
-  again; after a transport failure or the device's loss nothing more
-  is written to the channel). Reads of it return the
-  image committed last, `EBUSY` while the host has none, and `ENODEV`
-  once the device has gone; see `CHANGELOG.md` for every errno.
-- `Documentation/ABI/testing/configfs-usb-gadget-obmf` has the full
-  text of the attributes and of what a read returns.
-
-A held channel after a timeout:
-
-- After a request gets no response in time, nothing else is sent on
-  its channel until the late response comes; no timer ends the wait.
-  A request meanwhile fails with `EBUSY` after its own timeout, with
-  one line per held period (`channel <n>: reply owed, request
-  refused`). A device that never sends the late response keeps the
-  channel held until the USB device is reset or replugged. Do not
-  rebind the interface instead: that ends the hold on the host only,
-  and the device may still send the response, to the new binding
-  (`KNOWN-ISSUES.md`). On channel 0 that also means no channel can be
-  switched on, off or reset (`KNOWN-ISSUES.md`).
-
-A device that needs a reset:
-
-- `/sys/bus/usb/devices/<interface>/obmf/state` reads `needs_reset`
-  while the device needs a reset of the USB device to work again: a
-  transport error stopped it, a channel 0 request was refused for a
-  response that never came, or a channel reset after an unsent answer
-  failed, before it was sent or before the device confirmed it; else
-  `live`. A change the driver samples wakes `poll()` on the file and
-  sends a uevent on the interface (`ACTION=change`, `OBMF_STATE=live` or
-  `OBMF_STATE=needs_reset`), so a udev rule can reset the USB device;
-  the driver itself never resets it. The notice is best effort: the
-  driver samples the value when its work runs and notifies it only if
-  it differs from the last one it notified, so a state that comes and
-  goes before then wakes and sends nothing, a cause that begins or ends
-  while the file stays `needs_reset` sends nothing, and a uevent that
-  cannot be sent is not sent again, its value counting as notified.
-  Read the file when you start to watch, after each wake
-  or uevent, and at intervals if you take uevents only: it says what
-  holds now. The kernel log has a line at each event that sets a cause
-  (the refused request's and the failed reset's lines rate limited),
-  which can come again while the cause holds, but not whether that cause
-  still holds. A held channel 0 ends by itself when its response comes,
-  and a failed channel reset when an answer is sent on that channel or a
-  later reset of it succeeds; the file then reads `live` again unless
-  another cause still holds. A device whose configuration cannot be read
-  is released: its signal is the interface's unbind uevent, after a
-  "discovery failed" line.
-  `Documentation/ABI/testing/sysfs-bus-usb-devices-obmf` has the full
-  text.
-
-I2C bus recovery:
-
-- An I2C channel whose configuration has BUS_RECOVERY_SUPPORTED (Table
-  79) gets the I2C core's bus recovery. When a transfer fails with the
-  I2C timeout (0x40) or Bus Busy (0x42) status, the driver reads
-  I2C_CONTROLLER_STATUS (Table 69): with SDA held low (SDA_LOW_TIMEOUT)
-  and the device's automatic recovery off (AUTO_BUS_RECOVERY_ENABLE
-  clear), it starts one recovery: CLEAR_STATUS, then
-  TRIGGER_BUS_RECOVERY, then BUS_RECOVERY_SUCCESS or
-  BUS_RECOVERY_FAILED read for up to 100 ms. The transfer still returns
-  its own error; the client retries as it would. SCL held low alone,
-  and SDA held low with the device's automatic recovery on, are only
-  logged. The driver never changes AUTO_BUS_RECOVERY_ENABLE: it stays as
-  the device sets it. Each outcome has a line and a counter in the
-  interface's `events/` (`CHANGELOG.md`). That is the host's own
-  trigger, on OBMF-ICP channels only: on LSTP adapters the host starts
-  no recovery. Another kernel caller can still ask the I2C core for one
-  (`i2c_recover_bus()`) on any channel that offers it, LSTP channels
-  included, whatever the device's automatic recovery setting; and a
-  device with automatic recovery on runs its own. A recovery can cut
-  another controller's transfer on a shared bus: keep the channel the
-  only I2C controller on its bus (`KNOWN-ISSUES.md`), from before
-  `i2c-obmf.ko` loads with the device present, as the adapter can
-  reach its bus as it registers (firmware-described or detected
-  clients). A shared bus takes both of these: no kernel caller of the
-  recovery for the channel's adapter (on an OBMF-ICP channel,
-  BUS_RECOVERY_SUPPORTED turned off in its configuration removes it;
-  an LSTP channel always offers recovery to the I2C core, so every
-  kernel caller of `i2c_recover_bus()` for its adapter is excluded),
-  and the firmware's own recovery safe on that bus, or not available,
-  as its author says.
-
-Errnos that differ from drop 5:
-
-- `EBUSY` from any function driver: a request on a channel held for a
-  late response (above).
-- `ESHUTDOWN` from the GPIO, SPI and serial
-  drivers: a request in progress when the interface unbinds or the
-  device is unplugged (before: `ENODEV`); a request after that still
-  fails with `ENODEV`, as does one the USB core refuses before the
-  disconnect runs. I2C clients still see `ENODEV`.
-- `ENODEV` instead of `EIO`: a send the USB core refuses because the
-  host controller has stopped (it is being removed, as when a dock is
-  unplugged, or has died), or because the device is already marked
-  gone.
-- Fewer `EPROTO`: a response longer than its fields is taken, cut to
-  what the request expects; a GPIO or IPMI response whose command byte
-  differs from the request's in bits [7:4] is now `EPROTO`.
-
-The register layout: the default build is for devices of the 1.0.0
-layout, as all earlier drops were; a device built to Errata 1 (3 Dec
-2026) needs the option of "The register layout", above.
-
-Device requests that come before the host has read the channels (serial
-input right after the device is plugged in, reset or bound again) are
-now answered once the channels are read (a GPIO Interrupt Notify
-Datagram, and on an LSTP device any GPIO interrupt, needs no answer and
-is dropped); before, they were dropped and the device's channel waited.
-If the bind fails first, one line says so ("<n> device requests not
-answered: reset the device"): reset the USB device or replug it. An
-unbind before the channels are read leaves them unanswered too, with no
-line: reset or replug then as well.
-
 ## What was tested
 
-These modules, built from this tree. The gadget function's KUnit
-runs, with its new cases for the fix of the unbind hang, and the
-usbip-vudc run below are this drop's, run on its code before a
-comment-only revision of the fix, and so are the host suites (418
-cases, 518 with LSTP, passed except the 15 cases that the 1.0.0 layout
-skips, no kernel report: `CHANGELOG.md`, "Tested on"), and so are
-the builds (W=1, on five kernels, each in both layouts, 0 warnings);
-the memory device and two-channel scenarios against the gadget
-function below were run again on this drop's code, with drop 6's
-result in every row. Drop 6's results, not run again: the layout
-check and the channel switch and reset scenarios against the gadget
-function, the host against a model of a device, and the hardware
-runs; the host side's code is the same, the gadget function's differs
-by the fix.
+These modules, built from this tree. Run on this drop's code: our
+release test, in three runs, none of them one passing run: with the
+1.0.0 layout a first run, in which one KUnit case failed at a timed
+poll, a known issue of the tests (`KNOWN-ISSUES.md`), and which was
+stopped before its lock debugging run, and a rerun of its KUnit runs
+alone, in which none failed; with Errata 1 one run, in which none
+failed. This drop's results below name the run each comes from: the host
+KUnit suites, the gadget function's and its MTD driver's, the builds,
+the install and the build profiles; and the 5 KUnit cases of the LSTP
+vendor MMIO channel, in a test build with its out-of-tree switch. No run
+on a device. Each result below that names drop 7 or drop 6 was not run
+again on this drop's code: the host side differs from theirs by the MMIO
+window, the Interrupt IN endpoint and the three other fixes; the gadget
+function and its MTD driver do not differ.
 
-- The fix of the unbind hang in a QEMU guest at v7.3-rc6 with KASAN,
-  lock debugging and two CPUs: the gadget function on usbip-vudc, read
-  by the memory device host over `vhci_hcd` under traffic. With drop
-  6's gadget function the unbind row, the detach row and the row of 40
-  alternating unbinds and detaches each hung in the drain (the last at
-  its first unbind); with this one those three and a row with no event
-  passed, no kernel report; the USB/IP client retried its reconnect
-  once in the detach row and nine times in the alternating row, by
-  reading a USB/IP effect.
-- KUnit on x86_64 at Linux v7.3-rc6: the native suites with the I2C,
-  serial, GPIO and SPI drivers and the memory device host built in,
-  and with LSTP, each with the 1.0.0 layout and with Errata 1: 418
-  cases without LSTP, 518 with it, all passed with Errata 1, and with
-  the 1.0.0 layout all but the 15 cases of the Errata 1 layout's
-  rules, which that build skips; also with KASAN and debug
-  objects, with lock debugging and with `FORTIFY_SOURCE`, no kernel
-  report.
-- Builds with `W=1 C=1` against Linux v7.3-rc6 (x86_64, with KASAN and
-  with `FORTIFY_SOURCE`), v6.18.34 and the Raspberry Pi 6.12 kernel
-  (arm64), without and with LSTP, and the `memdev-host` profile: 0
-  warnings; the build stop on a kernel without the auxiliary bus.
-- The memory device host against the gadget function
-  and its MTD driver (of this tree for the memory device and
-  two-channel scenarios; drop 6's for the layout check and the channel
-  switch and reset scenarios), both in one QEMU guest at v7.3-rc6
-  with KASAN and lockdep, over `dummy_hcd`, with the 1.0.0 layout and
-  with Errata 1 on both sides: the memory device scenarios (bind,
-  image and new image, read-only access, an image past the end, host
-  rebind, link loss and gadget teardown, two gadgets, partitions,
+- KUnit on x86_64 at Linux v7.3-rc6, this drop: single CPU, the 1.0.0
+  counts from the rerun (in the first run one case of the native suites
+  failed at a timed poll, a known issue of the tests) and the Errata 1
+  counts from its run: the native suites, with the I2C, serial, GPIO and
+  SPI drivers, the MMIO window and the memory device host built in, 460
+  cases, with the 1.0.0 layout 445 passed and 15 skipped, with Errata 1
+  all passed; with LSTP 566 cases, 551 passed and 15 skipped, and all
+  passed; the same with KASAN, UBSAN and debug objects, with lock
+  debugging and with `FORTIFY_SOURCE`; no kernel report. Among them the
+  new cases of the MMIO window, of the Interrupt IN endpoint and of the
+  three host fixes of drop 7's known issues: from the same rerun and
+  Errata 1 run, 48 with LSTP (42 without), each passed in both layouts,
+  none skipped: 22 in `obmf-mmio` and 1 in `obmf-ctrl` for the MMIO
+  window; 16 in `obmf-usb`, 2 in `obmf-gpio` and 1 in `obmf-core` for
+  the Interrupt IN endpoint and the bulk IN fix; 6 in `obmf-lstp` for
+  the late answers, with LSTP only. The 5 cases of the LSTP vendor MMIO
+  channel (4 in `obmf-lstp`, 1 in `obmf-lstp-fn`), which an in-tree
+  build does not build, ran in a test build of this drop's code (before
+  three comment changes) that adds the out-of-tree switch: 571 cases
+  with them, 566 without, all passed but the 15 Errata 1 cases that the
+  1.0.0 layout skips.
+- Builds with `W=1 C=1`, this drop: from the first 1.0.0 run, which
+  failed at a KUnit case (above), and from the Errata 1 run: against
+  Linux v7.3-rc6 (x86_64, with KASAN and with `FORTIFY_SOURCE`),
+  v6.18.34 (x86_64) and the Raspberry Pi 6.12 kernel (arm64, two
+  configurations), without and with LSTP, 10 in each layout, 0 warnings;
+  the install and the `memdev-host` and `gadget` profiles, each in both
+  layouts; the build stop on a kernel without the auxiliary bus.
+- Drop 7's result: the fix of the unbind hang in a QEMU guest at
+  v7.3-rc6 with KASAN, lock debugging and two CPUs: the gadget
+  function on usbip-vudc, read by the memory device host over
+  `vhci_hcd` under traffic. With drop 6's gadget function the unbind
+  row, the detach row and the row of 40 alternating unbinds and
+  detaches each hung in the drain (the last at its first unbind); with
+  this one those three and a row with no event passed, no kernel
+  report; the USB/IP client retried its reconnect once in the detach
+  row and nine times in the alternating row, by reading a USB/IP
+  effect.
+- Drop 7's and drop 6's results: the memory device host against the
+  gadget function and its MTD driver (of drop 7 for the memory device
+  and two-channel scenarios; drop 6's for the layout check and the
+  channel switch and reset scenarios), both in one QEMU guest at
+  v7.3-rc6 with KASAN and lockdep, over `dummy_hcd`, with the 1.0.0
+  layout and with Errata 1 on both sides: the memory device scenarios
+  (bind, image and new image, read-only access, an image past the end,
+  host rebind, link loss and gadget teardown, two gadgets, partitions,
   module removal under a reader, a read held after a host timeout,
   races with a reader running), 47 in each layout: with 1.0.0, 40
   passed, 4 skipped (superseded by the host's present switching) and 3
@@ -690,59 +644,63 @@ by the fix.
   passed; with Errata 1 also 6 scenarios of the channel switch and
   reset, 5 passed and 1 not built (a suspend between the reset and the
   switch on). No kernel report.
-- The host against a model of a device in the same guest: in each
-  layout 13 scenarios (bind, I2C, serial, unplugs, rebind, unload,
-  channels the device has off, the layout, and twice the model in the
-  other layout: no channel bound), all passed; with Errata 1 also 2 on
-  the I2C and serial channels' enable, passed, and 28 memory device
-  scenarios: 27 passed, and 1 failed by the known issue of a read
-  answered across a channel reset (`KNOWN-ISSUES.md`): its model
-  answers the channel reset write before it resets (our gadget
-  function resets first). No kernel report.
-- The gadget function and its MTD driver: KUnit at Linux v7.3-rc6 with
-  both layouts, 95 cases, 84 of them the gadget function's, also run
-  alone (1 skipped without the MTD driver built in), and in each layout
-  the cases of the other layout's rules skipped (with the MTD driver 3
-  in the 1.0.0 build, 9 in the Errata 1 build; the gadget function
-  alone 4 in the 1.0.0 build, 10 in the Errata 1 build); the gadget
-  function built with `W=1 C=1`
-  against Linux v7.3-rc6 and v6.18.34 (x86_64) and the Raspberry Pi 6.12
-  kernel (arm64), its MTD driver against the Raspberry Pi 6.12 kernel, 0
+- Drop 6's result: the host against a model of a device in the same
+  guest: in each layout 13 scenarios (bind, I2C, serial, unplugs,
+  rebind, unload, channels the device has off, the layout, and twice
+  the model in the other layout: no channel bound), all passed; with
+  Errata 1 also 2 on the I2C and serial channels' enable, passed, and
+  28 memory device scenarios: 27 passed, and 1 failed by the known
+  issue of a read answered across a channel reset (`KNOWN-ISSUES.md`):
+  its model answers the channel reset write before it resets (our
+  gadget function resets first). No kernel report.
+- The gadget function and its MTD driver, this drop, from the 1.0.0
+  rerun and the Errata 1 run above: KUnit at Linux v7.3-rc6 with both
+  layouts, 95 cases, 84 of them the gadget function's, also run alone (1
+  skipped without the MTD driver built in), and in each layout the cases
+  of the other layout's rules skipped (with the MTD driver 3 in the
+  1.0.0 build, 9 in the Errata 1 build; the gadget function alone 4 in
+  the 1.0.0 build, 10 in the Errata 1 build).
+- Drop 7's builds: the gadget function built with `W=1 C=1` against
+  Linux v7.3-rc6 and v6.18.34 (x86_64) and the Raspberry Pi 6.12 kernel
+  (arm64), its MTD driver against the Raspberry Pi 6.12 kernel, 0
   warnings, and the `gadget` profile against Linux v7.3-rc6.
-- On hardware: the 1.0.0 build on Linux 6.12 (arm64, a Raspberry
-  Pi 5) with a development microcontroller board running LSTP firmware
-  and then OBMF-ICP firmware: I2C, serial, GPIO reads and writes with
-  one output looped to one input, unbinds, a USB reset and three cable
-  pulls on each (idle, during I2C reads, with every function in use),
-  and on LSTP SPI through spidev, where the LSTP firmware's SPI issues
-  of `KNOWN-ISSUES.md` showed as described. No hardware run set up or
-  received a GPIO interrupt: GPIO interrupts were tested only with
-  emulation, in the KUnit suites, whose fake transport plays the
-  device.
+- Drop 6's result, on hardware: the 1.0.0 build on Linux 6.12 (arm64,
+  a Raspberry Pi 5) with a development microcontroller board running
+  LSTP firmware and then OBMF-ICP firmware: I2C, serial, GPIO reads
+  and writes with one output looped to one input, unbinds, a USB reset
+  and three cable pulls on each (idle, during I2C reads, with every
+  function in use), and on LSTP SPI through spidev, where the LSTP
+  firmware's SPI issues of `KNOWN-ISSUES.md` showed as described. No
+  hardware run set up or received a GPIO interrupt: GPIO interrupts
+  were tested only with emulation, in the KUnit suites, whose fake
+  transport plays the device.
 
-No Errata 1 hardware was available: the Errata 1 build is tested with
-KUnit, against our own gadget function and against the model only.
+No run on Errata 1 hardware is recorded: the Errata 1 build is tested
+with KUnit, against our own gadget function and against the model only.
 
-Not tested yet: the memory device host against a device other than
-our gadget function and the model; the I2C bus recovery
-on a device (KUnit runs it on the fake transport); `obmf/state` and
-its uevents on a device; a held channel after a real response timeout
-on a device; the channel reset of a memory device channel on a device;
-the gadget function on a hardware USB device controller (it has run
-only on `dummy_hcd`, and on usbip-vudc in QEMU for the unbind fix); a mixed pair of layouts
-on hardware; a build against a kernel header package, and the
-`TESTING.md` recipes as a whole (their copy steps were replayed into
-a clean Linux v7.3-rc6 tree and checked with the preprocessor only,
-and the image padding on files); and, still from drop 5: SPI clients
-described through a firmware node (device tree or ACPI), a function
-driver's unbind while the device does not answer or answers slowly,
-on a device (KUnit runs it on the fake transport), writes to SPI
-flash, GPIO interrupts on a device, GPIO consumers described through
-a firmware node, the report lines on a device, system sleep and
-resume on a device, a failed discovery on a device, the USB
-transport's error handling on a device (transfer errors, a real
-stall, the failure after repeated errors), the per-message bulk OUT
-transfers on a device that takes no data or stalls its bulk OUT
+Not tested yet: the MMIO window and the Interrupt IN endpoint on a
+device (KUnit runs the MMIO window on the fake message transport that
+plays the device, and the Interrupt IN endpoint in the USB driver with
+its USB transfers and core calls stubbed, injected failures included);
+the memory device host against a device other than our gadget function
+and the model; the I2C bus recovery on a device (KUnit runs it on the
+fake transport); `obmf/state` and its uevents on a device; a held
+channel after a real response timeout on a device; the channel reset of
+a memory device channel on a device; the gadget function on a hardware
+USB device controller (it has run only on `dummy_hcd`, and on usbip-vudc
+in QEMU for the unbind fix); a mixed pair of layouts on hardware; a
+build against a kernel header package, and the `TESTING.md` recipes as a
+whole (their copy steps were replayed into a clean Linux v7.3-rc6 tree
+and checked with the preprocessor only, and the image padding on files);
+and, still from drop 5: SPI clients described through a firmware node
+(device tree or ACPI), a function driver's unbind while the device does
+not answer or answers slowly, on a device (KUnit runs it on the fake
+transport), writes to SPI flash, GPIO interrupts on a device, GPIO
+consumers described through a firmware node, the report lines on a
+device, system sleep and resume on a device, a failed discovery on a
+device, the USB transport's error handling on a device (transfer errors,
+a real stall, the failure after repeated errors), the per-message bulk
+OUT transfers on a device that takes no data or stalls its bulk OUT
 endpoint, a transport failure and the serial hang-up on a device, module
 autoload, two OBMF-ICP hardware devices on one host, a kernel with KASAN
 at run time on a device, a `clock-frequency` that differs from the
@@ -754,11 +712,11 @@ channel's speed, and the out-of-tree KUnit build.
 
 | file | what |
 |---|---|
-| `ARCHITECTURE.md` | the layers, how a channel becomes a device, the request and device request flows, the memory device host, the gadget function and its MTD driver, the dialect support, lifetime and power management, the counters |
-| `REQUIREMENTS.md` | kernel versions, Kconfig and build switches, the register layout, the USB match, what the driver needs from a device, what the gadget function needs from its kernel and its host, how to describe function devices in device tree and ACPI, the interfaces to user space |
+| `ARCHITECTURE.md` | the layers, how a channel becomes a device, the request and device request flows, the MMIO window, the memory device host, the gadget function and its MTD driver, the dialect support, lifetime and power management, the counters |
+| `REQUIREMENTS.md` | kernel versions, Kconfig and build switches, the register layout, the USB match, what the driver needs from a device (its MMIO channels and Interrupt IN endpoint included), what the gadget function needs from its kernel and its host, how to describe function devices in device tree and ACPI, the interfaces to user space |
 | `KNOWN-ISSUES.md` | what is wrong or missing, why, and what closes each item |
 | `ASSUMPTIONS.md` | where the specifications leave a point open: the reading this driver takes, the options, what a device needs, and what closes each item |
-| `TESTING.md` | KUnit, build and load, what the kernel log shows, I2C, serial, GPIO, SPI and memory device checks, the gadget function and its MTD driver, unbind and unplug, the counters, what to send with a report |
+| `TESTING.md` | KUnit, build and load, what the kernel log shows, I2C, serial, GPIO, SPI, MMIO window and memory device checks, the gadget function and its MTD driver, unbind and unplug, the counters, what to send with a report |
 | `CHANGELOG.md` | per drop: what was added, changed and fixed, the known issues closed, opened and changed, and what it was tested on |
 
 The specification sections these documents cite are those of

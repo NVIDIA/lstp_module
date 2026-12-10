@@ -317,6 +317,7 @@ static int obmf_discover_channel(struct obmf_core *core,
 	ch->hdr_off = off;
 	ch->status = status;
 	ch->control = control;
+	ch->info.specific_status = h[OBMF_CH_SPECIFIC_STATUS];
 	/*
 	 * In Errata 1 (3 Dec 2026) CHANNEL_ENABLE is a latch an apply consumes,
 	 * and CHANNEL_ENABLED says whether the channel is on (Issue 7,

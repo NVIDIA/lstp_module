@@ -18,6 +18,9 @@ endif
 ifeq ($(shell grep -qw tty_port_tty_vhangup $(srctree)/include/linux/tty_port.h && echo y),)
 ccflags-y += -DOBMF_COMPAT_NO_TTY_VHANGUP
 endif
+ifeq ($(shell grep -qw usb_endpoint_max_periodic_payload $(srctree)/include/linux/usb.h && echo y),)
+ccflags-y += -DOBMF_COMPAT_NO_MAX_PERIODIC_PAYLOAD
+endif
 # A callback's type: for the compat header, which defines the symbol the
 # GPIO driver tests
 ifneq ($(shell grep -qE 'void\s+.[*]set[^_a-z]' $(srctree)/include/linux/gpio/driver.h && echo y),)
@@ -76,6 +79,7 @@ endif
 #   OBMF_GPIO         gpio-obmf.ko         GPIO_OBMF
 #   OBMF_SPI          spi-obmf.ko          SPI_OBMF
 #   OBMF_MEMDEV_HOST  obmf_memdev_host.ko  USB_OBMF_MEMDEV_HOST
+#   OBMF_MMIO         obmf_mmio.ko         USB_OBMF_MMIO
 #   OBMF_GADGET       usb_f_obmf.ko        USB_CONFIGFS_F_OBMF
 #   OBMF_GADGET_MTD   mtd_obmf.ko          MTD_OBMF
 #
@@ -96,6 +100,7 @@ OBMF_TTY ?= n
 OBMF_GPIO ?= n
 OBMF_SPI ?= n
 OBMF_MEMDEV_HOST ?= n
+OBMF_MMIO ?= n
 OBMF_GADGET ?= y
 OBMF_GADGET_MTD ?= y
 else ifeq ($(OBMF_PROFILE),memdev-host)
@@ -105,6 +110,7 @@ OBMF_TTY ?= n
 OBMF_GPIO ?= n
 OBMF_SPI ?= n
 OBMF_MEMDEV_HOST ?= y
+OBMF_MMIO ?= n
 OBMF_GADGET ?= n
 OBMF_GADGET_MTD ?= n
 else ifneq ($(OBMF_PROFILE),)
@@ -157,6 +163,16 @@ $(error OBMF_DIALECTS=y and OBMF_LSTP=y need OBMF_CORE)
 endif
 ccflags-y += -DCONFIG_OBMF_DIALECTS=1
 obmf-y += drivers/usb/misc/obmf/obmf-dialect.o
+endif
+
+# An LSTP device's vendor MMIO channels (LSTP 1.0, 4.7) are served as
+# MMIO channels, by the MMIO window driver (/dev/obmf-mmio<id>), in place
+# of the lstp driver's /dev/lstp_mmio_<n>. Built only here, out of tree;
+# OBMF_LSTP_VENDOR_MMIO=n leaves them unserved, as a kernel tree does.
+ifeq ($(OBMF_LSTP),y)
+ifneq ($(OBMF_LSTP_VENDOR_MMIO),n)
+ccflags-y += -DCONFIG_OBMF_LSTP_VENDOR_MMIO=1
+endif
 endif
 
 # OBMF_KUNIT_TEST=y: the KUnit cases in obmf.ko, on a kernel with KUnit
@@ -215,6 +231,10 @@ obmf-memdev-host := $(call obmf-sel,OBMF_MEMDEV_HOST,$(and $(obmf-core),$(CONFIG
 	OBMF_CORE and a kernel with CONFIG_MTD)
 obj-$(obmf-memdev-host) += obmf_memdev_host.o
 obmf_memdev_host-y := drivers/usb/misc/obmf/obmf-memdev-host.o
+
+obmf-mmio := $(call obmf-sel,OBMF_MMIO,$(obmf-core),OBMF_CORE)
+obj-$(obmf-mmio) += obmf_mmio.o
+obmf_mmio-y := drivers/usb/misc/obmf/obmf-mmio.o
 
 # The gadget function needs a kernel with configfs gadgets, as its
 # Kconfig entry (drivers/usb/gadget/Kconfig.obmf) depends on them, and

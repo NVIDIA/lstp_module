@@ -25,18 +25,18 @@ platform as a whole.
   (Errata 1).
 - This driver: the reading depends on the layout the driver is built
   for. In both builds it sends messages of at most `wMaxWrTransferSize`
-  bytes, and each bulk IN buffer is `wMaxRdTransferSize` + 4 bytes.
-  New in this drop: both builds also cap the messages they send at 4100
-  bytes (a 4096-byte payload): a larger write transfer size is cut to
-  it, and larger channel limits to 4096; a transfer size above 4100
-  bytes gets a notice line.
+  bytes, and each bulk IN buffer is `wMaxRdTransferSize` + 4 bytes. New
+  in drop 6: both builds also cap the messages they send at 4100 bytes
+  (a 4096-byte payload): a larger write transfer size is cut to it, and
+  larger channel limits to 4096; a transfer size above 4100 bytes gets a
+  notice line.
   - A build for the 1.0.0 layout (the default) keeps the reading of
     drop 5, which works under both: it sends payloads of at most each
     channel limit - 4, header included in the limit, and accepts a
     response or device request payload of up to the limit + 4.
-  - A build for Errata 1 (3 Dec 2026), new in this drop, follows
-    Errata 1: it sends, and accepts, a payload of up to each full
-    limit, the header not counted.
+  - A build for Errata 1 (3 Dec 2026), new in drop 6, follows Errata 1:
+    it sends, and accepts, a payload of up to each full limit, the
+    header not counted.
 - Prerequisites: transfer sizes of at least 64 bytes; channel limits
   with room for the channel's fixed fields, and in a build for the
   1.0.0 layout for the header too; a zero-length packet after a
@@ -65,15 +65,14 @@ platform as a whole.
 - Prerequisites: accept and answer a host write while the device's own
   write is still unanswered; tell the host's answer from the host's
   request by the request/response bit.
-- If your device differs: a host write it answers busy is kept and
-  sent again 10 ms later until the device takes it, so the host's
-  transmit stalls while the device's own write is pending ("transmit
-  stalled" after 5 s). In this drop, a host write it does not answer
-  is not sent again: it and every write behind it wait for the answer
-  the device owes, until an unplug, a close, a hangup or a flush
-  (AS-29). In drop 5 such a write was sent again too, and a device
-  that had taken the characters before it dropped the request got
-  them twice.
+- If your device differs: a host write it answers busy is kept and sent
+  again 10 ms later until the device takes it, so the host's transmit
+  stalls while the device's own write is pending ("transmit stalled"
+  after 5 s). From drop 6, a host write it does not answer is not sent
+  again: it and every write behind it wait for the answer the device
+  owes, until an unplug, a close, a hangup or a flush (AS-29). In drop 5
+  such a write was sent again too, and a device that had taken the
+  characters before it dropped the request got them twice.
 - Closes when: the specification confirms the count.
 
 ## AS-10: an LSTP UART NACK is LSTP_NACK (0x04) only
@@ -127,7 +126,7 @@ platform as a whole.
   the host answers early ones busy (0x03) so the device retries; the
   host keeps early ones and answers or delivers them once the channel
   is set up.
-- This driver: new in this drop, it keeps the first device request that
+- This driver: new in drop 6, it keeps the first device request that
   arrives on a channel before discovery has read the channels, counts it
   in `rx_early` (debugfs), and once the channels are read gives it the
   answer of a channel that has no driver, without delivering it: a
@@ -137,8 +136,8 @@ platform as a whole.
   OBMF-ICP device, the kept one may need no answer (no payload, or a
   GPIO Interrupt Notify Datagram): the second then takes its place. If
   the bind fails, or the driver is unbound before the channels are read,
-  the kept requests get no answer; a failed bind says so once ("<n>
-  device requests not answered: reset the device"). Before every
+  the kept requests get no answer; a failed bind says so once (`<n>
+  device requests not answered: reset the device`). Before every
   discovery pass, the first included, discovery waits while device
   requests keep arriving, up to the 30 s limit of that discovery run,
   checked after each 1 s wait, so about 31 s at most per run under
@@ -168,15 +167,14 @@ platform as a whole.
 - Options: offer recovery on every LSTP I2C channel; never offer it
   for LSTP; offer it from a firmware version or capability bit, which
   LSTP 1.0 does not define.
-- This driver: marks every LSTP I2C channel as offering recovery.
-  Again in this drop, as in drop 1, `i2c-obmf.ko` registers that
-  recovery with the I2C core, so a caller of `i2c_recover_bus()` sends
-  one BUS_RECOVERY. The driver itself starts none on LSTP, and a
-  failed transfer sends nothing more. (Drops 2 to 5 registered no
-  recovery: nothing sent BUS_RECOVERY, and a caller of
-  `i2c_recover_bus()` got `-EBUSY`. In drop 1 the driver itself sent
-  one after every transfer that failed with a timeout or busy status
-  or got no response.)
+- This driver: marks every LSTP I2C channel as offering recovery. Again
+  from drop 6, as in drop 1, `i2c-obmf.ko` registers that recovery with
+  the I2C core, so a caller of `i2c_recover_bus()` sends one
+  BUS_RECOVERY. The driver itself starts none on LSTP, and a failed
+  transfer sends nothing more. (Drops 2 to 5 registered no recovery:
+  nothing sent BUS_RECOVERY, and a caller of `i2c_recover_bus()` got
+  `-EBUSY`. In drop 1 the driver itself sent one after every transfer
+  that failed with a timeout or busy status or got no response.)
 - Prerequisites: for a direct `i2c_recover_bus()` call: implement
   BUS_RECOVERY on every I2C channel, or answer it with an error status
   (`LSTP_NOT_SUPP`, for example), and run it without effect on requests
@@ -215,22 +213,20 @@ platform as a whole.
   BUS_RECOVERY_FAILED bits, but no time from the trigger to either.
 - Options: poll for 100 ms; a longer window; also poll after a lost
   trigger response.
-- This driver: again in this drop, as in drop 1, a channel that
-  offers bus recovery (5.15.2, Table 79, options bit 0) gets it
-  registered with the I2C core. When the device fails a transfer with
-  its I2C timeout or Bus Busy status, reports SDA held low and has its
-  automatic recovery off, the driver runs the channel's recovery once
-  inside that transfer: it clears the sticky status, sets
-  TRIGGER_BUS_RECOVERY,
-  and reads the status every 2.5 to 10 ms for a 100 ms window. Each
-  read is a channel 0 exchange with its own wait for the reply, so the
-  transfer can last about 7 s. With no result in the window it logs
-  "bus recovery: no result in <ms> ms", counted in
-  `events/i2c_recovery_no_result`, and the transfer returns its own
-  error. (Drops 2 to 5 registered no bus recovery and never wrote
-  TRIGGER_BUS_RECOVERY; drop 1 triggered a recovery after every
-  transfer that failed with a timeout or busy status or got no
-  response, and polled for its result for 100 ms.)
+- This driver: again from drop 6, as in drop 1, a channel that offers
+  bus recovery (5.15.2, Table 79, options bit 0) gets it registered with
+  the I2C core. When the device fails a transfer with its I2C timeout or
+  Bus Busy status, reports SDA held low and has its automatic recovery
+  off, the driver runs the channel's recovery once inside that transfer:
+  it clears the sticky status, sets TRIGGER_BUS_RECOVERY, and reads the
+  status every 2.5 to 10 ms for a 100 ms window. Each read is a channel
+  0 exchange with its own wait for the reply, so the transfer can last
+  about 7 s. With no result in the window it logs `bus recovery: no
+  result in <ms> ms`, counted in `events/i2c_recovery_no_result`, and
+  the transfer returns its own error. (Drops 2 to 5 registered no bus
+  recovery and never wrote TRIGGER_BUS_RECOVERY; drop 1 triggered a
+  recovery after every transfer that failed with a timeout or busy
+  status or got no response, and polled for its result for 100 ms.)
 - Prerequisites: post a recovery's result within 100 ms of the
   trigger.
 - If your device differs: a slower device's recovery is reported with
@@ -345,11 +341,11 @@ platform as a whole.
   Break, has no length and no "break off" form.
 - Options: one request per "break on"; a request per "on" and per
   "off", which has no form in Table 22.
-- This driver: sends one Generate Break when the tty layer turns a
-  break on, and nothing when it turns it off. A refused break is sent
-  again, up to 20 times 10 ms apart, then fails with `-EIO`. New in
-  this drop: while the answer to a write is still owed (AS-29), a break
-  fails at once with `-EBUSY`.
+- This driver: sends one Generate Break when the tty layer turns a break
+  on, and nothing when it turns it off. A refused break is sent again,
+  up to 20 times 10 ms apart, then fails with `-EIO`. New in drop 6:
+  while the answer to a write is still owed (AS-29), a break fails at
+  once with `-EBUSY`.
 - Prerequisites: generate a complete break for each request.
 - If your device differs: a device that waits for an "off" holds the
   line in break until the next request; `tcsendbreak()` lengths are
@@ -364,33 +360,31 @@ platform as a whole.
 - Options: a wait bounded by the default timeout and the characters'
   time on the wire, then drop the characters (drop 1); the same wait,
   then send them again (drops 2 to 5); the same wait, then wait for the
-  answer the device still owes (this drop); no bound while the
+  answer the device still owes (from drop 6); no bound while the
   device's line is stopped.
 - This driver: waits the default response timeout (1000 ms) plus twice
   the characters' time on the wire at ten bits a character, and cuts
-  each request so that the wait fits 10 s. In this drop, no timeout
+  each request so that the wait fits 10 s. From drop 6, no timeout
   lengthens the wait (drop 5 doubled it after each timeout with no
-  answer, up to 10 s, until the port was opened again), and a write
-  that gets no answer in time is not sent again: its characters stay
-  at the head, with every write behind them, and the next tries wait
-  for the answer the device owes, which says how many it took. They
-  are sent again only when no answer is owed (the request's own
-  transfer timed out) or after a timeout status (0x02, 0x40). One
-  "transmit stalled" line comes once the characters have been kept
-  5 s: 5 s after a refusal, about 6 s after a write that got no
-  answer. On LSTP, a
-  device write the host cannot decode, too large or with an unknown
-  command, is answered 0x06 (`LSTP_NOT_SUPP`), not 0x07
-  (`LSTP_TOO_LARGE`).
+  answer, up to 10 s, until the port was opened again), and a write that
+  gets no answer in time is not sent again: its characters stay at the
+  head, with every write behind them, and the next tries wait for the
+  answer the device owes, which says how many it took. They are sent
+  again only when no answer is owed (the request's own transfer timed
+  out) or after a timeout status (0x02, 0x40). One "transmit stalled"
+  line comes once the characters have been kept 5 s: 5 s after a
+  refusal, about 6 s after a write that got no answer. On LSTP, a device
+  write the host cannot decode, too large or with an unknown command, is
+  answered 0x06 (`LSTP_NOT_SUPP`), not 0x07 (`LSTP_TOO_LARGE`).
 - Prerequisites: answer each serial write at once: accept what you can
   take and NACK the rest; do not hold the answer until your line
   drains. Treat 0x06 for an oversized write as 0x07.
-- If your device differs: a device that stays silent, for example
-  while its remote line is stopped, blocks writers and stalls the
-  transmit (the "transmit stalled" line and the channel's `timeouts`
-  counter show it) until an unplug, a close, a hangup or a flush. In
-  drop 5 a late answer could repeat or lose characters; this drop
-  waits for it instead.
+- If your device differs: a device that stays silent, for example while
+  its remote line is stopped, blocks writers and stalls the transmit
+  (the "transmit stalled" line and the channel's `timeouts` counter show
+  it) until an unplug, a close, a hangup or a flush. In drop 5 a late
+  answer could repeat or lose characters; from drop 6 the driver waits
+  for it instead.
 - Closes when: a run on hardware with the device's remote line
   stopped shows how long its answers take.
 
@@ -668,10 +662,10 @@ platform as a whole.
   wait after a send that failed or timed out once the USB core had
   accepted it (planned, KI-48).
 - This driver: holds the channel's next request only after a response
-  timeout; a send that times out fails at once and holds nothing.
-  From this drop on, no timer ends the hold after a response timeout:
-  the next request waits up to its own timeout for the late answer,
-  then fails with `EBUSY`, and nothing is sent.
+  timeout; a send that times out fails at once and holds nothing. From
+  drop 6 on, no timer ends the hold after a response timeout: the next
+  request waits up to its own timeout for the late answer, then fails
+  with `EBUSY`, and nothing is sent.
 - Prerequisites: do not answer a message whose send the host saw time
   out (the host cancels the transfer after its wait), or answer it
   before the host's next request.
@@ -703,9 +697,9 @@ platform as a whole.
 - Options: take any response as the late one; match it to the
   timed-out request first.
 - This driver: a response that comes while the channel is held and no
-  request waits is counted in `rx_late` and ends the hold. In drop 5
-  it was dropped; in this drop it is kept for the request that timed
-  out, and answers no other request.
+  request waits is counted in `rx_late` and ends the hold. In drop 5 it
+  was dropped; from drop 6 it is kept for the request that timed out,
+  and answers no other request.
 - Prerequisites: send a response only to a request.
 - If your device differs: an unsolicited response ends the hold early,
   and a late answer after it is taken by the next request (KI-1).
@@ -814,7 +808,7 @@ platform as a whole.
 - Options: send it on change only; send every enabled line's
   configuration again after the device comes back.
 - This driver: sends Set Interrupt Config only when the trigger differs
-  from the last one the device took, or, new in this drop, when that is
+  from the last one the device took, or, new in drop 6, when that is
   unknown after an answer that did not come in time or was malformed.
 - Prerequisites: keep each line's interrupt configuration while the
   interface stays bound.
@@ -867,13 +861,12 @@ platform as a whole.
 - Options: one wait for sending and answering, both `ETIMEDOUT`; a
   shorter send wait with its own errno.
 - This driver: waits for the bulk OUT transfer for the whole response
-  wait; a send that does not finish in that time fails with
-  `ETIMEDOUT`. Each request has its own bulk OUT transfer, cancelled
-  when its wait runs out, whatever the other channels send; the time
-  it spends queued on the endpoint behind other channels' transfers
-  counts against its wait. In drop 5, on a serial channel the wait
-  then doubled as after no answer; in this drop no serial wait
-  doubles.
+  wait; a send that does not finish in that time fails with `ETIMEDOUT`.
+  Each request has its own bulk OUT transfer, cancelled when its wait
+  runs out, whatever the other channels send; the time it spends queued
+  on the endpoint behind other channels' transfers counts against its
+  wait. In drop 5, on a serial channel the wait then doubled as after no
+  answer; from drop 6 no serial wait doubles.
 - Prerequisites: take a request off the bus within the response wait,
   or do not answer it either.
 - If your device differs: a device that takes requests slowly but
@@ -888,9 +881,8 @@ platform as a whole.
 - Specification: OBMF-ICP 1.0.0 Table 4 (status 0x02) and Table 21
   (0x40) do not say how long the device waits before it answers with
   them.
-- Options: keep the serial wait on a timeout status; double it as
-  after no answer (in this drop, a missing answer does not double it
-  either).
+- Options: keep the serial wait on a timeout status; double it as after
+  no answer (from drop 6, a missing answer does not double it either).
 - This driver: a timeout status is an answer in time; the serial
   driver keeps its wait and sends the characters again 10 ms later.
 - Prerequisites: answer 0x02 or 0x40 only after the request's own time
@@ -994,13 +986,14 @@ platform as a whole.
   the chip select waits for the next message's assert; (c) ask the
   authors first.
 - This driver: On every error but -ENODEV and -ESHUTDOWN the controller
-  sends the Write with CS Control 0b01 and sizes 0 (`obmf_spi_release()`
+  tries the Write with CS Control 0b01 and sizes 0 (`obmf_spi_release()`
   in `spi-obmf.c`); a failure is logged at most ten times in five
-  seconds and the next message asserts afresh. In this drop, after a
+  seconds and the next message asserts afresh. From drop 6, after a
   response timeout the channel is held: the release waits up to its own
   timeout for the late answer and goes out once that ends the hold; else
   it fails with -EBUSY, is not sent, and is logged "chip select N not
-  released".
+  released". Once an unbind of the interface has stopped the core, the
+  release fails with -ENODEV at once, not sent and not logged.
 - Prerequisites: A device takes an SPI Write with Write Data Size 0 and
   moves the chip select by the CS Control bits alone.
 - If your device differs: The release fails ("chip select N not
@@ -1117,12 +1110,13 @@ platform as a whole.
   includes clock / 20.
 - Prerequisites: A device answers an SPI request within 1000 ms when its
   wire time is at most 400 ms.
-- If your device differs: -ETIMEDOUT, and the message fails. In this
-  drop the channel is then held: the release waits up to its own timeout
-  for the late answer and goes out once that ends the hold; else it
-  fails with -EBUSY, is not sent, and is logged "chip select N not
-  released" (in drop 5 it went out after the hold of at most one
-  default timeout ended).
+- If your device differs: -ETIMEDOUT, and the message fails. From drop 6
+  the channel is then held: the release waits up to its own timeout for
+  the late answer and goes out once that ends the hold; else it fails
+  with -EBUSY, is not sent, and is logged "chip select N not released"
+  (in drop 5 it went out after the hold of at most one default timeout
+  ended). Once an unbind of the interface has stopped the core, the
+  release fails with -ENODEV at once, not sent and not logged.
 - Closes when: A hardware run of long reads at the slowest clock, or a
   device timing statement.
 
@@ -1340,12 +1334,13 @@ platform as a whole.
   for it at most the request's timeout and then cancels it, whatever
   the other channels send; so every option is bounded the same way.
 - Prerequisites: none.
-- If your device differs: a stuck device that keeps taking data shows
-  a response timeout ("no response") instead of send timeouts, and its
+- If your device differs: a stuck device that keeps taking data shows a
+  response timeout ("no response") instead of send timeouts, and its
   channel is then held: later requests on it fail with `EBUSY`, not
-  sent, until the late response comes or a disconnect, an unbind or a
-  transport failure ends the hold (AS-123, KI-1). One that stalls or
-  does not answer the transfer gives `EPIPE` or `EIO` at once.
+  sent, until the late response comes or a disconnect, an unbind of the
+  interface or a transport failure ends the hold (AS-123, KI-1). One
+  that stalls or does not answer the transfer gives `EPIPE` or `EIO` at
+  once.
 - Closes when: a run with the firmware halted shows which, or the
   device controller's documentation says it.
 
@@ -1353,23 +1348,26 @@ platform as a whole.
 
 - Specification: none; this is host behaviour. With a device that does
   not answer, an SPI unbind waits for the message in flight and one
-  request that releases its chip select, against the SPI core's wait for
-  its queue of at least 5 s. From this drop on, no timer ends the hold
+  request to release its chip select, against the SPI core's wait for
+  its queue of at least 5 s. From drop 6 on, no timer ends the hold
   after a response timeout: the message in flight ends after its wait
   (plus the cancel time if its send timed out), and the release is
   refused after its own wait without being sent, or, after a send
   timeout, is sent and ends after its wait plus the cancel time. That is
   at most about 2 s plus twice the cancel time; a device whose late
   responses come just inside each wait makes it about 4 s plus twice the
-  cancel time. In drop 5 each was a hold, a wait and the cancel of its
-  transfer: about 4 s plus twice the cancel time.
+  cancel time. Once an unbind of the interface has stopped the core, the
+  release fails with `ENODEV` at once, without being sent. In drop 5
+  each was a hold, a wait and the cancel of its transfer: about 4 s plus
+  twice the cancel time.
 - Options: rely on a cancel within about 0.5 s; skip the release for a
   removed client, which would halve the bound.
 - This driver: tries one release after the request in flight fails, also
   when its client is gone; after a response timeout the release waits
   for the late response and, if none comes within its wait, fails busy
-  without being sent; every later message of a removed client fails at
-  once with `ESHUTDOWN`.
+  without being sent, or, once an unbind of the interface has stopped
+  the core, fails with `ENODEV` at once, also without being sent; every
+  later message of a removed client fails at once with `ESHUTDOWN`.
 - Prerequisites: none from the device; the host's USB controller cancels
   a bulk OUT transfer, and a small buffer is allocated, within about 0.5
   s each.
@@ -1843,26 +1841,26 @@ platform as a whole.
 - This driver: a timeout fails the caller and leaves the request
   outstanding; a new request on the channel waits up to its own timeout,
   then fails with `EBUSY`, counted and not sent. The late answer, a
-  disconnect, the interface disabled or reset, or an unbind ends the
-  hold; an unbind or a disable ends it on the host only, the device is
-  not told (KI-47). Taking the channel offline does not end it. The host
-  counts a late answer and keeps it for the request that timed out alone
-  (AS-54). From this drop on, no timer ends the hold: drop 5 held a
-  channel for at most 1 s after a timeout. The gadget function holds a
-  channel the same way, and drops and counts a late answer. A host's
-  CHANNEL_RESET ends a hold on the gadget. In a build for the 1.0.0
-  layout the gadget's reader then sends a read the reset dropped again,
-  as a new request, up to 5 times; in a build for Errata 1 (3 Dec 2026)
-  the reset disables the channel and the read fails. A read already at
-  the gadget's USB device controller still reaches the host, which drops
-  the channel's device requests until its reset write is answered. The
-  gadget keeps an owed request across an apply that disables the
-  channel: of the host's channel control writes only a reset ends it;
-  the late answer and an interface reset end it too. The host built for
-  Errata 1 (3 Dec 2026) resets a memory device channel after a lost
-  answer whatever the channel's enable, so it never takes an apply as
-  the end of a hold; an answer lost while the host binds schedules no
-  reset (KI-60).
+  disconnect, the interface disabled or reset, or an unbind of the
+  interface ends the hold; an unbind or a disable of the interface ends
+  it on the host only, the device is not told (KI-47). Taking the
+  channel offline does not end it. The host counts a late answer and
+  keeps it for the request that timed out alone (AS-54). From drop 6 on,
+  no timer ends the hold: drop 5 held a channel for at most 1 s after a
+  timeout. The gadget function holds a channel the same way, and drops
+  and counts a late answer. A host's CHANNEL_RESET ends a hold on the
+  gadget. In a build for the 1.0.0 layout the gadget's reader then sends
+  a read the reset dropped again, as a new request, up to 5 times; in a
+  build for Errata 1 (3 Dec 2026) the reset disables the channel and the
+  read fails. A read already at the gadget's USB device controller still
+  reaches the host, which drops the channel's device requests until its
+  reset write is answered. The gadget keeps an owed request across an
+  apply that disables the channel: of the host's channel control writes
+  only a reset ends it; the late answer and an interface reset end it
+  too. The host built for Errata 1 (3 Dec 2026) resets a memory device
+  channel after a lost answer whatever the channel's enable, so it never
+  takes an apply as the end of a hold; an answer lost while the host
+  binds schedules no reset (KI-60).
 - Prerequisites: a peer answers every request it has read exactly
   once, or gives it up only with a state edge both sides see: a
   disconnect or replug, a USB reset, or for a data channel a
@@ -2282,3 +2280,407 @@ platform as a whole.
   host's next request with the old answer.
 - Closes when: the specification authors, who have been asked, say
   what a 1.0.0 channel reset does to pending requests and responses.
+
+## AS-141: a device whose wMaxRdInterruptSize exceeds the Interrupt IN endpoint's packet size ends an interrupt IN message that fills its last packet and is shorter than wMaxRdInterruptSize with a zero-length packet
+
+- Specification: OBMF-ICP over USB 1.0, 6 (p14): a message on an
+  interrupt endpoint "SHALL fit within a single USB transfer.
+  Multi-packet spanning is NOT SUPPORTED on Interrupt endpoints."; 6.1
+  item 2 gives the zero-length packet rule for Bulk IN only; item 4
+  (p15) says an Interrupt IN transfer ends on each service interval, for
+  up to wMaxRdInterruptSize bytes. "NOT SUPPORTED" can be read as one
+  message per packet (a wMaxRdInterruptSize above the packet size would
+  then have no use) or as no message spread over two transfers, which
+  item 4's transfer of up to wMaxRdInterruptSize bytes allows. None says
+  how a message that fills its last packet ends when wMaxRdInterruptSize
+  is larger than the packet size. The chosen option stays until the
+  specification authors answer: under the second reading a buffer of one
+  packet would split a message sent over two packets of one service
+  interval.
+- Options: the device ends it with a zero-length packet, as on Bulk IN
+  (chosen); one message is one packet, and wMaxRdInterruptSize above the
+  packet size is not meant for longer messages (the host would size the
+  buffer at one packet); the device pads or splits so that no message
+  fills its last packet (no host change).
+- This driver: new in drop 8, it reads the Interrupt IN endpoint when
+  wMaxRdInterruptSize is not 0 and fits what the endpoint moves in one
+  service interval: it sizes the endpoint's buffer at
+  wMaxRdInterruptSize and takes each completed transfer as one message.
+- Prerequisites: such a device sends a zero-length packet after an
+  interrupt IN message whose length is a multiple of the packet size and
+  below wMaxRdInterruptSize, and sends no message longer than
+  wMaxRdInterruptSize.
+- If your device differs: the message is delivered late, at a later
+  short packet or a full buffer; a message that follows it is merged
+  into the same transfer: a valid first message may still be delivered,
+  and the bytes after it are counted as malformed and ignored, so the
+  second is lost (a GPIO interrupt or an I3C event not seen); a transfer
+  the host controller ends with an overflow is counted and logged, and
+  its data is dropped.
+- Closes when: the specification authors say how an interrupt IN message
+  that fills its last packet ends.
+
+## AS-142: an MMIO receiver takes the transaction from bits [2:0] of the payload's first byte and ignores the reserved bits
+
+- Specification: OBMF-ICP 1.0.0, Table 5 (p27): an MMIO payload starts
+  with a 2-byte head whose first byte carries the transaction in bits
+  [2:0]; bits [7:3] and the second byte are reserved, "Set as 0", which
+  is a rule for the sender. The text gives a receiver no rule for a
+  reserved bit that is set.
+- Options: the receiver reads the transaction from bits [2:0] and
+  ignores the reserved bits (chosen); the receiver refuses a payload
+  with a reserved bit set (a device's request answered invalid, a
+  response head taken as malformed).
+- This driver: matches the head of an MMIO response to the request by
+  bits [2:0] alone; the MMIO window, new in drop 8, reads a request the
+  device sends on the channel by bits [2:0], so a write with a reserved
+  bit set is reported as a device write and the driver attempts to
+  answer it Success. Every head the driver sends has the reserved bits
+  at 0.
+- Prerequisites: a device sets the reserved bits of its requests and
+  response heads to 0, or means nothing by them.
+- If your device differs: a meaning a device puts in a reserved bit is
+  lost without a counter or a log line; a write the other reading would
+  refuse is reported, and the driver attempts to answer it Success, and
+  a response head the other reading would call malformed is accepted.
+- Closes when: the specification authors say whether a receiver ignores
+  or refuses a set reserved bit in an MMIO payload.
+
+## AS-143: an MMIO answer with a status other than Success still carries the 2-byte head
+
+- Specification: OBMF-ICP 1.0.0, Table 5 (p27) frames every MMIO payload
+  with the 2-byte head, the rest "as defined in subsequent sections";
+  Tables 9 and 13 (p28, p29) leave out, for a status other than Success,
+  the Data field only, and Tables 11 and 15 give a write's response "No
+  Payload". None says per status whether the head stays.
+- Options: the head stays, and an error answer is the head alone
+  (chosen); an error answer has no payload at all.
+- This driver: takes an error answer's errno from its status and reads
+  none of its body, so either form is accepted from a device. The MMIO
+  window, new in drop 8, attempts the refusal of a request the device
+  sends that it does not accept (a read, a reserved transaction, a write
+  without Data) with status 0x01 and the head alone, or with no payload
+  when the channel's answer limit is below the head's 2 bytes; on an
+  LSTP device's vendor MMIO channel, also new in drop 8, the driver
+  gives every translated answer the head.
+- Prerequisites: a device that sends a request on its MMIO channel
+  accepts a 2-byte payload with a refusal.
+- If your device differs: a device that takes extra payload on an error
+  answer as malformed may drop the refusal of its own request and wait
+  for an answer until the channel is reset. The driver change would send
+  the refusal with no payload.
+- Closes when: a device or the specification authors show the form of an
+  MMIO error answer.
+
+## AS-144: an LSTP device answers a vendor MMIO offset its firmware does not map with an error status
+
+- Specification: LSTP 1.0, 4.7 and 4.7.2 (p28-29) give the vendor MMIO
+  channel a READ and a WRITE at a 4-byte offset and say nothing of an
+  offset the firmware does not map; 3.1.1 (p8-9) has LSTP_ERROR (0x01),
+  "Invalid command or parameter", as the status for a refused parameter.
+- Options: the device answers an unmapped offset with an error status
+  such as LSTP_ERROR (chosen); it answers Success, with zeros for a read
+  and the write dropped; it sends no answer.
+- This driver: built out of tree (new in drop 8), it serves the vendor
+  MMIO channel through the MMIO window as a window at base 0 of offsets
+  0 to 0xfffffffe (AS-156; offset 0xffffffff is out of reach, KI-84) and
+  passes each access on; it does not guess a map. An answer with
+  LSTP_ERROR fails the access with EIO and is logged as a device error
+  at a rate limit; any other status is mapped as on the other channels;
+  a Success answer is taken as data.
+- Prerequisites: a device answers an offset it does not map with a
+  status other than Success, so that a caller can tell a register from a
+  hole. Read only a register range the device's vendor documents.
+- If your device differs: an answer of Success makes a read of a hole
+  return zeros and a write to it appear to succeed, with nothing
+  reported; a device that sends no answer makes the access fail with
+  ETIMEDOUT after the host's wait, and the channel waits for the late
+  answer.
+- Closes when: a run on an adapter with LSTP firmware shows what it
+  answers for an unmapped offset.
+
+## AS-145: an MMIO transaction's address is the window's base plus the offset into it
+
+- Specification: OBMF-ICP 1.0.0, Tables 8, 10, 12 and 14 (p28-29) give
+  each MMIO transaction an "address of data to read" (or write), and
+  Table 75 (p69) gives each channel an MMIO_WINDOW_BASE_ADDRESS and an
+  MMIO_WINDOW_SIZE. The text does not say whether the address is
+  absolute or an offset into the window.
+- Options: absolute, base plus offset (chosen); an offset into the
+  window, to which the device adds its base.
+- This driver: the MMIO window, new in drop 8, sends each transaction at
+  MMIO_WINDOW_BASE_ADDRESS plus the file offset. With base 0 both
+  readings agree.
+- Prerequisites: a device whose window base is not 0 serves the
+  addresses from its base to its base plus its size less 1, and answers
+  an address outside them with 0x40.
+- If your device differs: a device that adds its base again answers 0x40
+  (EINVAL) for each access whose doubled address is past its window;
+  where it is still inside the window, the read or write reaches another
+  register than the caller asked for, with no error.
+- Closes when: the specification states whether the address is absolute
+  or an offset (its authors have been asked).
+
+## AS-146: on an MMIO channel the device produces, the device describes its own window
+
+- Specification: OBMF-ICP 1.0.0, Table 75 (p69) gives MMIO_WINDOW_SIZE
+  as the "Desired size" of the window, and Table 66 (p66) has
+  MMIO_WINDOW_SIZE_ERROR (rw), a window "too small - cannot be used by
+  the OBMF-ICP Consumer", and MMIO_WINDOW_READY. Who sets the window,
+  who writes the error bit, and what READY gates are not stated.
+- Options: the device describes its window, and the host reads, reports
+  and serves it (chosen); the host sizes or acknowledges the window
+  (writes the error bit, or waits for READY before an access).
+- This driver: the MMIO window, new in drop 8, reads the base and size
+  the device reports at discovery and refuses only a size of 0; reports
+  MMIO_WINDOW_READY clear and MMIO_WINDOW_SIZE_ERROR set once at bind;
+  writes neither bit and does not wait for READY.
+- Prerequisites: the device sets the window's base and size before
+  discovery, and answers an access it cannot serve yet with a status
+  (0x03 busy or 0x40), not with silence.
+- If your device differs: a device that waits for the host to write the
+  error bit or to see READY answers the window's calls with 0x03 (EBUSY)
+  or 0x40 (EINVAL) until then; a READY clear at discovery was reported
+  at bind.
+- Closes when: the specification states who sets the window and the bits
+  (its authors have been asked what a write of the error bit does).
+
+## AS-147: a MAX_MMIO_READ_SIZE or MAX_MMIO_WRITE_SIZE of 0 means the channel does not take that direction
+
+- Specification: OBMF-ICP 1.0.0, Table 75 (p69) gives the largest read
+  and write transfer, each "capped to a 16-bit value", and does not say
+  what 0 means.
+- Options: 0 turns the direction off (chosen); 0 is an invalid
+  configuration and the channel is refused; 0 means the channel's
+  payload limits apply.
+- This driver: the MMIO window, new in drop 8, fails calls in a
+  direction whose size is 0 with EPERM, sending nothing, and the node
+  has no mode bit for it; the other direction works only if its
+  transactions fit the channel's request and response limits over the
+  whole window (the Long ones from 4 GiB on), else it is off too; a
+  channel with no direction left is not bound.
+- Prerequisites: a device gives a direction it serves a size of at least
+  1, and 0 to a direction it does not serve.
+- If your device differs: a device that means "the channel's limits
+  apply" by 0 loses that direction on this host: calls fail EPERM with
+  nothing sent.
+- Closes when: a device or a revision of Table 75 states what 0 means.
+
+## AS-148: the two MMIO transfer sizes bound Long transactions as well as Short ones
+
+- Specification: OBMF-ICP 1.0.0, Table 75 (p69) has one transfer size
+  per direction and names no transaction kind; a Long Read's length is a
+  16-bit field as a Short Read's (Table 12, p29).
+- Options: one limit per direction for Short and Long (chosen); the
+  fields bound Short transactions only.
+- This driver: the MMIO window, new in drop 8, sizes the Short and the
+  Long transactions of a direction from the same field. A read carries
+  at most the lesser of MAX_MMIO_READ_SIZE and the channel's response
+  payload limit less the 2-byte head, and needs its whole request (8
+  bytes for a Short Read, 12 for a Long one, the command included)
+  within the request payload limit; a write carries at most the lesser
+  of MAX_MMIO_WRITE_SIZE and the request payload limit less 6 bytes for
+  a Short Write or 10 for a Long one (the command and the write's
+  header). From 8 bytes up each is rounded down to a multiple of 8. A
+  Long transaction carries no more data than a Short one.
+- Prerequisites: a device that serves Long transactions accepts a Long
+  Read or Write of up to the declared size, as a Short one.
+- If your device differs: a device that takes larger Long transactions
+  gets more, smaller ones above 4 GiB; nothing fails.
+- Closes when: a device with Long transactions or a revision of Table 75
+  shows the bound.
+
+## AS-149: an MMIO device carries out an aligned access of 1, 2, 4 or 8 bytes as one access of that width
+
+- Specification: OBMF-ICP 1.0.0, Tables 8 to 15 (p28-29) give an address
+  "(no alignment restrictions)" and a length, and no access width or
+  rule for how a device carries a transaction out on its own bus.
+- Options: the device keeps the width of each transaction (chosen); the
+  device splits or merges accesses internally.
+- This driver: the MMIO window, new in drop 8, sends a call that fits
+  one transaction as exactly one, at the caller's address and length: a
+  register is read or written whole only when the call covers it at its
+  address and its full width fits both the rest of the window from that
+  offset and the direction's transaction limit at the device address
+  (the window's base plus the offset), without crossing 4 GiB; the limit
+  is the `read <r>, write <w> per transaction, <lr>, <lw> per Long one`
+  of the bind's dynamic-debug line, the Long ones from 4 GiB on. A call
+  past the window's end is cut there. A longer call is split: when the
+  limit is 8 bytes or more, each transaction but the last ends at an
+  8-byte aligned address, so no aligned register of up to 8 bytes that
+  the call covers is split; below 8 bytes into pieces of the limit from
+  the call's address (the Long pieces of a call that crosses 4 GiB from
+  4 GiB), which can split an aligned register (KI-90): read and write
+  such a device's registers one register per call, at its address and
+  width. An access that must be made at a width the limit cannot carry
+  cannot go through the window. It never merges calls.
+- Prerequisites: a device carries out an aligned transaction of 1, 2, 4
+  or 8 bytes as one access of that width, or documents its own rule.
+- If your device differs: a register that needs one 4-byte access may
+  see byte accesses (a torn read, a side effect repeated); the host
+  cannot see it, the answer can be Success.
+- Closes when: the device's documentation states its access width.
+
+## AS-150: a native MMIO device refuses an access it cannot carry out with 0x40, 0x41 or 0x06, not with 0x01 or 0x04
+
+- Specification: OBMF-ICP 1.0.0, Tables 4 and 7 (p26-27) give the
+  statuses, and Tables 8 to 15 name none for an unsupported length,
+  alignment or transaction kind.
+- Options: the statuses taken as each comes, 0x01 and 0x04 logged as the
+  device's failure (chosen); 0x01 treated as a routine refusal on MMIO.
+- This driver: returns 0x40 as EINVAL, 0x41 as EACCES and 0x06 as
+  EMSGSIZE without a log line; 0x01 and 0x04 as EIO and 0x05 as ECHRNG
+  with a rate-limited "device error" line.
+- Prerequisites: a device refuses an address it does not serve with
+  0x40, an access it does not allow with 0x41 and a length it cannot
+  carry with 0x06, and keeps 0x01 for a request it cannot parse.
+- If your device differs: a device that answers 0x01 for a routine
+  refusal makes each such call fail EIO and log a device error at the
+  rate limit; the caller still gets an errno.
+- Closes when: the specification authors state which status covers which
+  refusal.
+
+## AS-151: a write the device sends on an MMIO channel it produces is a notification
+
+- Specification: OBMF-ICP 1.0.0, 5.3 (p27) lets a Producer send a
+  request to the Consumer, "for example, to notify the Consumer of an
+  asynchronous change", and defines no notification transaction and no
+  expected answer.
+- Options: a device write is a notification, acknowledged and logged,
+  its data not delivered, and a device read is refused (chosen); the
+  host keeps the data and serves reads; the host answers busy.
+- This driver: the MMIO window, new in drop 8, logs a device's Short or
+  Long Write with at least one data byte, its length and address, and
+  then attempts to answer it Success; logs a device's read, a reserved
+  transaction or a write without data, and then attempts to answer it
+  Invalid (0x01); either answer carries the 2-byte head only when the
+  channel's answer limit holds 2 bytes, else no payload. An answer that
+  fails to go out is reported by the rate-limited line `channel <n>:
+  answer not sent: <errno>`, which names the channel, not the request,
+  and by none when the device went (ENODEV, ESHUTDOWN; KI-89). With no
+  window bound, the core attempts a busy answer (0x03).
+- Prerequisites: a device's request on its MMIO channel is a write that
+  needs only an acknowledgement; the device accepts Success with a
+  2-byte payload.
+- If your device differs: a device that expects its data kept or its
+  read served loses that content. The host attempts an answer to each
+  request; one that fails to go out is not sent again, and the device
+  may then keep waiting for it, holding the channel, until a reset of
+  the USB device or a replug.
+- Closes when: the specification authors state what a Producer's request
+  is and the answer it expects.
+
+## AS-152: an MMIO device answers each transaction, a slow memory write included, within 1000 ms
+
+- Specification: OBMF-ICP 1.0.0, 6.6 (p81) and OBMF-ICP 1.0.0 Errata 1
+  (3 Dec 2026) leave timeouts to the host; no response time is stated,
+  and a device may use the channel for slow one-time-programmable memory
+  writes.
+- Options: the default wait of 1000 ms for every transaction (chosen); a
+  longer wait for writes, up to 10 s.
+- This driver: the MMIO window, new in drop 8, waits 1000 ms for each
+  transaction's answer. A transaction with no answer by then fails
+  ETIMEDOUT, and the channel is held for the late answer: later calls
+  wait their own wait, then fail EBUSY, sending nothing, until it comes.
+- Prerequisites: a device answers each transaction within 1000 ms, a
+  memory program cycle included.
+- If your device differs: a slower write fails ETIMEDOUT although the
+  device may still carry it out (an uncertain outcome: check the device
+  before repeating it); the channel is held until the late answer.
+- Closes when: the device's vendor states its worst-case time for a
+  write.
+
+## AS-153: the host reads the MMIO transfer sizes at discovery and never writes them, and no one changes them while the interface is bound
+
+- Specification: OBMF-ICP 1.0.0, Table 75 (p69) gives MAX_MMIO_READ_SIZE
+  and MAX_MMIO_WRITE_SIZE access "rw", and OBMF-ICP 1.0.0 Errata 1 (3
+  Dec 2026) lets a Consumer change a channel's configuration at runtime.
+  Whether the host must write them, and whether they may change while
+  the host uses the channel, is not stated.
+- Options: read at discovery, never written, a change seen at the next
+  bind (chosen); the host writes them at bind; the host reads them
+  before each call.
+- This driver: the MMIO window, new in drop 8, sizes its transactions
+  once at bind from the values read at discovery and writes no
+  configuration field.
+- Prerequisites: a device keeps the sizes it declared while the host's
+  interface is bound, and serves transactions up to them without a write
+  from the host; a tool that changes them does so with the host's driver
+  unbound, or rebinds it.
+- If your device differs: after a size is lowered at runtime the driver
+  keeps the transaction size it set at bind until the interface is bound
+  again, and a transaction above the new size may fail, with EMSGSIZE
+  when the device answers status 0x06 (a call that fails after some of
+  its transactions returns the bytes done); a device that waits for a
+  write from the host refuses calls until then.
+- Closes when: the specification authors state who writes the sizes and
+  how a change reaches a bound host.
+
+## AS-154: an MMIO read of 0 bytes is not sent
+
+- Specification: OBMF-ICP 1.0.0, Tables 8 and 12 (p28-29) give the Read
+  Length no minimum; OBMF-ICP 1.0.0 Errata 1 (3 Dec 2026) forbids only a
+  write without data.
+- Options: a call of 0 bytes returns 0 and sends nothing (chosen); a
+  read of 0 bytes sends a Read with Read Length 0.
+- This driver: the MMIO window, new in drop 8, returns 0 for a read or
+  write of 0 bytes and sends nothing. On an LSTP device's vendor MMIO
+  channel this replaces the empty request of the `lstp` driver's node.
+- Prerequisites: none on the device. A script that probed the channel
+  with an empty access reads at least one byte at a documented offset
+  instead.
+- If your device differs: nothing changes on a device; a script that
+  used an empty access as a probe learns nothing from it.
+- Closes when: the specification authors state whether a Read Length of
+  0 is allowed.
+
+## AS-155: a device's OTP access over the MMIO channel is plain window reads and writes
+
+- Specification: OBMF-ICP 1.0.0, 5.3 (Table 5, p27), defines the MMIO
+  channel's Short and Long Reads and Writes at an address of the
+  window; neither OBMF-ICP 1.0.0 nor OBMF-ICP over USB 1.0 says how a
+  device's one-time-programmable (OTP) memory is reached through them.
+- Options: OTP access is plain reads and writes of the window, any
+  sequence of them issued by user space (chosen); a sequence with
+  timing between the writes, or a program cycle slower than the host's
+  wait; an access the four transaction types cannot express.
+- This driver: the MMIO window has no device-specific code: a read or
+  write that fits one transaction is one transaction at the caller's
+  address and length, and any order or delay between accesses is the
+  caller's.
+- Prerequisites: a device's OTP memory is reached with Short and Long
+  Reads and Writes at addresses its vendor documents, any order or
+  delay it needs is kept by the caller, and each transaction is
+  answered within the host's wait (1 s).
+- If your device differs: a write that its OTP program cycle keeps
+  past the host's wait fails with `ETIMEDOUT` and holds the channel
+  until the late answer; an access the four transaction types cannot
+  express is not served through the window. Tell us how your device's
+  OTP access works.
+- Closes when: a device's vendor publishes how its OTP memory is
+  reached over the MMIO channel.
+
+## AS-156: an LSTP vendor MMIO channel is a window at base 0 of offsets 0 to 0xfffffffe, bound only by the bulk packet sizes
+
+- Specification: LSTP 1.0, 4.7 (p28-29) gives the vendor MMIO channel a
+  Read and a Write at a 4-byte offset, and no window and no transfer
+  limit.
+- Options: a window at base 0 of size 0xffffffff, both transfer sizes
+  0xffff, the packet limits deciding (chosen); a window or limit from
+  the device's vendor configuration (no layout is defined); a smaller
+  default.
+- This driver: built out of tree (new in drop 8), it builds the OBMF-ICP
+  MMIO configuration for the channel (base 0, size 0xffffffff, transfer
+  sizes 0xffff) before the device's own configuration bytes, and serves
+  it as an MMIO window whose transactions the channel's packet limits
+  size (a read by the bulk IN packet, a write by the bulk OUT packet).
+  Offset 0xffffffff is out of reach (KI-84).
+- Prerequisites: an LSTP device answers a Read or Write at any offset
+  its firmware maps, of any length its packet carries, and answers an
+  offset it does not map with an error status (AS-144).
+- If your device differs: an offset past a smaller window is answered as
+  for an unmapped offset; a length above a smaller limit is refused
+  (TOO_LARGE gives EMSGSIZE); `window_size` then overstates what the
+  device serves.
+- Closes when: the LSTP specification's owner states whether the channel
+  has a window or a limit.

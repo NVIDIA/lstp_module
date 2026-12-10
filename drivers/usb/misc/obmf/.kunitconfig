@@ -19,6 +19,7 @@ CONFIG_SPI_MASTER=y
 CONFIG_SPI_OBMF=y
 CONFIG_MTD=y
 CONFIG_USB_OBMF_MEMDEV_HOST=y
+CONFIG_USB_OBMF_MMIO=y
 
 # Every suite: the dialect core and LSTP, with their tests
 CONFIG_OBMF_DIALECTS=y

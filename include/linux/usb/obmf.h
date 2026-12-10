@@ -267,6 +267,11 @@ static_assert(sizeof(struct obmf_usb_func_desc) == 14);
 /* OBMF-ICP 1.0.0, 5.3, Table 5: payload byte 0, the transaction */
 #define OBMF_MMIO_SHORT_READ 0
 #define OBMF_MMIO_SHORT_WRITE 1
+#define OBMF_MMIO_LONG_READ 2
+#define OBMF_MMIO_LONG_WRITE 3
+#define OBMF_MMIO_TRANSACTION GENMASK(2, 0)
+/* OBMF-ICP 1.0.0, 5.3, Table 5: the transaction and a reserved byte */
+#define OBMF_MMIO_HEAD_LEN 2
 
 /* OBMF-ICP 1.0.0, 5.3, Tables 5 and 8: the bytes after the transaction */
 struct obmf_mmio_short_read_req {
@@ -283,6 +288,36 @@ struct obmf_mmio_short_write_req {
 	u8 data[];
 } __packed;
 static_assert(sizeof(struct obmf_mmio_short_write_req) == 5);
+
+/* OBMF-ICP 1.0.0, 5.3, Tables 5 and 12 */
+struct obmf_mmio_long_read_req {
+	u8 reserved;
+	__le64 address;
+	__le16 read_length;
+} __packed;
+static_assert(sizeof(struct obmf_mmio_long_read_req) == 11);
+
+/* OBMF-ICP 1.0.0, 5.3, Tables 5 and 14 */
+struct obmf_mmio_long_write_req {
+	u8 reserved;
+	__le64 address;
+	u8 data[];
+} __packed;
+static_assert(sizeof(struct obmf_mmio_long_write_req) == 9);
+
+/* OBMF-ICP 1.0.0, 5.15.1, Table 66: an MMIO channel's specific status */
+#define OBMF_MMIO_WINDOW_READY BIT(0)
+#define OBMF_MMIO_ACCESS_ERROR BIT(1)
+#define OBMF_MMIO_WINDOW_SIZE_ERROR BIT(2)
+
+/* OBMF-ICP 1.0.0, 5.15.2, Table 75: an MMIO channel's configuration */
+struct obmf_mmio_cfg {
+	__le16 max_mmio_read_size;
+	__le16 max_mmio_write_size;
+	__le32 mmio_window_base_address;
+	__le32 mmio_window_size;
+} __packed;
+static_assert(sizeof(struct obmf_mmio_cfg) == 12);
 
 /* OBMF-ICP 1.0.0, 5.15, Table 64: up to NUM_OF_CHANNELS, in either layout */
 struct obmf_ch0_prefix {
@@ -468,6 +503,9 @@ struct obmf_channel_quirks {
  * @max_answer: largest answer payload the host sends to a device
  *	request, echo byte included: the response limit, cut to what the
  *	host can send unless the device's limits are kept as read
+ * @specific_status: CHANNEL_SPECIFIC_STATUS as read at discovery, which
+ *	can precede the binding of the function driver by any time; what a
+ *	wire protocol without channel registers sets in its place
  * @config: the channel's configuration data
  * @config_len: length of @config
  * @quirks: the device's behaviour on the channel
@@ -476,6 +514,7 @@ struct obmf_channel_info {
 	u8 number;
 	u8 type;
 	u8 role;
+	u8 specific_status;
 	char name[17];
 	size_t max_req;
 	size_t max_resp;
@@ -610,6 +649,8 @@ enum obmf_event {
 	OBMF_EV_CH_RESET_FAILED,
 	OBMF_EV_MMIO_NO_HEAD,
 	OBMF_EV_EARLY_UNANSWERED,
+	OBMF_EV_NOTIFY_RESPONSE,
+	OBMF_EV_NOTIFY_UNEXPECTED,
 	OBMF_EV_FDEV_FIRST,
 	OBMF_EV_TX_DROPPED = OBMF_EV_FDEV_FIRST,
 	OBMF_EV_GPIO_SET,
@@ -624,6 +665,11 @@ enum obmf_event {
 	OBMF_EV_I2C_RECOVERED,
 	OBMF_EV_I2C_RECOVERY_FAILED,
 	OBMF_EV_I2C_RECOVERY_NO_RESULT,
+	OBMF_EV_MMIO_DISC_NOT_READY,
+	OBMF_EV_MMIO_DISC_SIZE_ERROR,
+	OBMF_EV_MMIO_PARTIAL,
+	OBMF_EV_MMIO_DEVICE_WRITE,
+	OBMF_EV_MMIO_DEVICE_REFUSED,
 	OBMF_EV_NR,
 };
 
@@ -660,6 +706,30 @@ void obmf_memdev_host_kunit_flush(struct obmf_fdev *fdev);
 bool obmf_memdev_host_kunit_restore_pending(struct obmf_fdev *fdev);
 void obmf_memdev_host_kunit_register_fails(struct kunit *test);
 void obmf_memdev_host_kunit_image_wait(struct kunit *test);
+
+struct file;
+struct obmf_mmio_file;
+
+struct obmf_mmio_file *obmf_mmio_kunit_open(struct obmf_fdev *fdev);
+void obmf_mmio_kunit_close(struct obmf_mmio_file *mf);
+ssize_t obmf_mmio_kunit_rw(struct obmf_mmio_file *mf, bool write, void *buf,
+			   size_t len, loff_t *pos);
+int obmf_mmio_kunit_flush(struct obmf_mmio_file *mf);
+bool obmf_mmio_kunit_window(struct obmf_fdev *fdev, u32 *base, u32 *size,
+			    size_t *read_chunk, size_t *write_chunk,
+			    umode_t *mode);
+bool obmf_mmio_kunit_long_chunks(struct obmf_fdev *fdev, size_t *read_chunk,
+				 size_t *write_chunk);
+void obmf_mmio_kunit_stop_after(struct kunit *test, int n);
+void obmf_mmio_kunit_alloc_fails(struct kunit *test);
+void obmf_mmio_kunit_register_fails(struct kunit *test);
+void obmf_mmio_kunit_publish_fails(struct kunit *test);
+struct obmf_mmio_file *obmf_mmio_kunit_early_file(void);
+struct device *obmf_mmio_kunit_dev(struct obmf_fdev *fdev);
+struct file *obmf_mmio_kunit_file(struct obmf_fdev *fdev);
+void obmf_mmio_kunit_fput(struct file *file);
+void obmf_mmio_kunit_on_gone(struct kunit *test, void (*fn)(void *arg),
+			     void *arg);
 #endif
 
 #endif /* __LINUX_USB_OBMF_H */

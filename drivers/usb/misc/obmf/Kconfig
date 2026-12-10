@@ -133,6 +133,25 @@ config USB_OBMF_MEMDEV_HOST
 	  To compile this driver as a module, choose M here: the module
 	  will be called obmf_memdev_host.
 
+config USB_OBMF_MMIO
+	tristate "MMIO window on an OBMF-ICP channel"
+	depends on USB_OBMF
+	help
+	  A character device, /dev/obmf-mmio<n>, for each MMIO channel an
+	  OBMF-ICP device produces. A read or write at an offset reaches
+	  the device's window at that offset: a call that fits one
+	  transaction is one transaction with the caller's address and
+	  length, Short below 4 GiB and Long from 4 GiB on, and a longer
+	  one is split at 8-byte aligned addresses and at 4 GiB.
+	  A call that fails part way returns the bytes done, and the next
+	  call on the same file, or its close, returns the error. The
+	  attributes window_base and window_size give the window. A write
+	  the device sends on the channel is acknowledged and logged, its
+	  data not delivered.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called obmf_mmio.
+
 config OBMF_KUNIT_TEST
 	bool "KUnit tests for OBMF-ICP over USB" if !KUNIT_ALL_TESTS
 	depends on USB_OBMF && KUNIT
@@ -143,8 +162,8 @@ config OBMF_KUNIT_TEST
 	  KUnit tests of the OBMF-ICP message layer and channel discovery,
 	  run against a fake transport, and of the USB probe checks. They
 	  are built into the obmf module. With a function driver built in
-	  (I2C, serial, GPIO, SPI or the memory device host), it is tested
-	  on the fake transport too.
+	  (I2C, serial, GPIO, SPI, the memory device host or the MMIO
+	  window), it is tested on the fake transport too.
 
 	  Select this option only if you will boot the kernel for the
 	  purpose of running unit tests (e.g. under UML or qemu).

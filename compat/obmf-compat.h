@@ -154,6 +154,38 @@ static inline void tty_port_tty_vhangup(struct tty_port *port)
 #endif
 
 /*
+ * usb_endpoint_max_periodic_payload() is in v6.18 and later
+ * (drivers/usb/core/usb.c:1118-1146 @ v7.3), not in v6.12 to v6.17.
+ * Kbuild passes OBMF_COMPAT_NO_MAX_PERIODIC_PAYLOAD when the target's
+ * usb.h lacks it. The v7.3 definition, but for the eUSB2 isochronous
+ * double bandwidth, which an interrupt endpoint never has.
+ */
+#ifdef OBMF_COMPAT_NO_MAX_PERIODIC_PAYLOAD
+#include <linux/usb.h>
+
+static inline u32
+usb_endpoint_max_periodic_payload(struct usb_device *udev,
+				  const struct usb_host_endpoint *ep)
+{
+	if (!usb_endpoint_xfer_isoc(&ep->desc) &&
+	    !usb_endpoint_xfer_int(&ep->desc))
+		return 0;
+
+	switch (udev->speed) {
+	case USB_SPEED_SUPER_PLUS:
+		if (USB_SS_SSP_ISOC_COMP(ep->ss_ep_comp.bmAttributes))
+			return le32_to_cpu(ep->ssp_isoc_ep_comp.dwBytesPerInterval);
+		fallthrough;
+	case USB_SPEED_SUPER:
+		return le16_to_cpu(ep->ss_ep_comp.wBytesPerInterval);
+	default:
+		return usb_endpoint_maxp(&ep->desc) *
+		       usb_endpoint_maxp_mult(&ep->desc);
+	}
+}
+#endif
+
+/*
  * The symbols below select a branch of an #ifdef in a driver, where an
  * older kernel differs in a way a header cannot hide. The upstream export
  * resolves each to its v7.3 branch, the symbol undefined.

@@ -9,36 +9,52 @@ about code that is not in this drop.
 
 - Effect: after a send that timed out, or a transfer that failed after
   the USB core accepted it (KI-48), the channel is not held. If the
-  device took that request after all, its late response can complete
-  the next request with the same command: a false ACK, or data read
-  from the earlier address. On GPIO, a late Set response can complete
-  the next Set and hide its refusal, and a late Get response can give
-  stale levels. The path is the same for every channel type: on SPI a
-  late response can complete the next transfer with the same command
-  and size, and on serial the next write.
-- Changed in this drop: after a response timeout no timer ends the
-  hold. Nothing else is sent on the channel until the late response
-  comes, which then answers only the request that timed out, or until
-  a disconnect, an unbind or a transport failure ends the hold; a
-  suspend keeps it. The next request waits up to its own timeout, then
-  fails with `EBUSY` with nothing sent. In drops 3 to 5 the hold ended
-  after one default timeout (1 s), and a later response could still
-  answer the next request. An unbind ends the hold on the host only:
-  the device is not told and may still send the late response, to the
-  next binding (KI-47).
-- Why: OBMF-ICP responses carry no tag, so a late response that
-  passes the echo and length checks looks like the right one.
-- Until then: if the `tx_errors` counter of a channel is above 0,
-  treat later results on it as suspect (KI-48). If `held_refused`
-  keeps rising, or `timeouts` rose and the interface is to be bound
-  again, reset the USB device or replug it: an unbind and bind of the
-  interface, or a reload of the modules, is not seen by the device
-  (KI-47). Within one binding a response timeout holds the channel, so
-  `timeouts` alone no longer marks later results as suspect.
+  device took that request after all, its late response can complete the
+  next request with the same command: a false ACK, or data read from the
+  earlier address. On GPIO, a late Set response can complete the next
+  Set and hide its refusal, and a late Get response can give stale
+  levels. The path is the same for every channel type: on SPI a late
+  response can complete the next transfer with the same command and
+  size, and on serial the next write. The MMIO window, new in this drop
+  (`/dev/obmf-mmio<id>`, and with LSTP devices the vendor MMIO channel
+  through it), is one more user: a read can return the data of the
+  earlier request's address, a write can be reported done, and a read in
+  several transactions can come back shifted by one transaction, with no
+  error whenever the late response has a form and length the waiting
+  transaction takes (KI-48 gives both forms). A late response with an
+  error status fails whatever request waits on the channel with that
+  status.
+- Changed in drop 6: after a response timeout no timer ends the hold.
+  Nothing else is sent on the channel until the late response comes,
+  which then answers only the request that timed out, or until a
+  disconnect, an unbind of the interface or a transport failure ends the
+  hold; a suspend keeps it. The next request waits up to its own
+  timeout, then fails with `EBUSY` with nothing sent. In drops 3 to 5
+  the hold ended after one default timeout (1 s), and a later response
+  could still answer the next request. An unbind of the interface ends
+  the hold on the host only: the device is not told and may still send
+  the late response, to the next binding (KI-47).
+- Why: OBMF-ICP responses carry no tag, so a late response that passes
+  the echo and length checks, or carries an error status (which is taken
+  before those checks), looks like the right one.
+- Until then: send one request at a time and check its errno; scan
+  (`i2cdetect`) or poll only where KI-48 is accepted. When a request
+  fails with `ETIMEDOUT`, `EIO` or `EPIPE` and is not shown to be a
+  device status or a response timeout, take it as a failed USB transfer:
+  stop all traffic to the device, every channel, and reset or reconnect
+  it before more requests (KI-48 says how, which failures follow their
+  own path, and how to check the interface afterwards). (Corrected in
+  drop 8: drops 6 and 7 said to treat the channel's later results as
+  suspect once its `tx_errors` was above 0.) If `held_refused` keeps
+  rising, or `timeouts` rose and the interface is to be bound again,
+  reset the USB device or replug it, then check the interface as KI-47
+  says: an unbind and bind of the interface, or a reload of the modules,
+  is not seen by the device. Within one binding a response timeout holds
+  the channel, so `timeouts` alone no longer marks later results as
+  suspect.
 - Closes when: a send that timed out, and a transfer that failed after
-  the USB core accepted it, hold the channel as a response timeout
-  does (planned after this drop, with KI-48's fix).
-- See AS-51, AS-123.
+  the USB core accepted it, hold the channel as a response timeout does
+  (planned for a later drop, with KI-48's fix).
 
 ## KI-2: an open `/dev/i2c-N` delays an unplug or module unload
 
@@ -96,14 +112,16 @@ about code that is not in this drop.
 - Closes when: the specification says whether the response starts
   with the byte count; then block read, with tests.
 
-## KI-9: only the I2C, serial, GPIO, SPI and consumed memory device function drivers exist
+## KI-9: only the I2C, serial, GPIO, SPI, MMIO and consumed memory device function drivers exist
 
 - Effect: IPMI, a memory device the device produces, and the other
-  channel types are discovered and logged, but get no device. New in
-  this drop: the host side of a memory device the device consumes
-  (the host serves an image that the device reads).
+  channel types (I2C target, I3C, I/O, TPM, RTC) are discovered and
+  logged, but get no device. New in this drop: the MMIO window
+  (`/dev/obmf-mmio<id>`) for an MMIO channel the device produces. The
+  host side of a memory device the device consumes (the host serves an
+  image that the device reads) is new in drop 6.
 - Why: I2C, serial, GPIO and SPI came first, then the consumed memory
-  device; the other types follow.
+  device and the MMIO window; the other types follow.
 - Closes when: each driver is added.
 
 ## KI-11: after a real stall, some devices stay stopped until replugged
@@ -239,11 +257,15 @@ about code that is not in this drop.
 
 ## KI-25: on LSTP, vendor, reserved and OEM channel types are dropped
 
-- Effect: an LSTP device's vendor MMIO (0x06), reserved (0x07-0x7E) or
-  OEM (0x7F-0xFF) channel gets no device, is missing from the bind
-  line, and is logged once as "channel <n>: LSTP type <t> not
-  supported, ignored"; the other channels bind as usual. On an
-  OBMF-ICP device such a channel is listed "(no driver)".
+- Effect: an LSTP device's reserved (0x07-0x7E) or OEM (0x7F-0xFF)
+  channel, and its vendor MMIO (0x06) channel where the build does not
+  serve it, gets no device, is missing from the bind line, and is logged
+  once as `channel <n>: LSTP type <t> not supported, ignored`; the other
+  channels bind as usual. New in this drop: the out-of-tree build with
+  LSTP support serves the vendor MMIO channel through the MMIO window
+  (KI-84) unless built with `OBMF_LSTP_VENDOR_MMIO=n`; a kernel tree
+  build does not serve it. On an OBMF-ICP device a channel with no
+  driver is listed "(no driver)".
 - Why: the LSTP translation keeps only the channel types that have an
   OBMF-ICP type.
 - Closes when: LSTP keeps those channels and lists them "(no driver)",
@@ -256,12 +278,12 @@ about code that is not in this drop.
   `Documentation/ABI/` file states their paths, contents and stability.
   The gadget function's memory devices are documented, in
   `Documentation/ABI/testing/sysfs-bus-auxiliary-devices-usb_f_obmf`.
-  New in this drop: the interface's `obmf/name` and `obmf/state` are
+  New in drop 6: the interface's `obmf/name` and `obmf/state` are
   documented, in `Documentation/ABI/testing/sysfs-bus-usb-devices-obmf`;
   in drop 5 `obmf/name` had no entry either.
-- Why: the interface's attributes were documented first (`obmf/state`
-  is new in this drop and came with its entry); the function devices'
-  entry is not written yet.
+- Why: the interface's attributes were documented first (`obmf/state` is
+  new in drop 6 and came with its entry); the function devices' entry is
+  not written yet.
 - Closes when: an ABI entry for the function devices' `name` and
   `channel` is written with the documentation.
 
@@ -282,17 +304,17 @@ about code that is not in this drop.
 
 ## KI-28: on LSTP, an I2C bus recovery through the channel interface holds the channel 0 lock for a whole round trip
 
-- Effect: in this drop the I2C adapter of an LSTP channel offers the
+- Effect: from drop 6 the I2C adapter of an LSTP channel offers the
   channel's bus recovery to the I2C core again, but the driver starts
   none itself on LSTP; only another kernel driver that calls
-  `i2c_recover_bus()` on that adapter does. Such a recovery makes
-  every other channel's status read or control update on that device
-  wait for its reply, up to the default 1 s, longer on a channel held
-  after a timeout. In drops 2 to 5 no function driver could start a
-  recovery. In drop 1 the same wait, up to 1 s, followed every
-  transfer that failed with a timeout or busy status or got no
-  response: its I2C adapter offered the recovery on every LSTP channel
-  and the driver started one itself.
+  `i2c_recover_bus()` on that adapter does. Such a recovery makes every
+  other channel's status read or control update on that device wait for
+  its reply, up to the default 1 s, longer on a channel held after a
+  timeout. In drops 2 to 5 no function driver could start a recovery. In
+  drop 1 the same wait, up to 1 s, followed every transfer that failed
+  with a timeout or busy status or got no response: its I2C adapter
+  offered the recovery on every LSTP channel and the driver started one
+  itself.
 - Why: the lock covers the channel header's read-modify-write, and on
   LSTP the recovery is the one such update that talks to the device.
 - Closes when: the recovery runs outside the lock, with a case that
@@ -341,16 +363,17 @@ about code that is not in this drop.
 
 ## KI-34: on some LSTP firmware the chip select release after a failed SPI transfer is refused
 
-- Effect: after an SPI transfer fails (a timeout, an error status, a
-  malformed answer), or when a removed client's message finds its chip
-  select still held, the driver sends one SPI WRITE with no data and
-  only the de-assert bit to release the chip select. The LSTP firmware
-  of the development microcontroller board answers it with status 0x01
-  (invalid), so the log has "channel <n>: device error 0x1" and
+- Effect: after an SPI transfer fails with an error other than `ENODEV`
+  or `ESHUTDOWN` (a timeout, an error status, a malformed answer), or
+  when a removed client's message finds its chip select still held, the
+  driver tries one SPI WRITE with no data and only the de-assert bit to
+  release the chip select. The LSTP firmware of the development
+  microcontroller board answers it with status 0x01 (invalid), so the
+  log has `channel <n>: device error 0x1` and
   `chip select <n> not released: -EIO`, and the channel's
   `status_errors` counts it. The client gets the error of its own
-  transfer. Whether the chip select was released is not known; the
-  next message asserts it again. Not seen after a successful transfer.
+  transfer. Whether the chip select was released is not known; the next
+  message asserts it again. Not seen after a successful transfer.
 - Why: LSTP 1.0 (4.2.2) gives no minimum size for a WRITE and no other
   request to release a chip select; this firmware does not take a
   WRITE of 0 bytes. See AS-76.
@@ -381,20 +404,18 @@ about code that is not in this drop.
   [7:4] (a reserved command value) is taken as the answer to that
   request. LSTP devices are not affected; there is no IPMI function
   driver yet.
-- Changed in this drop: the driver compares the whole command byte for
-  GPIO and IPMI; such a response fails the request with `EPROTO` and
-  counts as a protocol error. A capture on a development board showed
-  its Get and Set Values replies echo the whole byte; its Set Interrupt
-  Config replies were not captured. With a device that sets any of
-  bits [7:4] in that reply, each GPIO interrupt trigger change fails
-  with `EPROTO`: a bad response and "cannot configure the interrupt of
-  line <n>: -EPROTO" are logged and a protocol error is counted; the
-  line stays armed, and its configuration is sent again at the next
-  change.
-- Why: OBMF-ICP 1.0.0 Tables 19 and 47 make the whole byte the
-  command. Until this drop the driver compared bits [3:0], as for SPI
-  (Table 51), so as not to break a device that worked before its
-  replies were captured.
+- Changed in drop 6: the driver compares the whole command byte for GPIO
+  and IPMI; such a response fails the request with `EPROTO` and counts
+  as a protocol error. A capture on a development board showed its Get
+  and Set Values replies echo the whole byte; its Set Interrupt Config
+  replies were not captured. With a device that sets any of bits [7:4]
+  in that reply, each GPIO interrupt trigger change fails with `EPROTO`:
+  a bad response and `cannot configure the interrupt of line <n>:
+  -EPROTO` are logged and a protocol error is counted; the line stays
+  armed, and its configuration is sent again at the next change.
+- Why: OBMF-ICP 1.0.0 Tables 19 and 47 make the whole byte the command.
+  Until drop 6 the driver compared bits [3:0], as for SPI (Table 51), so
+  as not to break a device that worked before its replies were captured.
 - Closes when: a capture of a device's Set Interrupt Config replies
   shows the whole command byte echoed. None exists yet: the
   development board's OBMF-ICP firmware has no GPIO interrupt support,
@@ -409,13 +430,12 @@ about code that is not in this drop.
   change fails with a transfer error or a stall after the device took
   it. The driver keeps the old trigger as the device's, so the change
   back is not sent: the consumer gets the other trigger's edges, with
-  one logged failure. Rare: it needs a bulk OUT transfer error or
-  stall, not a timeout. User
-  space through the GPIO character device is not affected: it frees and
-  requests the interrupt again to change an edge. Drops 4 and 5 also
-  lost the change back after a timeout or a malformed answer; since this
-  drop such a change leaves the line's device state unknown, so the
-  line's next configuration is always sent.
+  one logged failure. Rare: it needs a bulk OUT transfer error or stall,
+  not a timeout. User space through the GPIO character device is not
+  affected: it frees and requests the interrupt again to change an edge.
+  Drops 4 and 5 also lost the change back after a timeout or a malformed
+  answer; since drop 6 such a change leaves the line's device state
+  unknown, so the line's next configuration is always sent.
 - Why: a transfer error gives `EIO`, as an error status the device
   answered does, and a stall gives `EPIPE`; on both the driver keeps
   what the device last took, as for an answered refusal.
@@ -432,11 +452,11 @@ about code that is not in this drop.
   transfers then fail until a rebind. It needs an in-kernel client that
   queues messages asynchronously and keeps them queued at suspend, a
   device that stops answering or answers slowly, then a system sleep;
-  spidev and SPI flash clients cannot trigger it. Since this drop this
+  spidev and SPI flash clients cannot trigger it. Since drop 6 this
   driver clears the mark in its own suspend callback (the fix of KI-32),
   so its SPI controllers are not affected; other SPI controllers with a
-  message queue keep the failure when their driver's suspend returns
-  the SPI core's error.
+  message queue keep the failure when their driver's suspend returns the
+  SPI core's error.
 - Why: the SPI core marks the controller suspended even when its queue
   stop fails, and the PM core does not resume a device whose suspend
   failed.
@@ -455,9 +475,7 @@ about code that is not in this drop.
   request refused", then "chip select <n> not released: -EBUSY"; nothing
   is sent). The device answers the SPI request only once the serial
   traffic stops. SPI with only one other busy channel is served. The
-  driver drops and counts the late answers; no data is corrupted. The
-  late SPI answer is translated back with the chip select release's
-  lengths (KI-83), which changes nothing a caller sees.
+  driver drops and counts the late answers; no data is corrupted.
 - Why: this firmware serves the serial and I2C requests ahead of a
   pending SPI request: a USB capture showed the request taken and its
   answer 20 s later, right after the serial stream ended.
@@ -554,14 +572,16 @@ about code that is not in this drop.
   lost, each busy answer to the device's reads counts
   `memdev_not_ready`, and "no image committed 300 s after bind" follows
   if the hold lasts that long. To recover, unbind and bind the host
-  driver, replug, or reset the USB device, then commit the image;
-  recovery is the platform's policy. The host driver is the one of the
-  USB interface: binding the memory device driver alone again keeps the
-  hold, in both builds. An unbind and bind ends the hold on the host
-  only: an answer the device has not yet sent stays owed; the new
-  binding drops it before discovery or, if it comes later, may take it
-  as the answer to a channel 0 request of the same form (KI-47); a reset
-  of the USB device or a replug ends it on the device too.
+  driver, replug, or reset the USB device (after a reset, check the
+  interface as KI-47 says: by its current path, its `driver` link, a
+  bind only if it has none, then a completed discovery), then commit the
+  image; recovery is the platform's policy. The host driver is the one
+  of the USB interface: binding the memory device driver alone again
+  keeps the hold, in both builds. An unbind and bind ends the hold on
+  the host only: an answer the device has not yet sent stays owed; the
+  new binding drops it before discovery or, if it comes later, may take
+  it as the answer to a channel 0 request of the same form (KI-47); a
+  reset of the USB device or a replug ends it on the device too.
 - Closes when: the host gets a recovery for a lost channel 0 answer that
   the platform accepts, or the specification defines one. A review of
   the host's resets added none: the driver sends no SET_INTERFACE as a
@@ -588,19 +608,19 @@ about code that is not in this drop.
   soon as the channel is used after that wait, seconds after the bind,
   and no later time rules it out. A wrong result was not seen in any
   run.
-- Also: since this drop the host keeps a device request that arrives
-  before it has read the channels (serial input, a memory device read),
-  one per channel, and answers it afterwards with the answer of a
-  channel that has no driver (for serial input a refusal with nothing
-  taken, so a device that keeps the characters may send them again).
-  Serial input queued in the device, or arriving in the first seconds
-  after it is configured, is no longer lost to a waiting channel; in
-  drop 5 such a request was dropped without an answer (counted in
-  `rx_no_channel`), and the device channel then waited. If the bind
-  fails, or the host driver is unbound, before the channels are read, a
-  kept request stays unanswered and its channel waits. The kept request
-  is answered only if that answer goes out: on a memory device channel a
-  failed answer at bind leaves the channel waiting (KI-60).
+- Also: since drop 6 the host keeps a device request that arrives before
+  it has read the channels (serial input, a memory device read), one per
+  channel, and answers it afterwards with the answer of a channel that
+  has no driver (for serial input a refusal with nothing taken, so a
+  device that keeps the characters may send them again). Serial input
+  queued in the device, or arriving in the first seconds after it is
+  configured, is no longer lost to a waiting channel; in drop 5 such a
+  request was dropped without an answer (counted in `rx_no_channel`),
+  and the device channel then waited. If the bind fails, or the host
+  driver is unbound, before the channels are read, a kept request stays
+  unanswered and its channel waits. The kept request is answered only if
+  that answer goes out: on a memory device channel a failed answer at
+  bind leaves the channel waiting (KI-60).
 - Why: the unbind sends the device no Set-Interface and no reset (the
   interface stays at alternate setting 0); its channel switch-offs and
   default answers end nothing the device owes, so the device keeps what
@@ -610,14 +630,31 @@ about code that is not in this drop.
   device sees those (the over-USB specification expects a USB reset to
   bring the interface back to an operational state). A rebind ends the
   host's hold only. The same after a failed bind, or an unbind before
-  the channels were read, while the device had a request pending. On the
+  the channels were read, while the device had a request pending. After
+  a failed bind or an unbind a reset alone does not bind the interface
+  again: reconnect the device, or reset it. After the reset or the
+  reconnect, find the device's OBMF-ICP interface by its current path
+  (`/sys/bus/usb/devices/<interface>`; `<interface>` is the name in the
+  driver's log lines, such as `1-1:1.0` in "obmf 1-1:1.0: transport
+  failed: ..."; after a reconnect, the name the device has now) and read
+  its `driver` link. If it points to `obmf`, the interface is bound. If
+  there is no link and the interface is there, bind it:
+  `echo -n <interface> | sudo tee /sys/bus/usb/drivers/obmf/bind`. After
+  a bind that fails, with "Device or resource busy" or any other error,
+  read the `driver` link again and go on only if it points to `obmf`: a
+  busy bind is no proof that the interface is bound (the driver core can
+  also refuse a bind busy before the driver's probe runs). If the link
+  points to another driver, or there is still no link, stop: the link,
+  the bind's error or the kernel log says why. Then check that a fresh
+  discovery completed: the interface's `obmf/state` reads `live` and the
+  function devices you use are back (their numbers can change). On the
   channel that took a wrong result, the shift ends with a bad response
   (`protocol_errors`) or a late response (`rx_late`); a dropped device
   request counts `rx_no_channel`. `obmf/state` reads `live`: it does not
   flag a held data channel, and the new binding holds nothing. A device
   request kept before the channels were read counts `rx_early`; a failed
-  bind that leaves some unanswered prints "<n> device requests not
-  answered: reset the device". That count is taken when the bind fails:
+  bind that leaves some unanswered prints `<n> device requests not
+  answered: reset the device`. That count is taken when the bind fails:
   it includes a GPIO interrupt datagram (on an LSTP device, any GPIO
   interrupt), which needs no answer, and misses a request that arrives
   after it; a resume that fails prints no count.
@@ -637,11 +674,36 @@ about code that is not in this drop.
   command and size fit, an error where a check catches it. A serial
   write whose send timed out is sent again at the next try: if the
   device did take the first send, its characters reach the line twice.
-  The gadget function ends its hold
-  the same way when an IN transfer fails or is cancelled. It needs a
-  device that NAKs the bulk OUT for the whole wait (a stopped firmware),
-  or a link error during the transfer, while the device still takes and
-  answers the request. Not seen in any run.
+  The gadget function ends its hold the same way when an IN transfer
+  fails or is cancelled. It needs a device that NAKs the bulk OUT for
+  the whole wait (a stopped firmware), or a link error during the
+  transfer, while the device still takes and answers the request. The
+  MMIO window, new in this drop (`/dev/obmf-mmio<id>`, and with LSTP
+  devices the vendor MMIO channel through it), is a new user of this
+  path: after a failed send, a late answer can complete the window's
+  next transaction, so a read returns the data of another address or a
+  write is reported done, and a read in several transactions can come
+  back shifted by one transaction. On a native OBMF-ICP device the
+  window takes an answer in either of two forms: the 2-byte head, whose
+  transaction type (read or write, short below 4 GiB or long from 4 GiB
+  on) must be the waiting transaction's, then the data asked for; or
+  that data alone. Neither names the request, so a late answer to a read
+  is taken with no error by the next read of the same size (with the
+  head, on the same side of 4 GiB), at any address: the common case of
+  repeated register reads. An answer whose whole length is what a
+  waiting read asks for is taken as its data, whatever it starts with:
+  an earlier answer with its head (a write's head alone, or a read's
+  head and data) becomes the data of a later read that asks for exactly
+  its length (a 2-byte read's answer, 4 bytes with the head, as the data
+  of a 4-byte read). Any other answer fails with `EPROTO`; with LSTP
+  devices only an answer shorter than a waiting read is refused: a
+  longer one is cut to the read's length, and a waiting write takes any
+  answer. A late answer with an error status fails whatever waits with
+  that status. The shift need not end after one result: once a request
+  has taken the answer of the one before, its own answer is owed with
+  nothing held, so while the caller sends each next request before the
+  device answers the last (a polling loop), a run of requests can each
+  take the answer of the one before. Not seen in any run.
 - Why: the host takes no hold when the send of a request fails, whatever
   the failure, although a transfer the USB core accepted may still have
   reached the device; a transfer that ends in a stall is no exception:
@@ -649,15 +711,60 @@ about code that is not in this drop.
 - Until then: accepted for this drop. `tx_errors` of the channel and
   `tx_urb_errors` of the interface (`stalls` for a stall) count the
   failed transfer; a late answer that arrives with nothing waiting
-  counts `rx_late`; a wrong-shaped one counts `protocol_errors`. After a
-  failed transfer on a channel, treat that channel's next result as
-  suspect; on serial, check for characters sent twice after a send
-  timeout, and for characters reported dropped that reached the line
-  after a transfer error (a short transfer included) or a stall.
+  counts `rx_late`; a wrong-shaped one counts `protocol_errors`. On a
+  device where this issue is not accepted, send one request at a time,
+  through a call whose errno you see, and check its result before the
+  next; scan or poll only where the issue is accepted: a bus scan
+  (`i2cdetect`) shows a failed transfer as `--`, as an address that did
+  not answer, and goes on to the next address on the same channel, and a
+  polling loop sends its next request before a failure can be acted on.
+  Take a request that fails with `ETIMEDOUT`, `EIO` or `EPIPE` as a
+  failed USB transfer unless it is shown to be one of the cases below.
+  On the MMIO window take every call that returns fewer bytes than asked
+  as such a failure, unless the bytes returned end exactly at the
+  window's end (a call cut there); a short return that came with a
+  signal is no exception. Then stop all traffic to the device, on every
+  channel, first; keep the result, as possibly wrong; on the MMIO window
+  close the file and check the error the close returns (a failed
+  transaction's error comes at the next nonzero read or write on that
+  open file that reaches the driver's check, or at its close: a call
+  whose buffer the kernel rejects first fails with `EFAULT` and leaves
+  the error kept; some short returns keep none), and keep the result as
+  possibly wrong even when the close succeeds; reset or reconnect the
+  device and check its interface, and send no more requests until a
+  fresh discovery has completed. Every result on that channel can belong
+  to an earlier request, not only the next one, a check made through the
+  same channel can take the same shifted answer, and a request on
+  another channel of the device can be affected too. These cases follow
+  their own path, each only on evidence that belongs to the failed
+  request itself: a device status (`EIO`); a response timeout
+  (`ETIMEDOUT`), which holds the channel. The lines `channel <n>: device
+  error <status>` and `channel <n>: no response in <ms> ms` name a
+  channel and a status or a wait, not a request: such a line shows the
+  case only when nothing else used that channel (no other program, no
+  kernel driver of a device on that bus) between the request and the
+  line (`TESTING.md`, "MMIO window"). The channel's debugfs counters
+  (`tx_errors`, `status_errors`, `timeouts`) back a case up only when
+  read before and after the request with no other traffic on the device;
+  a counter or a line that is missing (no debugfs, a line the rate limit
+  dropped), or other traffic that could have moved them, never clears a
+  failure. Reconnect the device, or reset it and then check the
+  interface as KI-47 says: by its current path, its `driver` link, a
+  bind only if it has none, then a completed discovery. Before discovery
+  the new binding waits until 1 s passes with no late answer, no message
+  for an unknown channel and no early device request, for at most about
+  30 s; it drops the late answers and keeps an early device request, one
+  per channel, to answer later, so the wait does not clear what the
+  device still owes. Check a write that may have been carried out by
+  another path than the channel (the device's own log or console, a
+  vendor tool), above all a register whose effect cannot be undone
+  (one-time-programmable memory). On serial, check for characters sent
+  twice after a send timeout, and for characters reported dropped that
+  reached the line after a transfer error (a short transfer included) or
+  a stall.
 - Closes when: the host and the gadget function keep the channel held
   after a transfer that failed once the USB core accepted it (a stall
-  included) until its answer or a state edge; planned right after this
-  drop.
+  included) until its answer or a state edge; planned for a later drop.
 
 ## KI-49: the host's I2C bus recovery can start on a stale SDA-held status, and on a bus shared with another I2C controller it can cut that controller's transfer
 
@@ -887,25 +994,7 @@ about code that is not in this drop.
   grows.
 - Closes when: a rate-limited line while the host's own apply stays
   pending, and a switch-failed report after a bound, are added (planned
-  after this drop).
-
-## KI-57: a device's Interrupt IN endpoint is not read, so a device that sends its GPIO Interrupt Notify there delivers no GPIO interrupt
-
-- Effect: the driver receives on the interface's bulk IN endpoint and
-  transmits on its bulk OUT endpoint, and uses no other endpoint.
-  OBMF-ICP 1.0.0, 5.4.1 (p32) has a device that implements the optional
-  Interrupt IN endpoint deliver every GPIO Interrupt Notify there. Such
-  a device binds and its channels work, but its GPIO interrupts never
-  reach the host, and the driver logs and counts nothing. A device
-  without an Interrupt IN endpoint, which sends its GPIO interrupts on
-  bulk IN, is not affected; no device known to us has the endpoint.
-- Why: the driver's USB transport finds and reads the bulk pair only;
-  reading the Interrupt IN endpoint is not built yet.
-- Until then: a device for this driver leaves out the Interrupt IN
-  endpoint (wMaxRdInterruptSize 0, OBMF-ICP over USB 1.0, 5.2) and sends
-  its GPIO Interrupt Notify on bulk IN.
-- Closes when: the driver reads the Interrupt IN endpoint when the
-  device has one (planned for the next drop).
+  for a later drop).
 
 ## KI-58: after a lost answer, a device that answers the channel reset write before it resets can have a read from before the reset answered after it, so each later read of the same size gets the data of the one before
 
@@ -931,37 +1020,37 @@ about code that is not in this drop.
   answer to the write (CHANNEL_RESET_DONE), so a device may answer the
   write, send a read, and only then reset; a memory read answer carries
   no address or tag.
-- Until then: the line "channel <n>: reset: <m> device requests
-  discarded" shows that the reset ran; nothing shows the wrong data.
+- Until then: the line `channel <n>: reset: <m> device requests
+  discarded` shows that the reset ran; nothing shows the wrong data.
   With firmware whose order is not known, or known to answer the
   CHANNEL_RESET write first, do not trust a memory device read the
-  channel served from its first lost answer on ("channel <n>: answer not
-  sent", the reset's trigger, or a rise of the interface's
+  channel served from its first lost answer on (`channel <n>: answer not
+  sent`, the reset's trigger, or a rise of the interface's
   `events/answer_not_sent`, `events/channel_reset` or
   `events/channel_reset_failed`, which count every one, also those the
   rate limit keeps out of the log, but for the whole interface: where
-  the log does not name the channel, take every memory device channel
-  of the interface as affected): a wrong read can come at the reset
-  itself, before the "channel <n>: reset" line, which comes after the
-  host serves the channel's requests again. Neither that line, its
-  absence nor `obmf/state` reading `live` shows that the bytes are
-  right. Before trusting the memory device's reads again, reset or
-  replug the USB device, commit the image again, and check the bytes the
-  device reads. A failed reset ("channel <n>: reset failed",
-  `obmf/state` reading `needs_reset`) needs the same. Firmware known to
-  answer the write first makes this issue High: tell us, and its fix
-  comes first in the next drop.
+  the log does not name the channel, take every memory device channel of
+  the interface as affected): a wrong read can come at the reset itself,
+  before the `channel <n>: reset` line, which comes after the host
+  serves the channel's requests again. Neither that line, its absence
+  nor `obmf/state` reading `live` shows that the bytes are right. Before
+  trusting the memory device's reads again, reset or replug the USB
+  device, commit the image again, and check the bytes the device reads.
+  A failed reset (`channel <n>: reset failed`, `obmf/state` reading
+  `needs_reset`) needs the same. Firmware known to answer the write
+  first makes this issue High: tell us, and its fix comes first in a
+  later drop.
 - Closes when: the host holds the requests that arrive between the
   answer to the reset write and the reset's completion, and drops or
-  reports them (planned for the next drop).
+  reports them (planned for a later drop).
 - See AS-123.
 
 ## KI-59: Errata 1 (3 Dec 2026) build: a memory device switch on that the device reports with CHANNEL_ENABLED 1 and CONFIGURATION_VALID 0 is taken as done and not retried
 
 - Effect: in a build for Errata 1 (3 Dec 2026), a switch on of a memory
   device channel that the device reports with CHANNEL_ENABLED 1 and
-  CONFIGURATION_VALID 0 is taken as done: the driver logs "channel <n>:
-  health <h>, error indicator <i>", counts `events/channel_health`, and
+  CONFIGURATION_VALID 0 is taken as done: the driver logs `channel <n>:
+  health <h>, error indicator <i>`, counts `events/channel_health`, and
   does not retry or report a failed switch. A device that does not serve
   a rejected configuration then does not serve the image until the host
   switches the channel on again: at a commit of a different image, at
@@ -980,13 +1069,13 @@ about code that is not in this drop.
   image, or unbind and bind the host driver and then commit the image;
   run configuration tools with the driver unbound from the interface.
 - Closes when: a switch on needs both bits set and otherwise fails and
-  is retried like any other failed switch (planned for the next drop).
+  is retried like any other failed switch (planned for a later drop).
 
 ## KI-60: an answer to a memory device request that fails to go out while the host is still binding schedules no channel reset, so the device's reads on that channel wait until a USB reset or replug
 
 - Effect: if the host's answer to a memory read the device sent while
-  the host driver was binding fails to go out (the host logs "channel
-  <n>: answer not sent" during the bind or right after it), the host
+  the host driver was binding fails to go out (the host logs `channel
+  <n>: answer not sent` during the bind or right after it), the host
   does not reset that channel, and the device's reads on it wait until
   the USB device is reset or replugged. `obmf/state` reads `live`. The
   same after a system suspend that ends the bind, when the answer fails
@@ -998,11 +1087,13 @@ about code that is not in this drop.
   not send only while the interface is live or suspended; an answer that
   fails after the host has read the channels and before the interface is
   live schedules none.
-- Until then: "channel <n>: answer not sent" and the channel's
-  `tx_errors` at bind, with no "channel <n>: reset" line after it. Reset
-  or replug the USB device when that line appears at bind.
+- Until then: `channel <n>: answer not sent` and the channel's
+  `tx_errors` at bind, with no `channel <n>: reset` line after it. Reset
+  or replug the USB device when that line appears at bind; after a
+  reset, check the interface as KI-47 says: by its current path, its
+  `driver` link, a bind only if it has none, then a completed discovery.
 - Closes when: an answer lost before the interface is live resets the
-  channel once it is live (planned for the next drop).
+  channel once it is live (planned for a later drop).
 
 ## KI-61: the out-of-tree build selects the core, I2C and serial modules against a kernel without USB, I2C or TTY, so a plain `make` on such a kernel fails
 
@@ -1021,8 +1112,8 @@ about code that is not in this drop.
   OBMF_CORE=n OBMF_GADGET_MTD=n`); on a kernel without `CONFIG_I2C`,
   add `OBMF_I2C=n`, and without `CONFIG_TTY` `OBMF_TTY=n`, to a build
   command of `README.md` that leaves out the memory device modules.
-- Closes when: the out-of-tree selection carries the dependencies of
-  the in-tree Kconfig entries (planned for the next drop).
+- Closes when: the out-of-tree selection carries the dependencies of the
+  in-tree Kconfig entries (planned for a later drop).
 
 ## KI-62: the out-of-tree build selects the gadget function on any kernel with configfs gadgets, and the function needs the kernel's private `drivers/usb/gadget/configfs.h`, so a plain `make` against kernel headers without it fails
 
@@ -1044,8 +1135,8 @@ about code that is not in this drop.
   device side against the configured source and build tree of the
   device's kernel.
 - Closes when: the gadget function is chosen only when the header is
-  there, or the build stops with a message that says why (planned for
-  the next drop).
+  there, or the build stops with a message that says why (planned for a
+  later drop).
 
 ## KI-63: a bulk IN halt the device signals just before a software unbind is still cleared during the unbind, and a failing clear is reported, counted and retried there
 
@@ -1053,8 +1144,8 @@ about code that is not in this drop.
   software unbind of the host driver (the device still attached; the
   host clears a halt 250 ms after the stall), the host can send one more
   clear-halt request for that endpoint after it has stopped reading.
-  Nothing is read or lost. If that request fails, the host logs "bulk in
-  clear halt failed: <err>", counts `in_clear_halt_failed` and
+  Nothing is read or lost. If that request fails, the host logs `bulk in
+  clear halt failed: <err>`, counts `in_clear_halt_failed` and
   `rx_urb_errors`, and tries again 250 ms later until the unbind stops
   the transport. Ten bulk IN errors in a row before that stop, the stall
   included, log "transport failed: -EIO, device stopped" during the
@@ -1069,14 +1160,16 @@ about code that is not in this drop.
 - Until then: the signs are "bulk in stalled", then during the unbind
   "bulk in clear halt failed". The lines and counts of such an unbind
   need no action; if "transport failed" appears during an unbind, reset
-  or replug the USB device before the driver binds again.
+  or replug the USB device before the driver binds again; after a reset,
+  check the interface as KI-47 says: by its current path, its `driver`
+  link, a bind only if it has none, then a completed discovery.
 - Closes when: the halt is not cleared once reception has stopped
-  (planned for the next drop).
+  (planned for a later drop).
 
 ## KI-64: an answer begun before a memory device channel reset that fails can, sent after the failure, end the failure's mark, so `obmf/state` reads `live` again
 
-- Effect: after a memory device channel reset fails ("channel <n>: reset
-  failed: <err>"), `obmf/state` reads `needs_reset` until an answer on
+- Effect: after a memory device channel reset fails (`channel <n>: reset
+  failed: <err>`), `obmf/state` reads `needs_reset` until an answer on
   that channel is sent or a later reset succeeds. An answer to a device
   read that the host began before the reset and that finishes going out
   only after the reset failed ends it too, so `obmf/state` reads `live`
@@ -1087,13 +1180,13 @@ about code that is not in this drop.
   wait for the reset to complete).
 - Why: the host ends the failure at the end of an answer's send, not
   only for an answer begun after the reset began.
-- Until then: take a failed reset from the "channel <n>: reset failed"
+- Until then: take a failed reset from the `channel <n>: reset failed`
   line or a rise of the interface's `events/channel_reset_failed` (the
   line is rate-limited; the counter is the interface's, not the
   channel's), not from `obmf/state` alone; what KI-58 says for a failed
   reset applies.
 - Closes when: only an answer begun after the reset began ends the
-  failure (planned for the next drop).
+  failure (planned for a later drop).
 
 ## KI-65: a bulk IN resubmission the USB core refuses while the host controller goes away is counted in `rx_urb_errors` and retried
 
@@ -1123,7 +1216,7 @@ about code that is not in this drop.
   line logged then, as the device's errors; the device goes with its
   controller, and nothing else is needed.
 - Closes when: the receive path takes those refusals as the device's
-  end, as the send path does (planned for the next drop).
+  end, as the send path does (planned for a later drop).
 
 ## KI-66: before the host has read the channel table, a kept device request whose first byte is 5 is replaced by a later request on its channel whatever the channel's type, as a GPIO Interrupt Notify Datagram would be
 
@@ -1155,7 +1248,7 @@ about code that is not in this drop.
 - Until then: none needed with a device that waits for each answer
   before its next request on a channel.
 - Closes when: only a request on a GPIO channel gives way on its first
-  byte (planned for the next drop).
+  byte (planned for a later drop).
 
 ## KI-67: the gadget logs a refused Channel 0 apply but does not count it
 
@@ -1170,7 +1263,7 @@ about code that is not in this drop.
 - Why: the Channel 0 refusal has a log line and no counter.
 - Until then: count the log line; refusals past its rate limit leave no
   trace.
-- Closes when: a counter is raised with the line (planned for the next
+- Closes when: a counter is raised with the line (planned for a later
   drop).
 
 ## KI-68: an output line not set since the bind reads back its default output instead of failing
@@ -1193,7 +1286,7 @@ about code that is not in this drop.
   bind, take an output's read as unknown until this binding has set the
   line.
 - Closes when: a read of an output line not set since the bind fails
-  (planned for the next drop).
+  (planned for a later drop).
 
 ## KI-69: the channel counter `rx_replaced` never counts
 
@@ -1207,7 +1300,7 @@ about code that is not in this drop.
   was meant for, and that path was not built.
 - Until then: ignore `rx_replaced`.
 - Closes when: the counter counts where a device request is replaced, or
-  it is removed (planned for the next drop).
+  it is removed (planned for a later drop).
 
 ## KI-70: after a failed or timed-out GPIO set, the lines read back their last accepted values instead of failing
 
@@ -1227,7 +1320,7 @@ about code that is not in this drop.
 - Until then: after a failed Set, set the line again before relying on
   a read of it.
 - Closes when: after a failed or timed-out Set, a read of its lines
-  fails until a later Set of them succeeds (planned for the next drop).
+  fails until a later Set of them succeeds (planned for a later drop).
 
 ## KI-71: the host does not write channel configuration: an SPI device needing another mode or a lower clock, and a GPIO direction change, are refused
 
@@ -1247,8 +1340,8 @@ about code that is not in this drop.
 - Until then: provision the device's channel configuration with the
   mode, clock and line settings the board's devices need.
 - Closes when: the host writes and applies the configuration a device or
-  consumer needs, through one write service on Channel 0 (planned for
-  the next drop).
+  consumer needs, through one write service on Channel 0 (planned for a
+  later drop).
 
 ## KI-72: a GPIO read answer with a reserved value fails the whole read instead of leaving that line out with a warning
 
@@ -1268,7 +1361,7 @@ about code that is not in this drop.
   that fail with -EPROTO while `protocol_errors` rises point to such a
   device.
 - Closes when: such an entry leaves only its line unread, with a
-  warning, and a reserved role draws a warning (planned for the next
+  warning, and a reserved role draws a warning (planned for a later
   drop).
 
 ## KI-73: channel firmware nodes are matched by channel number and class name only; a node that names its channel is not used
@@ -1309,7 +1402,7 @@ about code that is not in this drop.
 - Until then: keep the port open while the device may send, and watch
   `buf_overrun` (TIOCGICOUNT).
 - Closes when: each refusal is counted and logged, ratelimited, when it
-  happens (planned for the next drop).
+  happens (planned for a later drop).
 
 ## KI-75: the gadget answers a Channel 0 read past its registers with status 0x01 instead of 0x40
 
@@ -1326,37 +1419,36 @@ about code that is not in this drop.
 - Why: the gadget's Channel 0 handler answers every malformed read with
   one status; the out-of-range status is not built yet.
 - Until then: none needed; take 0x01 on such a read as out of range.
-- Closes when: such a read is answered 0x40 (planned for the next drop).
+- Closes when: such a read is answered 0x40 (planned for a later drop).
 
 ## KI-76: a GPIO Interrupt Notify that meets a full device-request queue is answered success and dropped, and the log says "request refused"
 
 - Effect: a GPIO channel in use holds at most 19 device requests the
   host has not taken yet, fewer when the host cannot allocate a record
-  at that moment. When a GPIO Interrupt Notify finds no record, the
-  host does not deliver it, so no handler runs for its edges, but it
-  owes the Notify the default answer, success: a device that receives
-  it takes the interrupt as delivered and does not send it again. The
-  request work tries that answer once no request is queued on the
-  channel, so after those queued before it and any that arrive before
-  it is tried; a channel reset can discard it, and a disconnect or a
-  failed send keeps it from the device. The host logs
-  "channel <n>: device request queue full, request refused", rate
+  at that moment. When a GPIO Interrupt Notify finds no record, the host
+  does not deliver it, so no handler runs for its edges, but it owes the
+  Notify the default answer, success: a device that receives it takes
+  the interrupt as delivered and does not send it again. The request
+  work tries that answer once no request is queued on the channel, so
+  after those queued before it and any that arrive before it is tried; a
+  channel reset can discard it, and a disconnect or a failed send keeps
+  it from the device. The host logs
+  `channel <n>: device request queue full, request refused`, rate
   limited, though nothing was refused (`TESTING.md`, where it explains
   the line, and `ARCHITECTURE.md`, where it describes owed answers,
   point here). The lost Notify counts in the channel's debugfs
-  `rx_dropped`, and in `default_answers` once its answer is tried
-  (sent or not); `dreq_max_depth` reads 19 when the queue was full,
-  not when an allocation failed first; and the interface's
+  `rx_dropped`, and in `default_answers` once its answer is tried (sent
+  or not); `dreq_max_depth` reads 19 when the queue was full, not when
+  an allocation failed first; and the interface's
   `events/device_request_queue_full` counts the event. A Notify
   Datagram, and an LSTP device's GPIO interrupt, is dropped the same
   way, with "request dropped" and no answer (AS-66). Both register
-  layouts.
-  It takes a device that sends more GPIO Interrupt Notify requests or
-  Notify Datagrams on one channel than the host holds before the host
-  takes them, as while a handler reads lines over USB: Datagrams can
-  fill the records while a single Notify waits for its answer. A
-  device that waits for each Notify's answer before it sends the next,
-  and sends no Notify Datagrams on that channel, does not.
+  layouts. It takes a device that sends more GPIO Interrupt Notify
+  requests or Notify Datagrams on one channel than the host holds before
+  the host takes them, as while a handler reads lines over USB:
+  Datagrams can fill the records while a single Notify waits for its
+  answer. A device that waits for each Notify's answer before it sends
+  the next, and sends no Notify Datagrams on that channel, does not.
 - Effect, more than one answer owed: when several requests on one
   channel find no record and wait for an answer, each of those answers
   carries the command byte of the last request owed when that answer
@@ -1380,54 +1472,53 @@ about code that is not in this drop.
 - Until then: have the device wait for each Notify's answer before it
   sends the next, and send no Notify Datagrams on that channel. The
   counters are clues, not proof: `events/device_request_queue_full`
-  counts every channel of the interface, and the channel's
-  `rx_dropped` also counts a Datagram no driver took. The line
-  "channel <n>: device request queue full, request refused" names the
+  counts every channel of the interface, and the channel's `rx_dropped`
+  also counts a Datagram no driver took. The line
+  `channel <n>: device request queue full, request refused` names the
   channel; on a GPIO channel it means a request that waits for an
-  answer, a Notify unless the device sent a command it may not send,
-  was dropped and owed the default answer, not that the answer reached
-  the device or that the device sent too fast (an allocation failure
-  gives it too). It is rate limited, so a count of these lines is a
-  lower bound.
-- Closes when: the line says an acknowledged Notify was dropped; a
-  full queue answers a Notify busy, or the success answer is kept by a
+  answer, a Notify unless the device sent a command it may not send, was
+  dropped and owed the default answer, not that the answer reached the
+  device or that the device sent too fast (an allocation failure gives
+  it too). It is rate limited, so a count of these lines is a lower
+  bound.
+- Closes when: the line says an acknowledged Notify was dropped; a full
+  queue answers a Notify busy, or the success answer is kept by a
   recorded decision; and each owed answer carries its own request's
-  command (planned for the next drop).
+  command (planned for a later drop).
 
 ## KI-78: on some USB device controllers, a receive transfer cancelled on a link that stays up waits for the host to select the interface again
 
-- Effect: the gadget function has two receive (OUT) requests. One of
-  the current interface setting that the USB device controller gives
-  back cancelled, shut down or aborted (`-ECONNRESET`, `-ESHUTDOWN`,
+- Effect: the gadget function has two receive (OUT) requests. One of the
+  current interface setting that the USB device controller gives back
+  cancelled, shut down or aborted (`-ECONNRESET`, `-ESHUTDOWN`,
   `-ECONNABORTED`) while the interface stays selected is not queued
-  again until the host next selects the interface. Once both have
-  ended so (on lpc32xx one DMA error may be enough: after it, lpc32xx
-  does not start the next queued request), the function receives
-  nothing: the host's requests to it go unanswered, so its reads of
-  the memory device time out, until the host selects the interface
-  again (a `SET_CONFIGURATION` or `SET_INTERFACE` that succeeds, as at
-  a re-enumeration), or the gadget is unbound and bound again; a bus
-  reset alone, without that selection, leaves the device
-  unconfigured. The function has no counter or log line for the
-  waiting requests; the lpc32xx and Xilinx controller drivers log the
-  DMA error itself. Both register layouts.
-  It takes a controller that ends one transfer with such a status on
-  a link that stays up: by reading, dwc3 after a bus error on the
-  transfer (`-ECONNRESET`), lpc32xx after a DMA error on a data
-  endpoint (`-ECONNABORTED`) and the Xilinx controller after a DMA
-  error on a bulk OUT endpoint (`-ECONNRESET`). The gadget function
-  is validated for aspeed-vhub only, so far without hardware (the fix
-  checked against the aspeed-vhub driver and exercised with KUnit and a
-  USB/IP software controller; `CHANGELOG.md`, drop 7).
-  aspeed-vhub and dwc2 give these statuses only when the device
-  disconnects or stops, when the endpoint is disabled, or for a
-  dequeue, which the function does not issue: a selection follows, or
-  the function is gone. Not seen in a run.
-- Why: this is the rule that fixes KI-77, in this drop: a request
-  given back so is not queued from its completion, so the drain of a
-  controller that empties the endpoint with these statuses ends.
-  Nothing yet queues it again from outside the completion while the
-  interface stays selected.
+  again until the host next selects the interface. Once both have ended
+  so (on lpc32xx one DMA error may be enough: after it, lpc32xx does not
+  start the next queued request), the function receives nothing: the
+  host's requests to it go unanswered, so its reads of the memory device
+  time out, until the host selects the interface again (a
+  `SET_CONFIGURATION` or `SET_INTERFACE` that succeeds, as at a
+  re-enumeration), or the gadget is unbound and bound again; a bus reset
+  alone, without that selection, leaves the device unconfigured. The
+  function has no counter or log line for the waiting requests; the
+  lpc32xx and Xilinx controller drivers log the DMA error itself. Both
+  register layouts. It takes a controller that ends one transfer with
+  such a status on a link that stays up: by reading, dwc3 after a bus
+  error on the transfer (`-ECONNRESET`), lpc32xx after a DMA error on a
+  data endpoint (`-ECONNABORTED`) and the Xilinx controller after a DMA
+  error on a bulk OUT endpoint (`-ECONNRESET`). The gadget function is
+  validated for aspeed-vhub only, by these checks only: a reading of the
+  mainline aspeed-vhub driver, KUnit with a stand-in controller and a
+  USB/IP software controller (`CHANGELOG.md`, drop 7); confirmation on
+  the target hardware is pending. aspeed-vhub and dwc2 give these
+  statuses only when the device disconnects or stops, when the endpoint
+  is disabled, or for a dequeue, which the function does not issue: a
+  selection follows, or the function is gone. Not seen in a run.
+- Why: this is the rule that fixed KI-77 in drop 7: a request given back
+  so is not queued from its completion, so the drain of a controller
+  that empties the endpoint with these statuses ends. Nothing yet queues
+  it again from outside the completion while the interface stays
+  selected.
 - Until then: on such a controller, when reads of the gadget's memory
   device time out while the link is up, reconnect or re-enumerate the
   device so that the host selects the interface again (a
@@ -1440,25 +1531,25 @@ about code that is not in this drop.
 
 ## KI-79: on dwc3, the Xilinx controller and PXA25x, a receive transfer given back inside the queue call can hang the gadget function on its own lock
 
-- Effect: the function queues its receive (OUT) requests while it
-  holds its own lock, with interrupts off. Some controllers can give a
-  request back inside that queue call, from the same thread, which the
-  gadget interface does not allow: dwc3 when its Start Transfer
-  command fails with an error other than `-EAGAIN`, on a queue after
-  the endpoint needs a new transfer start, with no End Transfer
-  pending (it ends the request with `-ECONNRESET` before the call
-  returns); the Xilinx controller and PXA25x when the queue is empty
-  and the controller's FIFO is ready with data from the host that
-  lets the newly queued request complete at once (a short packet, for
-  example). The function's completion then waits for good for the
-  lock its own thread holds: that CPU hangs. Both register layouts.
-  It takes one of these controllers and such a give-back; by reading,
-  not seen in a run. The gadget function is validated for aspeed-vhub
-  only, so far without hardware (the fix checked against the
-  aspeed-vhub driver and exercised with KUnit and a USB/IP software
-  controller; `CHANGELOG.md`, drop 7). aspeed-vhub has no path that
-  gives a request back inside this queue call, so it is not affected;
-  dwc2 is not either, by reading.
+- Effect: the function queues its receive (OUT) requests while it holds
+  its own lock, with interrupts off. Some controllers can give a request
+  back inside that queue call, from the same thread, which the gadget
+  interface does not allow: dwc3 when its Start Transfer command fails
+  with an error other than `-EAGAIN`, on a queue after the endpoint
+  needs a new transfer start, with no End Transfer pending (it ends the
+  request with `-ECONNRESET` before the call returns); the Xilinx
+  controller and PXA25x when the queue is empty and the controller's
+  FIFO is ready with data from the host that lets the newly queued
+  request complete at once (a short packet, for example). The function's
+  completion then waits for good for the lock its own thread holds: that
+  CPU hangs. Both register layouts. It takes one of these controllers
+  and such a give-back; by reading, not seen in a run. The gadget
+  function is validated for aspeed-vhub only, by these checks only: a
+  reading of the mainline aspeed-vhub driver, KUnit with a stand-in
+  controller and a USB/IP software controller (`CHANGELOG.md`, drop 7);
+  confirmation on the target hardware is pending. aspeed-vhub has no
+  path that gives a request back inside this queue call, so it is not
+  affected; dwc2 is not either, by reading.
 - Why: the transmit side already queues outside that lock; the
   receive side does not yet. Present in drop 6 too.
 - Until then: a hung device needs a reset; avoid the trigger. Where
@@ -1491,144 +1582,308 @@ about code that is not in this drop.
 
 ## KI-81: on Tegra XUDC, an endpoint drain after a babble or a stopped transfer can still requeue the same receive request without end
 
-- Effect: the same kind of hang as the one this drop fixes (unbind
-  with a never-ending drain, `CHANGELOG.md`, drop 7, KI-77), with other
+- Effect: the same kind of hang as the one drop 7 fixed (unbind with a
+  never-ending drain, `CHANGELOG.md`, drop 7, KI-77), with other
   statuses: when Tegra XUDC empties an enabled bulk OUT endpoint with
   `-EIO` (after a babble) or `-ECONNREFUSED` (a stopped transfer),
   giving back one request at a time while it still takes new ones, the
   function queues the same receive request again at each give-back, so
-  the drain need not end. Both register layouts.
-  It takes Tegra XUDC; by reading, not seen in a run. The gadget
-  function is validated for aspeed-vhub only, so far without hardware
-  (the fix checked against the aspeed-vhub driver and exercised with
-  KUnit and a USB/IP software controller; `CHANGELOG.md`, drop 7); the
-  mainline aspeed-vhub driver drains the function's endpoints with the
-  shutdown status only, which this drop handles; a request it gives
-  back with another error outside a drain (an overflow, for example)
-  is queued again, as before.
-- Why: this drop stops the requeue for the cancel, shutdown and abort
-  statuses only, per receive request the controller takes, in the
-  same drain and under the same interface setting; any other error
-  still queues the request again at once.
+  the drain need not end. Both register layouts. It takes Tegra XUDC; by
+  reading, not seen in a run. The gadget function is validated for
+  aspeed-vhub only, by these checks only: a reading of the mainline
+  aspeed-vhub driver, KUnit with a stand-in controller and a USB/IP
+  software controller (`CHANGELOG.md`, drop 7); confirmation on the
+  target hardware is pending; the mainline aspeed-vhub driver drains the
+  function's endpoints with the shutdown status only, which the function
+  handles since drop 7; a request it gives back with another error
+  outside a drain (an overflow, for example) is queued again, as before.
+- Why: since drop 7 the function stops the requeue for the cancel,
+  shutdown and abort statuses only, per receive request the controller
+  takes, in the same drain and under the same interface setting; any
+  other error still queues the request again at once.
 - Until then: do not use the gadget function on Tegra XUDC until a
   later drop; a hung device needs a reset.
 - Closes when: a receive request given back with any error is queued
   again only after a bound, outside the completion (planned for a
   later drop).
 
-## KI-82: a bulk IN error as the host starts reception can fail a system resume or a bind
+## KI-84: on LSTP, the vendor MMIO channel's byte at offset 0xffffffff cannot be reached through the MMIO window
 
-- Effect: when the host starts reception, at a bind and at a system
-  resume, it submits its two bulk IN transfers in turn, and a bulk IN
-  error makes it retry 250 ms later. If the first transfer fails at
-  once and the host has not finished submitting the second within
-  those 250 ms, the retry and the start can meet. Neither form below
-  has been seen in a run: read from the code.
-  - At a system resume, after any bulk IN error (a stall, an overflow
-    or another transfer error), the retry can submit the second
-    transfer first. The host's own submission of it is then refused:
-    the kernel logs "URB ... submitted while active" (on a system with
-    `panic_on_warn` set, this warning panics the kernel), the resume
-    fails ("resume error -16", "transport failed: -EBUSY, device
-    stopped"), every request of the device's functions fails with
-    `EIO` and `obmf/state` reads `needs_reset`. If the suspend came
-    while the host was still reading the device's channel table, the
-    host gives the interface up instead. In the other order the
-    retry's submission is refused, with the same warning; the retry
-    counts `rx_urb_errors` and runs again every 250 ms until the device
-    sends bulk IN data, and ten bulk IN errors in a row (about 2.25 s
-    with no data) stop the device ("transport failed: -EIO, device
-    stopped").
-  - At a system resume or a bind, after a stall ("bulk in stalled"):
-    the retry cancels both transfers to clear the halt, and a
-    submission of the second still in progress in the USB core (held,
-    for example, by a memory allocation that waits) is refused with
-    `EPERM`, without a warning. A resume fails as above ("transport
-    failed: -EPERM, device stopped", "resume error -1"); a bind fails
-    ("probe with driver obmf failed with error -1"): the interface stays
-    without a driver and the device's functions do not appear.
-  - The driver does not autosuspend, so the resume in both forms is a
-    system resume; after a reset-resume the interface is bound again,
-    and that bind can meet the second form.
-- Why: the host submits each bulk IN transfer as it starts reception
-  without checking whether the retry already has, and fails the bind
-  or the resume on a submission that the retry's halt clear refused.
-  Present in every earlier drop.
-- Until then: after a resume that logs "URB ... submitted while
-  active" or "transport failed" for this interface, bind the interface
-  again (unbind and bind through sysfs) or replug the device; that
-  brings the functions back. After a bind that failed ("probe with
-  driver obmf failed with error -1"), bind the interface again
-  through sysfs, or replug the device. What KI-47 says about a rebind
-  applies.
-- Closes when: the start of reception and the retry each submit only
-  a transfer they have claimed, and a submission refused by the
-  retry's halt clear is left to the retry instead of failing the bind
-  or the resume (planned for the next drop).
+- Effect: from this drop the out-of-tree build with LSTP support serves
+  an LSTP device's vendor MMIO channel through the MMIO window node
+  `/dev/obmf-mmio<id>` (KI-25). The window's size comes from a 4-byte
+  field, so a window at base 0 reaches offsets 0 to 0xfffffffe. A read
+  at offset 0xffffffff returns 0 bytes with nothing sent, a write there
+  fails with `ENOSPC`, and a read or write across it is cut short at it.
+  OBMF-ICP devices are not affected, nor is any build without LSTP
+  support or with the vendor MMIO channel left off
+  (`OBMF_LSTP_VENDOR_MMIO=n`). No earlier drop served the vendor MMIO
+  channel. Found by reading the code; not seen in a run.
+- Why: the window's size field has 4 bytes, so a window holds at most
+  0xffffffff bytes, one byte short of the 32-bit range of the vendor
+  MMIO channel.
+- Until then: none; no register at that offset is known.
+- Closes when: a device on LSTP firmware is shown to need that offset
+  (the vendor's documentation or a user's report); then serving it apart
+  from the window is a design question. Until then a known limit.
 
-## KI-83: on LSTP, the late answer to a request that timed out is decoded with the next request's lengths
+## KI-86: a failure on the Interrupt IN endpoint stops the device's OBMF-ICP interface and all its functions: a refused first transfer fails the bind or the resume, and ten interrupt errors in a row fail every function
 
-- Effect: on an LSTP device, after a request gets no answer in time
-  and its channel is held, a late answer that comes once the host has
-  translated another request on that channel is translated back with
-  the lengths of the last request translated there instead of its own,
-  for example after an SPI transfer that times out and the chip select
-  release that follows it (KI-40). No wrong data reaches a
-  caller: the late answer is not delivered to any I2C, SPI or GPIO
-  caller, and the serial port sends nothing else while it waits for
-  the answer to a write (after a flush, which gives that answer up,
-  the late answer is dropped). What can be seen: a GPIO Get answered
-  late after a Get of more lines was translated counts one
-  `protocol_errors` on the channel, with no log line; on I2C and SPI a
-  dynamic-debug line "read, <n> bytes ignored" (on GPIO "get, <n>
-  bytes ignored"). On a kernel built with KCSAN the translation and
-  the late answer's decoding can be reported as a data race. OBMF-ICP
-  devices are not affected, nor is any build without LSTP support: the
-  out-of-tree build without `OBMF_LSTP=y`, or a kernel tree without
-  `CONFIG_OBMF_LSTP`. Present since drop 6. Found by reading the code;
-  not seen in a run.
-- Why: the next request on the channel, one that waits for the hold or
-  one the hold refuses, is translated before it waits for the hold,
-  and the translation keeps the lengths it expects back (the read
-  count of an I2C or SPI request, the lines of a GPIO Get, the count
-  of a serial write). The late answer is translated with the lengths
-  kept then. In earlier drops a late answer that came while no request
-  waited was dropped before it was translated back.
-- Until then: no action is needed for data. `rx_late` counts the late
-  answer; read a GPIO channel's `protocol_errors` that rose together
-  with its `timeouts`, with no other sign of a malformed answer, as
-  this issue.
-- Closes when: the next request waits out the hold before it is
-  translated (planned for the next drop).
+- Effect: from this drop the driver reads the Interrupt IN endpoint of
+  an OBMF-ICP device: the first endpoint with an interrupt transfer type
+  and an IN address in the alternate setting in use of the device's
+  OBMF-ICP interface, when the interface's OBMF-ICP functional
+  descriptor gives a wMaxRdInterruptSize that is not 0 and fits what the
+  endpoint moves in one service interval. On such a device a failure on
+  that endpoint stops the OBMF-ICP interface and all its functions,
+  although the bulk endpoints work; other interfaces of the USB device
+  are not affected. When the host controller refuses the endpoint's
+  first transfer (error -28, for example from an EHCI controller with no
+  periodic bandwidth left), the bind fails ("probe with driver obmf
+  failed with error -28") and no function device appears, or the
+  OBMF-ICP interface's resume fails ("transport failed: ..., device
+  stopped"). While the device runs, ten counted errors in a row on the
+  endpoint (stalls, overflows, transfer errors, failed attempts to clear
+  a halt and resubmissions the host controller refuses, each within 10 s
+  of the one before and with no good transfer between) end in "transport
+  failed: -EIO, device stopped", and every later protocol request of
+  every function then fails with the transport's `EIO`. LSTP devices and
+  devices without the endpoint are not affected. Found by reading the
+  code: the KUnit cases of the Interrupt IN endpoint, which run the USB
+  driver with its USB transfers and core calls stubbed, show a refused
+  start failing (with an injected `ENOMEM`) and the tenth injected stall
+  stopping the device; no host controller has been seen to do it.
+- Why: the endpoint is optional and carries only notifications, but the
+  driver takes its failures as failures of the whole transport, with the
+  error bound of the bulk endpoints.
+- Until then: to see whether your device is affected, find its OBMF-ICP
+  interface (class ef, subclass 09, protocol 01) and identify the USB
+  device it belongs to by its current bus and device number (the
+  `busnum` and `devnum` files of the interface's parent directory in
+  sysfs); `lsusb -v -s <busnum>:<devnum>` lists that device's
+  descriptors (`lsusb -v -d <vid>:<pid>` lists every unit with those
+  IDs). In its output take the interface by its number and the alternate
+  setting in use (the interface's `bInterfaceNumber` file, in
+  hexadecimal, and its `bAlternateSetting` file), and in that alternate
+  setting the first endpoint with "Transfer Type Interrupt" and an IN
+  address, and the interface's OBMF-ICP functional descriptor. The
+  driver reads that endpoint when the descriptor gives a
+  wMaxRdInterruptSize that is not 0 and fits what the endpoint moves in
+  one service interval; where `lsusb` does not decode that descriptor,
+  take the field from its raw bytes or from the device's documentation.
+  A bind line "interrupt in endpoint with wMaxRdInterruptSize 0, not
+  read" or `wMaxRdInterruptSize <n> over the interrupt in endpoint's <m>
+  bytes, not read` shows that it is not read (`TESTING.md`, "The bind
+  log"); absence of those lines proves nothing (a bind that fails before
+  that check prints neither). Leaving the endpoint unread does not by
+  itself fail the bind; another step of the bind can still fail it. If
+  the driver reads such an endpoint on your device, tell us. A device
+  descriptor without the Interrupt IN endpoint, and with its
+  wMaxRdInterruptSize 0 as OBMF-ICP over USB 1.0, 5.2 asks, avoids the
+  issue: the driver then reads no interrupt endpoint; whether the device
+  then sends its GPIO Interrupt Notify on the bulk endpoints depends on
+  its firmware, so check that path. Where the host controller refuses
+  the endpoint (a failed bind with error -28), connecting the device to
+  another host controller, or disconnecting other interrupt or
+  isochronous devices from the same controller, may let it bind. After
+  "transport failed" or a failed bind, reconnect the device, or reset
+  it. After the reset or the reconnect, find the device's OBMF-ICP
+  interface by its current path (`/sys/bus/usb/devices/<interface>`;
+  `<interface>` is the name in the driver's log lines, such as `1-1:1.0`
+  in "obmf 1-1:1.0: transport failed: ..."; after a reconnect, the name
+  the device has now) and read its `driver` link. If it points to
+  `obmf`, the interface is bound. If there is no link and the interface
+  is there, bind it:
+  `echo -n <interface> | sudo tee /sys/bus/usb/drivers/obmf/bind`. After
+  a bind that fails, with "Device or resource busy" or any other error,
+  read the `driver` link again and go on only if it points to `obmf`: a
+  busy bind is no proof that the interface is bound (the driver core can
+  also refuse a bind busy before the driver's probe runs). If the link
+  points to another driver, or there is still no link, stop: the link,
+  the bind's error or the kernel log says why. Then check that a fresh
+  discovery completed: the interface's `obmf/state` reads `live` and the
+  function devices you use are back (their numbers can change). A reset
+  alone does not bind an interface the driver released or never bound,
+  and the device does not see a bind without the reset (KI-47).
+- Closes when: a failure on the Interrupt IN endpoint stops that
+  endpoint only, with a report, and the bulk endpoints keep serving
+  (planned for the next drop).
 
-## KI-85: on LSTP, the late answer to a configuration read or an I2C bus recovery that timed out is decoded as a translated answer
+## KI-87: a receive start can meet the clear of a halt: an interrupt IN start held 250 ms while the device stalls the endpoint can fail the bind or the resume; a receive start can queue a transfer across the clear
 
-- Effect: on an LSTP device, when a configuration read at discovery
-  or an I2C bus recovery gets no answer in time, the channel waits for
-  its late answer, and that answer is then translated as if it
-  answered a translated request. What can be seen: on an adapter with
-  a configuration read at discovery that is answered late, the kernel
-  log shows "discovery: late response, retrying" and channel 0 counts
-  one `protocol_errors`; discovery runs again and the adapter binds.
-  A late answer to an I2C bus recovery is counted in `rx_late`, as
-  every late answer is, moves no other counter and reaches no caller.
-  No wrong data reaches a caller. OBMF-ICP devices are not affected,
-  nor is any build without LSTP support: the out-of-tree build
-  without `OBMF_LSTP=y`, or a kernel tree without `CONFIG_OBMF_LSTP`.
-  Present since drop 6. Found by reading the code; not seen in a run.
-- Why: the driver sends these LSTP messages as they are, without
-  translating them to and from OBMF-ICP, and marks the channel as
-  carrying such a message only while the message waits for its
-  answer. When the message times out, that mark ends with the wait,
-  so the late answer is translated as the answer to a translated
-  request. On channel 0, where the configuration reads go, that
-  translation fails and is counted.
-- Until then: no action is needed. Read a count of 1 in debugfs
-  `ch0/protocol_errors` next to the log line "discovery: late
-  response, retrying", with no other sign of a malformed answer, as
-  this issue.
-- Closes when: the late answer to such a message is taken as it is
-  received (planned for the next drop).
+- Effect: when the device stalls a receive endpoint while the host
+  starts reading, at the bind or at the OBMF-ICP interface's resume, and
+  the start is held 250 ms or more, the driver's recovery from the stall
+  can meet the start. On the Interrupt IN endpoint, which the driver
+  reads from this drop where KI-86 says, the bind then fails (no
+  function device appears) or the OBMF-ICP interface's resume fails
+  (every request then fails with `EIO`). On either endpoint, a receive
+  transfer can be queued between the recovery's cancel and its clear of
+  the halt, so one message can be lost or repeated; on bulk IN that part
+  is in every earlier drop, and a bulk IN start that meets the cancel
+  does not fail the bind or the resume. Devices that do not declare the
+  Interrupt IN endpoint are not affected by the interrupt IN part
+  (KI-86). Found by reading the code; not seen in a run.
+- Why: the recovery from a stall cancels the endpoint's transfer, then
+  clears the halt, and a start at the bind or the resume is not kept out
+  of that window: its interrupt IN submission can meet the cancel and
+  fail, and a submission after the cancel and before the clear is queued
+  across the clear, which the USB core asks drivers not to do.
+- Until then: a failed probe, or "transport failed: -EPERM, device
+  stopped" after a stall line ("bulk in stalled", "interrupt in
+  stalled"), can be this issue. After "transport failed" or a failed
+  bind, reconnect the device, or reset it. After the reset or the
+  reconnect, find the device's OBMF-ICP interface by its current path
+  (`/sys/bus/usb/devices/<interface>`; `<interface>` is the name in the
+  driver's log lines, such as `1-1:1.0` in "obmf 1-1:1.0: transport
+  failed: ..."; after a reconnect, the name the device has now) and read
+  its `driver` link. If it points to `obmf`, the interface is bound. If
+  there is no link and the interface is there, bind it:
+  `echo -n <interface> | sudo tee /sys/bus/usb/drivers/obmf/bind`. After
+  a bind that fails, with "Device or resource busy" or any other error,
+  read the `driver` link again and go on only if it points to `obmf`: a
+  busy bind is no proof that the interface is bound (the driver core can
+  also refuse a bind busy before the driver's probe runs). If the link
+  points to another driver, or there is still no link, stop: the link,
+  the bind's error or the kernel log says why. Then check that a fresh
+  discovery completed: the interface's `obmf/state` reads `live` and the
+  function devices you use are back (their numbers can change). A reset
+  alone does not bind an interface the driver released or never bound,
+  and the device does not see a bind without the reset (KI-47).
+- Closes when: no start submits a receive transfer while its halt is
+  being cleared (planned for the next drop).
+
+## KI-88: `int_in_unexpected` does not count a GPIO request on the Interrupt IN endpoint whose command is neither an Interrupt Notify nor an Interrupt Notify Datagram
+
+- Effect: a device request that comes on the Interrupt IN endpoint from
+  a channel or with a command the protocol does not send there is
+  counted in `int_in_unexpected` and logged (`channel <n>: unexpected
+  request on interrupt in, delivered`). For GPIO the driver checks the
+  channel only, so a GPIO request other than an Interrupt Notify or an
+  Interrupt Notify Datagram there (a Get Values, for example) is not
+  counted in `int_in_unexpected` and gets no "unexpected request on
+  interrupt in" line. Otherwise it is handled as the same request on
+  bulk IN, by the same dispatch and answer rules, and its other reports
+  are those of bulk IN. Devices without the Interrupt IN endpoint are
+  not affected, nor are the I3C events, whose commands are checked.
+- Why: the driver checks each request on the Interrupt IN endpoint
+  against the channels and commands the protocol sends there; for I3C it
+  checks the command, for GPIO the channel only.
+- Until then: none needed for the request, which is handled as on bulk
+  IN; to confirm that the device sent such a command, use the device's
+  log or a USB trace.
+- Closes when: such a request is counted and logged (planned for the
+  next drop).
+
+## KI-89: the line of a device MMIO write says "acknowledged" before the answer is sent, and stays when the answer fails
+
+- Effect: when the device sends a write on an MMIO channel whose window
+  is bound, the host logs
+  `device write of <len> bytes at <address> acknowledged` (on a 32-bit
+  host, for a Long Write at or above 4 GiB,
+  `device write of <len> bytes at 4 GiB or above acknowledged`) and
+  counts `mmio_device_write` before it tries to send the Success answer
+  (with the 2-byte head only when the channel's answer limit holds 2
+  bytes). When that answer then fails (a halted bulk OUT endpoint, a
+  send error), the line still says acknowledged, and a second line,
+  `channel <n>: answer not sent: <errno>`, may be logged for the same
+  channel: not when the answer failed because the device went (`ENODEV`,
+  `ESHUTDOWN`), and both lines are rate-limited. Only the log is wrong;
+  the data path is not affected. LSTP devices are not affected: the
+  driver takes no MMIO request from an LSTP device.
+- Why: the line and the count come before the answer is sent, and the
+  answer's result is not read; a failed answer is reported apart.
+- Until then: read the acknowledged line as "the host received the
+  device's write and tried to answer it", and an "answer not sent" line
+  as "an answer of the host on that channel failed to go out": it can
+  belong to another answer on the same channel, so match it by channel
+  and by the transaction in the device's log. The device may or may not
+  have received the answer. Neither line, nor its absence, proves what
+  the device received: a device-side log does, and a USB trace shows
+  what went over the bus.
+- Closes when: the line no longer claims an answer that failed (planned
+  for the next drop).
+
+## KI-90: an MMIO transaction limit below 8 bytes can split an aligned register: the window cuts a longer call into pieces of the limit from the call's address, or from 4 GiB for a call that crosses it
+
+- Effect: the MMIO window cuts a call longer than one transaction so
+  that each piece but the call's last ends at an 8-byte aligned address,
+  which keeps whole every aligned register of up to 8 bytes that the
+  call covers, when the direction's transaction limit is 8 bytes or
+  more. Below 8 bytes it cuts pieces of the limit from the call's
+  address, so an aligned register the limit could carry in one
+  transaction can be split across two (a torn read; a register written
+  in two halves): with a limit of 3, 5, 6 or 7 bytes whatever the call's
+  start (a limit of 3 splits the 2-byte register at offset 2 of a 4-byte
+  read from offset 0), with a limit of 2 or 4 only for a call that does
+  not start on a multiple of the limit, never with a limit of 1. A split
+  can return Success although the device needed one access of the
+  register's width; the host cannot tell. The limit is
+  MAX_MMIO_READ_SIZE or MAX_MMIO_WRITE_SIZE, or the channel's payload
+  limits when they are that small (a response payload limit below 10
+  bytes for reads, a request payload limit below 14 bytes for writes, or
+  below 18 bytes for the Long writes from 4 GiB on). From 4 GiB on the
+  same cases hold for the Long transaction's own limit, from the call's
+  start (for example, with MAX_MMIO_WRITE_SIZE of 8 or more, a request
+  payload limit of 14 bytes gives Short writes of 8 bytes and Long
+  writes of 4: a 6-byte write at device address 4 GiB + 2 splits the
+  4-byte register at 4 GiB + 4); the Long pieces of a call that crosses
+  4 GiB start at 4 GiB, where a limit of 2 or 4 splits nothing. Devices
+  whose MMIO read and write transaction limits, the Long ones included,
+  are 8 bytes or more, a call of one register at its address and width
+  whose full width fits both the rest of the window and the limit at
+  that device address, without crossing 4 GiB, and LSTP devices are not
+  affected. The bind's debug line `window <base> size <size>, read <r>,
+  write <w> per transaction, <lr>, <lw> per Long one` shows the limits
+  (`TESTING.md`, "MMIO window"). Found by reading the code; not seen in
+  a run.
+- Why: the window aligns its pieces to 8 bytes only when the limit is 8
+  bytes or more; below that it cuts pieces of the limit from the start
+  of the call, or of its Long part.
+- Until then: on such a device, read and write its registers one
+  register per call, at the register's address and width, and only where
+  its full width fits both the rest of the window from that offset and
+  the direction's limit at the device address (the window's base plus
+  the offset; the Long limit from 4 GiB on), without crossing 4 GiB:
+  such a call is one transaction. Do not use the window for an access
+  that must be made at a width the limit cannot carry.
+- Closes when: a limit below 8 bytes ends each piece on the register
+  alignment it allows (planned for the next drop).
+
+## KI-91: a KUnit case can fail at a timed poll when its QEMU guest stalls on a loaded host
+
+- Effect: 28 waits in the KUnit cases of the host suite (`obmf-test.c`)
+  poll with `read_poll_timeout()` for an event that must happen, such as
+  the report that a memory device channel switch failed, a switch on, a
+  send or a state change, and fail their case when the poll's bound runs
+  out. The bound is the guest's time: 5 s for most, 0.5 s to 10 s for
+  the others. When QEMU runs the guest without KVM on a loaded host, the
+  guest can stall long enough to use up a bound before the event comes,
+  and the case fails with no driver defect. Seen once, in
+  `obmf_test_md_ch_reset_switching_off`. Only the tests are affected:
+  not the driver, and not the cases a build skips (six run only with the
+  Errata 1 register layout). Present in drops 2 to 7 too.
+- Why: the waits are bounded by the guest's time, not by the driver's
+  progress.
+- Until then: the host suite run with `kunit.py` on a busy host where
+  QEMU cannot use KVM (QEMU then prints "falling back to tcg") can show
+  it: `not ok <n> <case>` after "ASSERTION FAILED" or "EXPECTATION
+  FAILED" at a line of `drivers/usb/misc/obmf/obmf-test.c` whose
+  Expected text is the poll's ("({ u64 __timeout_us = ..."), or
+  "Expected ret == 0, but" with "ret == -110" where the case keeps the
+  poll's result in `ret`; in `obmf_test_unbind_send_timeout` the
+  failure's message is "send: still live". Rerun the suite, or the
+  failing case, on a quiet host, or where `kunit.py` can use KVM. A
+  failure with another Expected text is not this issue, but the KUnit
+  suites in this drop, the host's and the gadget function's and MTD
+  driver's, have other checks whose result depends on how much guest
+  time passes (for example timed waits on completions, wait queues and
+  in sleep loops, checks that a step took less than a bound, and checks
+  that a timer has not fired yet), and a host stall could also make them
+  fail: they are not listed here, and the same rerun on a quiet host or
+  with KVM applies to them.
+- Closes when: these waits end on the driver's progress, or are bounded
+  for host stalls (planned for the next drop).
 
 ## Known limits without a number yet
 

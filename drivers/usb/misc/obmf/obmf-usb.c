@@ -5,7 +5,9 @@
  * One OBMF-ICP message per bulk transfer in each direction. Two bulk IN
  * transfers are kept queued. Each send submits its own bulk OUT transfer
  * and waits for it: the channels are independent (OBMF-ICP over USB 1.0,
- * 6), and the endpoint's queue keeps the transfers in order.
+ * 6), and the endpoint's queue keeps the transfers in order. A device's
+ * interrupt IN endpoint carries notifications, one message per transfer;
+ * one transfer is kept queued on it.
  */
 
 #include <kunit/static_stub.h>
@@ -36,6 +38,12 @@
 #define OBMF_USB_RX_URBS 2
 #define OBMF_USB_MAX_ERRORS 10
 #define OBMF_USB_RETRY_MS 250
+/*
+ * Interrupt IN errors count towards OBMF_USB_MAX_ERRORS while each comes
+ * within this of the one before: above a retry, a clear halt's timeout
+ * and the longest high-speed polling interval
+ */
+#define OBMF_USB_INT_QUIET_MS 10000
 
 enum {
 	OBMF_USB_STOPPED,
@@ -44,6 +52,8 @@ enum {
 	OBMF_USB_STALL_OUT,
 	OBMF_USB_FAILED,
 	OBMF_USB_RX_STOPPED,
+	OBMF_USB_STALL_INT,
+	OBMF_USB_INT_IDLE,
 };
 
 /**
@@ -67,7 +77,13 @@ struct obmf_usb_fault {
  * @out_pipe: bulk OUT
  * @rx_urb: bulk IN transfers
  * @rx_len: size of each bulk IN buffer
- * @rx_idle: bit per bulk IN transfer not queued
+ * @rx_idle: bit per bulk IN transfer not queued; the path that clears the
+ *	bit submits the transfer
+ * @int_pipe: interrupt IN
+ * @int_urb: the interrupt IN transfer, NULL when the endpoint is not read
+ * @int_errors: interrupt IN errors in a row, OBMF_USB_INT_QUIET_MS apart
+ *	at most
+ * @int_error_at: when the last of them came, in jiffies
  * @zlp: a zero-length packet ends a bulk OUT message that fills its last
  *	packet
  * @tx_anchor: the bulk OUT transfers submitted and not completed
@@ -75,11 +91,12 @@ struct obmf_usb_fault {
  *	against the stop, the quiesce and the end of a bulk OUT halt
  * @tx_count: sends past that check and not returned
  * @tx_idle: woken when @tx_count drops to 0
- * @recover: clears a bulk OUT halt; resubmits bulk IN after a stall, a
- *	transient error or a failed submission
+ * @recover: clears a bulk OUT halt; resubmits bulk and interrupt IN after
+ *	a stall, a transient error or a failed submission
  * @errors: consecutive bulk IN errors
  * @out_errors: consecutive failed clears of a bulk OUT halt, in @recover
- * @flags: OBMF_USB_*
+ * @flags: OBMF_USB_*; OBMF_USB_INT_IDLE: the interrupt IN transfer is not
+ *	queued, and the path that clears the bit submits it
  * @fail_in: fault injection on bulk IN
  * @fail_out: fault injection on bulk OUT
  * @release: the release after a failed discovery, allocated at probe so
@@ -95,6 +112,10 @@ struct obmf_usb {
 	struct urb *rx_urb[OBMF_USB_RX_URBS];
 	size_t rx_len;
 	unsigned long rx_idle;
+	unsigned int int_pipe;
+	struct urb *int_urb;
+	atomic_t int_errors;
+	unsigned long int_error_at;
 	bool zlp;
 	struct usb_anchor tx_anchor;
 	spinlock_t send_lock; /* tx_count */
@@ -202,16 +223,27 @@ static int obmf_usb_rx_urb_submit(struct obmf_usb *u, int i, gfp_t gfp)
 	return usb_submit_urb(u->rx_urb[i], gfp);
 }
 
+/* Whether a completion or the retry work may submit a reading transfer */
+static bool obmf_usb_reading(struct obmf_usb *u)
+{
+	return !test_bit(OBMF_USB_STOPPED, &u->flags) &&
+	       !test_bit(OBMF_USB_QUIESCED, &u->flags) &&
+	       !test_bit(OBMF_USB_FAILED, &u->flags) &&
+	       !test_bit(OBMF_USB_RX_STOPPED, &u->flags);
+}
+
+/*
+ * Submit bulk IN transfer @i, held by the caller: its completion, or the
+ * path that cleared its idle bit. Not submitted, it is idle again.
+ */
 static void obmf_usb_rx_submit(struct obmf_usb *u, int i, gfp_t gfp)
 {
 	int ret;
 
-	if (test_bit(OBMF_USB_STOPPED, &u->flags) ||
-	    test_bit(OBMF_USB_QUIESCED, &u->flags) ||
-	    test_bit(OBMF_USB_FAILED, &u->flags) ||
-	    test_bit(OBMF_USB_RX_STOPPED, &u->flags))
+	if (!obmf_usb_reading(u)) {
+		set_bit(i, &u->rx_idle);
 		return;
-	clear_bit(i, &u->rx_idle);
+	}
 	ret = obmf_usb_rx_urb_submit(u, i, gfp);
 	if (!ret)
 		return;
@@ -281,6 +313,163 @@ static void obmf_usb_rx_complete(struct urb *urb)
 }
 
 /*
+ * Count an interrupt IN error. The endpoint may have nothing to send for
+ * hours, so a good transfer cannot be what ends a run of errors: a quiet
+ * time does. A completion counts before it marks the transfer idle, so
+ * the next submission, and the error that may follow it, come after the
+ * count. A failed clear of the halt counts in the retry work while the
+ * transfer is idle; a start may submit it meanwhile, and the two counts
+ * may then meet: both are atomic, and a stale time only moves the start
+ * of a run.
+ */
+static unsigned int obmf_usb_int_count(struct obmf_usb *u)
+{
+	unsigned long now = jiffies;
+	unsigned long last = READ_ONCE(u->int_error_at);
+
+	WRITE_ONCE(u->int_error_at, now);
+	if (time_after(now, last + msecs_to_jiffies(OBMF_USB_INT_QUIET_MS)))
+		atomic_set(&u->int_errors, 0);
+	return atomic_inc_return(&u->int_errors);
+}
+
+static void obmf_usb_int_retry(struct obmf_usb *u)
+{
+	obmf_usb_retry_after(u, obmf_usb_int_count(u));
+}
+
+/* The interrupt IN submission; a KUnit case stands in for the USB core */
+static int obmf_usb_int_urb_submit(struct obmf_usb *u, gfp_t gfp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(obmf_usb_int_urb_submit, u, gfp);
+	return usb_submit_urb(u->int_urb, gfp);
+}
+
+/*
+ * Submit the interrupt IN transfer, held by the caller: its completion,
+ * or the path that cleared OBMF_USB_INT_IDLE. Not submitted, it is idle
+ * again.
+ */
+static void obmf_usb_int_submit(struct obmf_usb *u, gfp_t gfp)
+{
+	unsigned int errors;
+	int ret;
+
+	if (!obmf_usb_reading(u)) {
+		set_bit(OBMF_USB_INT_IDLE, &u->flags);
+		return;
+	}
+	ret = obmf_usb_int_urb_submit(u, gfp);
+	if (!ret)
+		return;
+	if (ret == -EPERM || ret == -ENODEV) {
+		set_bit(OBMF_USB_INT_IDLE, &u->flags);
+		return;
+	}
+	obmf_count(u->tp.core, OBMF_IF_RX_URB_ERRORS);
+	errors = obmf_usb_int_count(u);
+	set_bit(OBMF_USB_INT_IDLE, &u->flags);
+	obmf_usb_retry_after(u, errors);
+}
+
+/* The error path of a completion: count, give the transfer back, retry */
+static void obmf_usb_int_error(struct obmf_usb *u)
+{
+	unsigned int errors = obmf_usb_int_count(u);
+
+	set_bit(OBMF_USB_INT_IDLE, &u->flags);
+	obmf_usb_retry_after(u, errors);
+}
+
+/* The value 1 of an IN event names the interrupt endpoint */
+static void obmf_usb_int_complete(struct urb *urb)
+{
+	struct obmf_usb *u = urb->context;
+
+	switch (urb->status) {
+	case 0:
+		atomic_set(&u->int_errors, 0);
+		obmf_core_rx_notify(u->tp.core, urb->transfer_buffer,
+				    urb->actual_length);
+		break;
+	case -ENOENT:
+	case -ECONNRESET:
+	case -ESHUTDOWN:
+	case -ENODEV:
+		set_bit(OBMF_USB_INT_IDLE, &u->flags);
+		return;
+	case -EPIPE:
+		obmf_count(u->tp.core, OBMF_IF_STALLS);
+		obmf_report(u->tp.core, &u->intf->dev, OBMF_EV_IN_STALL, -1, 1,
+			    0);
+		set_bit(OBMF_USB_STALL_INT, &u->flags);
+		obmf_usb_int_error(u);
+		return;
+	case -EOVERFLOW:
+		obmf_count(u->tp.core, OBMF_IF_RX_URB_ERRORS);
+		obmf_report(u->tp.core, &u->intf->dev, OBMF_EV_IN_OVERFLOW, -1,
+			    urb->transfer_buffer_length, 1);
+		obmf_usb_int_error(u);
+		return;
+	default:
+		dev_dbg_ratelimited(&u->intf->dev, "interrupt in error: %pe\n",
+				    ERR_PTR(urb->status));
+		obmf_count(u->tp.core, OBMF_IF_RX_URB_ERRORS);
+		obmf_usb_int_error(u);
+		return;
+	}
+	obmf_usb_int_submit(u, GFP_ATOMIC);
+}
+
+/* A cancel of a reading transfer; a KUnit case stands in for the USB core */
+static void obmf_usb_kill(struct obmf_usb *u, struct urb *urb)
+{
+	KUNIT_STATIC_STUB_REDIRECT(obmf_usb_kill, u, urb);
+	usb_kill_urb(urb);
+}
+
+/* A KUnit case stands in for the USB core here */
+static int obmf_usb_rx_clear_halt(struct obmf_usb *u)
+{
+	KUNIT_STATIC_STUB_REDIRECT(obmf_usb_rx_clear_halt, u);
+	return usb_clear_halt(u->udev, u->in_pipe);
+}
+
+/* A KUnit case stands in for the USB core here */
+static int obmf_usb_int_clear_halt(struct obmf_usb *u)
+{
+	KUNIT_STATIC_STUB_REDIRECT(obmf_usb_int_clear_halt, u);
+	return usb_clear_halt(u->udev, u->int_pipe);
+}
+
+/*
+ * The retry work's part for interrupt IN: clear a halt, then resubmit.
+ * Nothing once reading has stopped: the endpoint is not read again.
+ */
+static void obmf_usb_int_recover(struct obmf_usb *u)
+{
+	int ret;
+
+	if (!obmf_usb_reading(u))
+		return;
+	if (test_and_clear_bit(OBMF_USB_STALL_INT, &u->flags)) {
+		obmf_usb_kill(u, u->int_urb);
+		ret = obmf_usb_int_clear_halt(u);
+		if (ret) {
+			if (ret != -ENODEV)
+				obmf_report(u->tp.core, &u->intf->dev,
+					    OBMF_EV_IN_CLEAR_HALT, -1, ret, 1);
+			obmf_count(u->tp.core, OBMF_IF_RX_URB_ERRORS);
+			set_bit(OBMF_USB_STALL_INT, &u->flags);
+			obmf_usb_int_retry(u);
+			return;
+		}
+	}
+	if (test_and_clear_bit(OBMF_USB_INT_IDLE, &u->flags))
+		obmf_usb_int_submit(u, GFP_KERNEL);
+}
+
+/*
  * OBMF-ICP over USB 1.0, 8.2: clear a bulk OUT halt. Sends fail with
  * -EPIPE from the stall until the clear succeeds, and the transfers
  * queued behind the stalled one are cancelled first, so the endpoint is
@@ -322,10 +511,14 @@ static void obmf_usb_recover(struct work_struct *work)
 		obmf_usb_clear_out(u);
 	if (test_bit(OBMF_USB_FAILED, &u->flags))
 		return;
+	if (u->int_urb)
+		obmf_usb_int_recover(u);
+	if (test_bit(OBMF_USB_FAILED, &u->flags))
+		return;
 	if (test_and_clear_bit(OBMF_USB_STALL_IN, &u->flags)) {
 		for (i = 0; i < OBMF_USB_RX_URBS; i++)
-			usb_kill_urb(u->rx_urb[i]);
-		ret = usb_clear_halt(u->udev, u->in_pipe);
+			obmf_usb_kill(u, u->rx_urb[i]);
+		ret = obmf_usb_rx_clear_halt(u);
 		if (ret) {
 			if (ret != -ENODEV)
 				obmf_report(u->tp.core, &u->intf->dev,
@@ -337,7 +530,7 @@ static void obmf_usb_recover(struct work_struct *work)
 		}
 	}
 	for (i = 0; i < OBMF_USB_RX_URBS; i++)
-		if (test_bit(i, &u->rx_idle))
+		if (test_and_clear_bit(i, &u->rx_idle))
 			obmf_usb_rx_submit(u, i, GFP_KERNEL);
 }
 
@@ -531,20 +724,42 @@ static int obmf_usb_send(struct obmf_transport *tp, const void *buf, size_t len,
 	return ret;
 }
 
+/*
+ * Submits each reading transfer that is idle. The retry work, enabled
+ * before a resume starts and queued by a bulk IN error during the start,
+ * may submit one first: whichever clears its idle bit submits it.
+ *
+ * To clear a bulk IN halt the work kills both transfers, and a
+ * submission in progress that its kill meets fails with -EPERM. That
+ * transfer goes back to the work, which submits it after the clear. The
+ * quiesce and the stops kill too, but never during a start: each runs
+ * with the USB device locked, as the start does. So -EPERM fails the
+ * start only once reading has stopped, which here means the transport
+ * has failed.
+ */
 static int obmf_usb_start(struct obmf_transport *tp)
 {
 	struct obmf_usb *u = to_obmf_usb(tp);
 	int i, ret;
 
 	for (i = 0; i < OBMF_USB_RX_URBS; i++) {
-		clear_bit(i, &u->rx_idle);
-		ret = usb_submit_urb(u->rx_urb[i], GFP_KERNEL);
-		if (ret) {
-			set_bit(i, &u->rx_idle);
+		if (!test_and_clear_bit(i, &u->rx_idle))
+			continue;
+		ret = obmf_usb_rx_urb_submit(u, i, GFP_KERNEL);
+		if (!ret)
+			continue;
+		set_bit(i, &u->rx_idle);
+		if (ret != -EPERM || !obmf_usb_reading(u))
 			return ret;
-		}
+		/* A run already queued takes it as well */
+		queue_delayed_work(system_dfl_wq, &u->recover, 0);
 	}
-	return 0;
+	if (!u->int_urb || !test_and_clear_bit(OBMF_USB_INT_IDLE, &u->flags))
+		return 0;
+	ret = obmf_usb_int_urb_submit(u, GFP_KERNEL);
+	if (ret)
+		set_bit(OBMF_USB_INT_IDLE, &u->flags);
+	return ret;
 }
 
 static void obmf_usb_stop(struct obmf_transport *tp)
@@ -558,6 +773,7 @@ static void obmf_usb_stop(struct obmf_transport *tp)
 	disable_delayed_work_sync(&u->recover);
 	for (i = 0; i < OBMF_USB_RX_URBS; i++)
 		usb_poison_urb(u->rx_urb[i]);
+	usb_poison_urb(u->int_urb);
 	usb_poison_anchored_urbs(&u->tx_anchor);
 }
 
@@ -576,6 +792,7 @@ static void obmf_usb_stop_rx(struct obmf_transport *tp)
 	set_bit(OBMF_USB_RX_STOPPED, &u->flags);
 	for (i = 0; i < OBMF_USB_RX_URBS; i++)
 		usb_poison_urb(u->rx_urb[i]);
+	usb_poison_urb(u->int_urb);
 }
 
 static void obmf_usb_quiesce(struct obmf_transport *tp)
@@ -587,7 +804,8 @@ static void obmf_usb_quiesce(struct obmf_transport *tp)
 		set_bit(OBMF_USB_QUIESCED, &u->flags);
 	disable_delayed_work_sync(&u->recover);
 	for (i = 0; i < OBMF_USB_RX_URBS; i++)
-		usb_kill_urb(u->rx_urb[i]);
+		obmf_usb_kill(u, u->rx_urb[i]);
+	obmf_usb_kill(u, u->int_urb);
 	/* Each send in flight ends within its own timeout */
 	wait_event(u->tx_idle, obmf_usb_tx_idle(u));
 }
@@ -599,7 +817,9 @@ static int obmf_usb_resume_rx(struct obmf_transport *tp)
 
 	clear_bit(OBMF_USB_QUIESCED, &u->flags);
 	clear_bit(OBMF_USB_STALL_IN, &u->flags);
+	clear_bit(OBMF_USB_STALL_INT, &u->flags);
 	atomic_set(&u->errors, 0);
+	atomic_set(&u->int_errors, 0);
 	enable_delayed_work(&u->recover);
 	/* A failed core stays failed until the interface is bound again */
 	if (test_bit(OBMF_USB_FAILED, &u->flags))
@@ -682,6 +902,9 @@ static void obmf_usb_free(struct obmf_usb *u)
 			kfree(u->rx_urb[i]->transfer_buffer);
 		usb_free_urb(u->rx_urb[i]);
 	}
+	if (u->int_urb)
+		kfree(u->int_urb->transfer_buffer);
+	usb_free_urb(u->int_urb);
 	/* A queued release frees itself */
 	if (!u->released)
 		kfree(u->release);
@@ -690,7 +913,10 @@ static void obmf_usb_free(struct obmf_usb *u)
 
 DEFINE_FREE(obmf_usb, struct obmf_usb *, obmf_usb_free(_T))
 
-static int obmf_usb_alloc_urbs(struct obmf_usb *u)
+/* @int_ep: the interrupt IN endpoint to read, of @int_len bytes, or NULL */
+static int obmf_usb_alloc_urbs(struct obmf_usb *u,
+			       const struct usb_host_endpoint *int_ep,
+			       size_t int_len)
 {
 	void *buf;
 	int i;
@@ -704,7 +930,27 @@ static int obmf_usb_alloc_urbs(struct obmf_usb *u)
 			return -ENOMEM;
 		usb_fill_bulk_urb(u->rx_urb[i], u->udev, u->in_pipe, buf,
 				  u->rx_len, obmf_usb_rx_complete, u);
+		set_bit(i, &u->rx_idle);
 	}
+	if (!int_ep)
+		return 0;
+	u->int_urb = usb_alloc_urb(0, GFP_KERNEL);
+	if (!u->int_urb)
+		return -ENOMEM;
+	/*
+	 * One message per transfer (OBMF-ICP over USB 1.0, 6). Above one
+	 * packet, a transfer ends at a short packet or a full buffer, so this
+	 * relies on the device ending a message that fills its last packet
+	 * with a zero-length packet, as on bulk IN; the binding defines that
+	 * packet for bulk endpoints only.
+	 */
+	buf = kmalloc(int_len, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	u->int_pipe = usb_rcvintpipe(u->udev, usb_endpoint_num(&int_ep->desc));
+	usb_fill_int_urb(u->int_urb, u->udev, u->int_pipe, buf, int_len,
+			 obmf_usb_int_complete, u, int_ep->desc.bInterval);
+	set_bit(OBMF_USB_INT_IDLE, &u->flags);
 	return 0;
 }
 
@@ -789,15 +1035,62 @@ static int obmf_usb_limits(struct usb_interface *intf,
 	return 0;
 }
 
+/*
+ * OBMF-ICP over USB 1.0, 5.2: wMaxRdInterruptSize "SHALL fit into single
+ * Interrupt IN transfer size", and is 0 without the endpoint. The first
+ * interrupt IN endpoint is read when the size is non-zero and fits what
+ * the endpoint moves in one service interval; otherwise it is left
+ * unread, with a warning. The functional descriptor is already checked.
+ */
+static const struct usb_host_endpoint *
+obmf_usb_int_in(struct usb_interface *intf, const struct obmf_usb_profile *pf,
+		size_t *len)
+{
+	struct usb_host_interface *alt = intf->cur_altsetting;
+	const struct usb_host_endpoint *ep = NULL;
+	u32 fit;
+	u16 rd;
+	int i;
+
+	if (!pf->func_desc)
+		return NULL;
+	rd = le16_to_cpu(obmf_usb_func_desc(alt)->max_rd_interrupt_size);
+	for (i = 0; i < alt->desc.bNumEndpoints && !ep; i++)
+		if (usb_endpoint_is_int_in(&alt->endpoint[i].desc))
+			ep = &alt->endpoint[i];
+	if (!ep) {
+		if (rd)
+			dev_warn(&intf->dev,
+				 "wMaxRdInterruptSize %u without an interrupt in endpoint\n",
+				 rd);
+		return NULL;
+	}
+	if (!rd) {
+		dev_warn(&intf->dev,
+			 "interrupt in endpoint with wMaxRdInterruptSize 0, not read\n");
+		return NULL;
+	}
+	fit = usb_endpoint_max_periodic_payload(interface_to_usbdev(intf), ep);
+	if (rd > fit) {
+		dev_warn(&intf->dev,
+			 "wMaxRdInterruptSize %u over the interrupt in endpoint's %u bytes, not read\n",
+			 rd, fit);
+		return NULL;
+	}
+	*len = rd;
+	return ep;
+}
+
 static int obmf_usb_probe(struct usb_interface *intf,
 			  const struct usb_device_id *id)
 {
 	const struct obmf_usb_proto *proto = (const void *)id->driver_info;
 	struct usb_endpoint_descriptor *in, *out;
+	const struct usb_host_endpoint *int_ep;
 	const struct obmf_usb_profile *pf;
 	struct obmf_transport tp = {};
+	size_t rx_len, int_len = 0;
 	struct obmf_core *core;
-	size_t rx_len;
 	int ret;
 
 	/* A dynamic ID (new_id) without a reference ID has none */
@@ -812,6 +1105,7 @@ static int obmf_usb_probe(struct usb_interface *intf,
 	ret = obmf_usb_limits(intf, pf, in, out, &tp, &rx_len);
 	if (ret)
 		return ret;
+	int_ep = obmf_usb_int_in(intf, pf, &int_len);
 
 	struct obmf_usb *u __free(obmf_usb) = kzalloc_obj(*u, GFP_KERNEL);
 	if (!u)
@@ -848,7 +1142,7 @@ static int obmf_usb_probe(struct usb_interface *intf,
 	u->rx_len = rx_len;
 	u->zlp = pf->zlp;
 
-	ret = obmf_usb_alloc_urbs(u);
+	ret = obmf_usb_alloc_urbs(u, int_ep, int_len);
 	if (ret)
 		return ret;
 	usb_set_intfdata(intf, &u->tp);
@@ -1630,6 +1924,7 @@ static void obmf_usb_test_rx_urbs(struct kunit *test, struct obmf_usb *u)
 		usb_fill_bulk_urb(urb, NULL, 0, NULL, 0, obmf_usb_rx_complete,
 				  u);
 		u->rx_urb[i] = urb;
+		set_bit(i, &u->rx_idle);
 	}
 }
 
@@ -1760,6 +2055,1093 @@ static void obmf_usb_test_tx_stop(struct kunit *test)
 	cancel_delayed_work_sync(&u->recover);
 }
 
+/* The bit of obmf_usb_test_io.live for the interrupt IN transfer */
+#define OBMF_USB_TEST_INT OBMF_USB_RX_URBS
+
+/* What the stand-in USB core did with the transport's transfers */
+struct obmf_usb_test_io {
+	unsigned int rx_submits;
+	unsigned int int_submits;
+	unsigned int rx_clears;
+	int rx_clear_ret;
+	/* what a bulk IN submission the core would take returns */
+	int rx_ret;
+	unsigned int clears;
+	int clear_ret;
+	/* what an interrupt IN submission the core would take returns */
+	int int_ret;
+	/* transfers queued: bit per bulk IN, OBMF_USB_TEST_INT */
+	unsigned long live;
+	/* submissions refused because the transfer was queued */
+	unsigned int busy;
+	/* transfers in their submission, at its point */
+	unsigned long held;
+	/* transfers a kill met in their submission, which then fails */
+	unsigned long rejected;
+	/* submissions refused for a kill that met them */
+	unsigned int refused;
+	unsigned int rx_kills;
+	unsigned int int_kills;
+	/* transfers a kill finds completed good, bulk IN ones with no data */
+	unsigned long kill_good;
+	/* what a killed interrupt IN transfer in @kill_good had received */
+	const u8 *kill_msg;
+	size_t kill_len;
+	/* bulk IN transfers that stall at the retry work's point */
+	unsigned long stall;
+	/* the retry work runs within this submission point; 0: never */
+	unsigned int work_at;
+	unsigned int points;
+};
+
+/*
+ * A submission point: the retry work may run here, as if from its queue,
+ * after the stalls that queued it
+ */
+static void obmf_usb_test_io_point(struct obmf_usb *u)
+{
+	struct obmf_usb_test_io *io = kunit_get_current_test()->priv;
+	struct urb *urb;
+	int i;
+
+	if (++io->points != io->work_at)
+		return;
+	for (i = 0; i < OBMF_USB_RX_URBS; i++) {
+		if (!test_bit(i, &io->stall) ||
+		    !test_and_clear_bit(i, &io->live))
+			continue;
+		urb = u->rx_urb[i];
+		urb->status = -EPIPE;
+		urb->actual_length = 0;
+		urb->complete(urb);
+	}
+	/* The run queued is the one that runs here */
+	cancel_delayed_work(&u->recover);
+	obmf_usb_recover(&u->recover.work);
+}
+
+/*
+ * The USB core refuses a poisoned transfer, one a kill met in its
+ * submission (usb_hcd_link_urb_to_ep(), drivers/usb/core/hcd.c:1133-1136
+ * @ v7.3), and one that is queued (usb_submit_urb(), urb.c:378-381)
+ */
+static int obmf_usb_test_io_rx(struct obmf_usb *u, int i, gfp_t gfp)
+{
+	struct obmf_usb_test_io *io = kunit_get_current_test()->priv;
+
+	set_bit(i, &io->held);
+	obmf_usb_test_io_point(u);
+	clear_bit(i, &io->held);
+	if (test_and_clear_bit(i, &io->rejected)) {
+		io->refused++;
+		return -EPERM;
+	}
+	if (atomic_read(&u->rx_urb[i]->reject))
+		return -EPERM;
+	if (test_bit(i, &io->live)) {
+		io->busy++;
+		return -EBUSY;
+	}
+	if (io->rx_ret)
+		return io->rx_ret;
+	io->rx_submits++;
+	set_bit(i, &io->live);
+	return 0;
+}
+
+/*
+ * usb_kill_urb(): a queued transfer completes with -ENOENT, or with what
+ * it had already received, before the kill returns; a submission in
+ * progress fails, as the kill waits for it with the transfer's reject
+ * count raised (urb.c:708-718 @ v7.3)
+ */
+static void obmf_usb_test_io_kill(struct obmf_usb *u, struct urb *urb)
+{
+	struct obmf_usb_test_io *io = kunit_get_current_test()->priv;
+	bool is_int = urb == u->int_urb;
+	int bit = is_int ? OBMF_USB_TEST_INT : obmf_usb_rx_index(u, urb);
+
+	if (is_int)
+		io->int_kills++;
+	else
+		io->rx_kills++;
+	if (test_bit(bit, &io->held))
+		set_bit(bit, &io->rejected);
+	if (!test_and_clear_bit(bit, &io->live))
+		return;
+	urb->status = test_bit(bit, &io->kill_good) ? 0 : -ENOENT;
+	urb->actual_length = 0;
+	if (is_int && !urb->status && io->kill_msg) {
+		memcpy(urb->transfer_buffer, io->kill_msg, io->kill_len);
+		urb->actual_length = io->kill_len;
+	}
+	urb->complete(urb);
+}
+
+static int obmf_usb_test_io_rx_clear(struct obmf_usb *u)
+{
+	struct obmf_usb_test_io *io = kunit_get_current_test()->priv;
+
+	io->rx_clears++;
+	return io->rx_clear_ret;
+}
+
+/*
+ * A transport with both bulk IN transfers, idle, its USB core stubbed:
+ * submissions, cancels and clears of a halt are counted in @io, and a
+ * transfer whose reject count is raised is refused
+ */
+static struct obmf_usb *obmf_usb_test_rx_io(struct kunit *test,
+					    struct obmf_usb_test_io *io)
+{
+	struct obmf_usb *u = obmf_usb_test_tx(test);
+	struct obmf_core *core = u->tp.core;
+
+	*io = (struct obmf_usb_test_io){};
+	test->priv = io;
+	core->tp = &u->tp;
+	core->dev = &u->intf->dev;
+	init_waitqueue_head(&core->state_wq);
+	core->wq = system_dfl_wq;
+	INIT_WORK(&core->fail_work, obmf_usb_test_fail_fn);
+	INIT_WORK(&core->state_work, obmf_usb_test_state_fn);
+	core->state = OBMF_LIVE;
+	atomic_set(&obmf_usb_test_fail_runs, 0);
+	atomic_set(&obmf_usb_test_state_runs, 0);
+	obmf_usb_test_rx_urbs(test, u);
+	kunit_activate_static_stub(test, obmf_usb_rx_urb_submit,
+				   obmf_usb_test_io_rx);
+	kunit_activate_static_stub(test, obmf_usb_kill, obmf_usb_test_io_kill);
+	kunit_activate_static_stub(test, obmf_usb_rx_clear_halt,
+				   obmf_usb_test_io_rx_clear);
+	return u;
+}
+
+KUNIT_DEFINE_ACTION_WRAPPER(obmf_usb_test_free, obmf_usb_free,
+			    struct obmf_usb *);
+
+/*
+ * The bulk IN transfers obmf_usb_probe() allocates are idle, so the start
+ * at bind submits both
+ */
+static void obmf_usb_test_rx_alloc(struct kunit *test)
+{
+	struct obmf_usb_test_io io = {};
+	struct usb_device *udev;
+	struct obmf_usb *u;
+	int ret;
+
+	udev = kunit_kzalloc(test, sizeof(*udev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, udev);
+	u = kzalloc_obj(*u, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, u);
+	ret = kunit_add_action_or_reset(test, obmf_usb_test_free, u);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	u->udev = udev;
+	u->rx_len = 64;
+	test->priv = &io;
+	kunit_activate_static_stub(test, obmf_usb_rx_urb_submit,
+				   obmf_usb_test_io_rx);
+	KUNIT_ASSERT_EQ(test, obmf_usb_alloc_urbs(u, NULL, 0), 0);
+	KUNIT_EXPECT_EQ(test, obmf_usb_start(&u->tp), 0);
+	KUNIT_EXPECT_EQ(test, io.rx_submits, OBMF_USB_RX_URBS);
+	KUNIT_EXPECT_EQ(test, io.live, GENMASK(OBMF_USB_RX_URBS - 1, 0));
+	KUNIT_EXPECT_EQ(test, u->rx_idle, 0);
+}
+
+/*
+ * Whichever path clears a bulk IN transfer's idle bit submits it. The
+ * retry work, run while a resume's start is held in its first submission
+ * (as a bulk IN error during the start queues it), takes the transfer
+ * still idle; the start leaves it to the work and succeeds, and no
+ * transfer is submitted twice.
+ */
+static void obmf_usb_test_rx_own(struct kunit *test)
+{
+	struct obmf_usb_test_io io;
+	struct obmf_usb *u = obmf_usb_test_rx_io(test, &io);
+
+	KUNIT_ASSERT_EQ(test, obmf_usb_start(&u->tp), 0);
+	obmf_usb_quiesce(&u->tp);
+	KUNIT_EXPECT_EQ(test, io.live, 0);
+	KUNIT_EXPECT_EQ(test, u->rx_idle, GENMASK(OBMF_USB_RX_URBS - 1, 0));
+
+	io.points = 0;
+	io.work_at = 1;
+	KUNIT_EXPECT_EQ(test, obmf_usb_resume_rx(&u->tp), 0);
+	KUNIT_EXPECT_EQ(test, io.points, OBMF_USB_RX_URBS);
+	KUNIT_EXPECT_EQ(test, io.rx_submits, 2 * OBMF_USB_RX_URBS);
+	KUNIT_EXPECT_EQ(test, io.busy, 0);
+	KUNIT_EXPECT_EQ(test, u->rx_idle, 0);
+	cancel_delayed_work_sync(&u->recover);
+}
+
+/*
+ * A bulk IN transfer that completed good while the quiesce cancelled it:
+ * what it received is delivered, it is not queued again, and it is idle,
+ * so the resume submits it with the other one
+ */
+static void obmf_usb_test_rx_quiesce(struct kunit *test)
+{
+	struct obmf_usb_test_io io;
+	struct obmf_usb *u = obmf_usb_test_rx_io(test, &io);
+	long n;
+
+	KUNIT_ASSERT_EQ(test, obmf_usb_start(&u->tp), 0);
+	io.kill_good = BIT(0);
+	obmf_usb_quiesce(&u->tp);
+	KUNIT_EXPECT_EQ(test, io.rx_kills, OBMF_USB_RX_URBS);
+	KUNIT_EXPECT_EQ(test, io.live, 0);
+	KUNIT_EXPECT_EQ(test, io.rx_submits, OBMF_USB_RX_URBS);
+	/* No data: the core counts a message too short */
+	n = atomic_long_read(&u->tp.core->cnt[OBMF_IF_RX_MALFORMED]);
+	KUNIT_EXPECT_EQ(test, n, 1);
+	KUNIT_EXPECT_EQ(test, u->rx_idle, GENMASK(OBMF_USB_RX_URBS - 1, 0));
+
+	KUNIT_EXPECT_EQ(test, obmf_usb_resume_rx(&u->tp), 0);
+	KUNIT_EXPECT_EQ(test, io.rx_submits, 2 * OBMF_USB_RX_URBS);
+	KUNIT_EXPECT_EQ(test, io.busy, 0);
+	KUNIT_EXPECT_EQ(test, u->rx_idle, 0);
+	cancel_delayed_work_sync(&u->recover);
+}
+
+static atomic_t obmf_usb_test_retry_runs;
+
+/* The retry work as its queue runs it, counted only */
+static void obmf_usb_test_retry_fn(struct work_struct *work)
+{
+	atomic_inc(&obmf_usb_test_retry_runs);
+}
+
+/*
+ * obmf_usb_test_rx_io() with a USB device and the retry work's queued
+ * runs counted: the stand-in core runs the work at its points
+ */
+static struct obmf_usb *obmf_usb_test_rx_halt_io(struct kunit *test,
+						 struct obmf_usb_test_io *io)
+{
+	struct obmf_usb *u = obmf_usb_test_rx_io(test, io);
+
+	u->udev = kunit_kzalloc(test, sizeof(*u->udev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, u->udev);
+	INIT_DELAYED_WORK(&u->recover, obmf_usb_test_retry_fn);
+	atomic_set(&obmf_usb_test_retry_runs, 0);
+	return u;
+}
+
+/*
+ * The first bulk IN transfer stalls, and the retry work runs while the
+ * start is held in its submission of the second: the work's kill for
+ * the halt clear makes that submission fail with -EPERM. The start
+ * hands the transfer back to the work, queues it and succeeds, at bind
+ * and at resume, and the work's next run submits it. After a failed
+ * clear the work's own retry, 250 ms later, is left as it is. Once the
+ * work has failed the transport, the start returns the -EPERM; any other
+ * refusal fails it, with nothing queued.
+ */
+static void obmf_usb_test_rx_halt(struct kunit *test)
+{
+	const unsigned long all = GENMASK(OBMF_USB_RX_URBS - 1, 0);
+	unsigned int submits, kills;
+	struct obmf_usb_test_io io;
+	struct obmf_usb *u;
+	const char *at;
+	int k, ret;
+
+	for (k = 0; k < 2; k++) {
+		at = k ? "resume" : "bind";
+		u = obmf_usb_test_rx_halt_io(test, &io);
+		if (k) {
+			KUNIT_ASSERT_EQ(test, obmf_usb_start(&u->tp), 0);
+			obmf_usb_quiesce(&u->tp);
+		}
+		submits = io.rx_submits;
+		kills = io.rx_kills;
+		io.points = 0;
+		io.stall = BIT(0);
+		io.work_at = 2;
+		ret = k ? obmf_usb_resume_rx(&u->tp) : obmf_usb_start(&u->tp);
+		KUNIT_EXPECT_EQ_MSG(test, ret, 0, "%s", at);
+		KUNIT_EXPECT_EQ_MSG(test, io.rx_kills, kills + OBMF_USB_RX_URBS,
+				    "%s", at);
+		KUNIT_EXPECT_EQ_MSG(test, io.rx_clears, 1, "%s", at);
+		KUNIT_EXPECT_EQ_MSG(test, io.refused, 1, "%s", at);
+		KUNIT_EXPECT_EQ_MSG(test, io.rx_submits, submits + 2, "%s", at);
+		KUNIT_EXPECT_EQ_MSG(test, io.live, BIT(0), "%s", at);
+		KUNIT_EXPECT_EQ_MSG(test, u->rx_idle, BIT(1), "%s", at);
+		flush_delayed_work(&u->recover);
+		ret = atomic_read(&obmf_usb_test_retry_runs);
+		KUNIT_EXPECT_EQ_MSG(test, ret, 1, "%s", at);
+
+		/* That run, on this thread */
+		obmf_usb_recover(&u->recover.work);
+		KUNIT_EXPECT_EQ_MSG(test, io.rx_submits, submits + 3, "%s", at);
+		KUNIT_EXPECT_EQ_MSG(test, io.live, all, "%s", at);
+		KUNIT_EXPECT_EQ_MSG(test, u->rx_idle, 0, "%s", at);
+		KUNIT_EXPECT_EQ_MSG(test, io.busy, 0, "%s", at);
+		cancel_delayed_work_sync(&u->recover);
+	}
+
+	/* A failed clear keeps its later retry, which takes the transfer */
+	u = obmf_usb_test_rx_halt_io(test, &io);
+	io.rx_clear_ret = -EPROTO;
+	io.stall = BIT(0);
+	io.work_at = 2;
+	KUNIT_EXPECT_EQ(test, obmf_usb_start(&u->tp), 0);
+	KUNIT_EXPECT_EQ(test, io.refused, 1);
+	KUNIT_EXPECT_EQ(test, u->rx_idle, all);
+	KUNIT_EXPECT_TRUE(test, test_bit(OBMF_USB_STALL_IN, &u->flags));
+	KUNIT_EXPECT_TRUE(test, timer_pending(&u->recover.timer));
+	cancel_delayed_work_sync(&u->recover);
+
+	/* The clear fails the transport: the tenth bulk IN error in a row */
+	u = obmf_usb_test_rx_halt_io(test, &io);
+	atomic_set(&u->errors, OBMF_USB_MAX_ERRORS - 2);
+	io.rx_clear_ret = -EPROTO;
+	io.stall = BIT(0);
+	io.work_at = 2;
+	KUNIT_EXPECT_EQ(test, obmf_usb_start(&u->tp), -EPERM);
+	KUNIT_EXPECT_TRUE(test, test_bit(OBMF_USB_FAILED, &u->flags));
+	KUNIT_EXPECT_EQ(test, io.refused, 1);
+	KUNIT_EXPECT_EQ(test, u->rx_idle, all);
+	flush_delayed_work(&u->recover);
+	KUNIT_EXPECT_EQ(test, atomic_read(&obmf_usb_test_retry_runs), 0);
+	flush_work(&u->tp.core->fail_work);
+	flush_work(&u->tp.core->state_work);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(u->tp.core->state), OBMF_FAILED);
+
+	u = obmf_usb_test_rx_halt_io(test, &io);
+	io.rx_ret = -ENOMEM;
+	KUNIT_EXPECT_EQ(test, obmf_usb_start(&u->tp), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, u->rx_idle, all);
+	KUNIT_EXPECT_EQ(test, io.rx_submits, 0);
+	flush_delayed_work(&u->recover);
+	KUNIT_EXPECT_EQ(test, atomic_read(&obmf_usb_test_retry_runs), 0);
+}
+
+/* An OBMF-ICP interface: bulk IN 1, bulk OUT 2, interrupt IN 3 */
+struct obmf_usb_test_intf3 {
+	struct usb_interface *intf;
+	struct usb_device *udev;
+	struct usb_host_endpoint *ep;
+	struct obmf_usb_func_desc *d;
+};
+
+static void obmf_usb_test_intf3(struct kunit *test,
+				struct obmf_usb_test_intf3 *t)
+{
+	t->intf = obmf_usb_test_intf(test);
+	t->udev = kunit_kzalloc(test, sizeof(*t->udev), GFP_KERNEL);
+	t->ep = kunit_kcalloc(test, 3, sizeof(*t->ep), GFP_KERNEL);
+	t->d = kunit_kzalloc(test, sizeof(*t->d), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t->udev);
+	KUNIT_ASSERT_NOT_NULL(test, t->ep);
+	KUNIT_ASSERT_NOT_NULL(test, t->d);
+	t->udev->speed = USB_SPEED_HIGH;
+	t->intf->dev.parent = &t->udev->dev;
+	t->ep[0].desc.bEndpointAddress = USB_DIR_IN | 1;
+	t->ep[0].desc.bmAttributes = USB_ENDPOINT_XFER_BULK;
+	t->ep[0].desc.wMaxPacketSize = cpu_to_le16(512);
+	t->ep[1].desc.bEndpointAddress = USB_DIR_OUT | 2;
+	t->ep[1].desc.bmAttributes = USB_ENDPOINT_XFER_BULK;
+	t->ep[1].desc.wMaxPacketSize = cpu_to_le16(512);
+	t->ep[2].desc.bEndpointAddress = USB_DIR_IN | 3;
+	t->ep[2].desc.bmAttributes = USB_ENDPOINT_XFER_INT;
+	t->ep[2].desc.wMaxPacketSize = cpu_to_le16(64);
+	t->ep[2].desc.bInterval = 4;
+	t->intf->cur_altsetting->endpoint = t->ep;
+	t->intf->cur_altsetting->desc.bNumEndpoints = 3;
+	t->d->length = sizeof(*t->d);
+	t->d->descriptor_type = USB_DT_CS_INTERFACE;
+	t->d->descriptor_subtype = OBMF_USB_FUNCTIONAL;
+	t->d->max_wr_transfer_size = cpu_to_le16(512);
+	t->d->max_rd_transfer_size = cpu_to_le16(512);
+	t->d->bcd_obmf_version = cpu_to_le16(0x0100);
+	t->intf->cur_altsetting->extra = (u8 *)t->d;
+	t->intf->cur_altsetting->extralen = sizeof(*t->d);
+}
+
+/*
+ * OBMF-ICP over USB 1.0, 5.2: the interrupt IN endpoint is read when
+ * wMaxRdInterruptSize is non-zero and fits what the endpoint moves per
+ * service interval: a high-bandwidth or SuperSpeed endpoint fits more
+ * than one packet. A size of 0 with the endpoint, a size that does not
+ * fit, and a size without the endpoint are one warning each, the
+ * endpoint unread; no endpoint and a size of 0 is no line, as is an
+ * interface without the functional descriptor (another protocol's).
+ */
+static void obmf_usb_test_int_endpoint(struct kunit *test)
+{
+	static const struct {
+		enum usb_device_speed speed;
+		u16 maxp, per_interval, rd;
+		u8 eps;
+		bool read;
+		const char *line;
+	} vecs[] = {
+		{ USB_SPEED_HIGH, 64, 0, 64, 3, true, NULL },
+		{ USB_SPEED_HIGH, 64, 0, 63, 3, true, NULL },
+		{ USB_SPEED_FULL, 64, 0, 16, 3, true, NULL },
+		{ USB_SPEED_HIGH, 64, 0, 0, 3, false,
+		  "interrupt in endpoint with wMaxRdInterruptSize 0, not read" },
+		{ USB_SPEED_HIGH, 64, 0, 65, 3, false,
+		  "wMaxRdInterruptSize 65 over the interrupt in endpoint's 64 bytes, not read" },
+		{ USB_SPEED_HIGH, 64, 0, 0xffff, 3, false,
+		  "wMaxRdInterruptSize 65535 over the interrupt in endpoint's 64 bytes, not read" },
+		/* Three packets per microframe */
+		{ USB_SPEED_HIGH, 64 | (2 << 11), 0, 192, 3, true, NULL },
+		{ USB_SPEED_HIGH, 64 | (2 << 11), 0, 193, 3, false,
+		  "wMaxRdInterruptSize 193 over the interrupt in endpoint's 192 bytes, not read" },
+		/* As the USB core leaves it: bMaxBurst 2, three packets */
+		{ USB_SPEED_SUPER, 1024, 3072, 2048, 3, true, NULL },
+		{ USB_SPEED_HIGH, 64, 0, 64, 2, false,
+		  "wMaxRdInterruptSize 64 without an interrupt in endpoint" },
+		{ USB_SPEED_HIGH, 64, 0, 0, 2, false, NULL },
+	};
+	static const struct obmf_usb_profile icp = { .func_desc = true };
+	static const struct obmf_usb_profile bare = { .max_packet = 512 };
+	const struct usb_host_endpoint *ep;
+	struct obmf_usb_test_intf3 t;
+	struct obmf_usb_test_lines lines;
+	size_t len;
+	int i, ret;
+
+	if (!IS_ENABLED(CONFIG_PRINTK) || !IS_ENABLED(CONFIG_TRACEPOINTS))
+		kunit_skip(test, "needs CONFIG_PRINTK and CONFIG_TRACEPOINTS");
+	obmf_usb_test_intf3(test, &t);
+	for (i = 0; i < ARRAY_SIZE(vecs); i++) {
+		t.udev->speed = vecs[i].speed;
+		t.ep[2].desc.wMaxPacketSize = cpu_to_le16(vecs[i].maxp);
+		t.ep[2].ss_ep_comp.wBytesPerInterval =
+			cpu_to_le16(vecs[i].per_interval);
+		t.ep[2].ss_ep_comp.bMaxBurst =
+			vecs[i].per_interval ? vecs[i].per_interval / 1024 - 1 :
+					       0;
+		t.intf->cur_altsetting->desc.bNumEndpoints = vecs[i].eps;
+		t.d->max_rd_interrupt_size = cpu_to_le16(vecs[i].rd);
+		lines.text = vecs[i].line ? vecs[i].line :
+					    "wMaxRdInterruptSize";
+		atomic_set(&lines.n, 0);
+		len = 0;
+		ret = register_trace_console(obmf_usb_test_line, &lines);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		ep = obmf_usb_int_in(t.intf, &icp, &len);
+		unregister_trace_console(obmf_usb_test_line, &lines);
+		tracepoint_synchronize_unregister();
+		KUNIT_EXPECT_PTR_EQ_MSG(test, ep,
+					vecs[i].read ? &t.ep[2] : NULL,
+					"vector %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, len, vecs[i].read ? vecs[i].rd : 0,
+				    "vector %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, atomic_read(&lines.n),
+				    vecs[i].line ? 1 : 0, "vector %d", i);
+	}
+
+	t.intf->cur_altsetting->desc.bNumEndpoints = 3;
+	t.intf->cur_altsetting->extra = NULL;
+	t.intf->cur_altsetting->extralen = 0;
+	lines.text = "nterrupt";
+	atomic_set(&lines.n, 0);
+	len = 0;
+	ret = register_trace_console(obmf_usb_test_line, &lines);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ep = obmf_usb_int_in(t.intf, &bare, &len);
+	unregister_trace_console(obmf_usb_test_line, &lines);
+	tracepoint_synchronize_unregister();
+	KUNIT_EXPECT_NULL(test, ep);
+	KUNIT_EXPECT_EQ(test, atomic_read(&lines.n), 0);
+}
+
+/*
+ * The transfers obmf_usb_probe() allocates for the interface: two bulk
+ * IN and, for the endpoint obmf_usb_int_in() took, one interrupt IN
+ * transfer of wMaxRdInterruptSize bytes at the endpoint's interval; none
+ * without that endpoint. Each is marked not queued, so the start submits
+ * it. Freed with the transport.
+ */
+static void obmf_usb_test_int_urb(struct kunit *test)
+{
+	struct obmf_usb_test_intf3 t;
+	struct obmf_usb *u;
+	struct urb *urb;
+	int k;
+
+	obmf_usb_test_intf3(test, &t);
+	for (k = 0; k < 2; k++) {
+		u = kzalloc_obj(*u, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, u);
+		u->udev = t.udev;
+		u->rx_len = 64;
+		KUNIT_EXPECT_EQ(test,
+				obmf_usb_alloc_urbs(u, k ? NULL : &t.ep[2], 48),
+				0);
+		KUNIT_EXPECT_NOT_NULL(test, u->rx_urb[0]);
+		KUNIT_EXPECT_NOT_NULL(test, u->rx_urb[1]);
+		KUNIT_EXPECT_EQ(test, u->rx_idle,
+				GENMASK(OBMF_USB_RX_URBS - 1, 0));
+		urb = u->int_urb;
+		if (k) {
+			KUNIT_EXPECT_NULL(test, urb);
+			KUNIT_EXPECT_FALSE(test, test_bit(OBMF_USB_INT_IDLE,
+							  &u->flags));
+		} else if (!urb) {
+			KUNIT_FAIL(test, "no interrupt IN transfer");
+		} else {
+			KUNIT_EXPECT_EQ(test, urb->pipe,
+					usb_rcvintpipe(t.udev, 3));
+			KUNIT_EXPECT_EQ(test, urb->transfer_buffer_length, 48);
+			KUNIT_EXPECT_NOT_NULL(test, urb->transfer_buffer);
+			KUNIT_EXPECT_TRUE(test, urb->complete ==
+							obmf_usb_int_complete);
+			KUNIT_EXPECT_PTR_EQ(test, urb->context, u);
+			/* High speed: 2^(bInterval - 1) microframes */
+			KUNIT_EXPECT_EQ(test, urb->interval, 8);
+			KUNIT_EXPECT_TRUE(test, test_bit(OBMF_USB_INT_IDLE,
+							 &u->flags));
+		}
+		obmf_usb_free(u);
+	}
+}
+
+static int obmf_usb_test_io_int(struct obmf_usb *u, gfp_t gfp)
+{
+	struct obmf_usb_test_io *io = kunit_get_current_test()->priv;
+
+	set_bit(OBMF_USB_TEST_INT, &io->held);
+	obmf_usb_test_io_point(u);
+	clear_bit(OBMF_USB_TEST_INT, &io->held);
+	if (test_and_clear_bit(OBMF_USB_TEST_INT, &io->rejected)) {
+		io->refused++;
+		return -EPERM;
+	}
+	if (atomic_read(&u->int_urb->reject))
+		return -EPERM;
+	if (test_bit(OBMF_USB_TEST_INT, &io->live)) {
+		io->busy++;
+		return -EBUSY;
+	}
+	if (io->int_ret)
+		return io->int_ret;
+	io->int_submits++;
+	set_bit(OBMF_USB_TEST_INT, &io->live);
+	return 0;
+}
+
+static int obmf_usb_test_io_clear(struct obmf_usb *u)
+{
+	struct obmf_usb_test_io *io = kunit_get_current_test()->priv;
+
+	io->clears++;
+	return io->clear_ret;
+}
+
+/* An interrupt IN transfer with no device, as obmf_usb_probe() fills one */
+static struct urb *obmf_usb_test_int_urb_of(struct kunit *test,
+					    struct obmf_usb *u)
+{
+	struct urb *urb = usb_alloc_urb(0, GFP_KERNEL);
+	void *buf = kunit_kzalloc(test, 64, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, urb);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, obmf_usb_test_free_urb,
+						  urb),
+			0);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	usb_fill_bulk_urb(urb, NULL, 0, buf, 64, obmf_usb_int_complete, u);
+	u->int_urb = urb;
+	set_bit(OBMF_USB_INT_IDLE, &u->flags);
+	return urb;
+}
+
+/*
+ * A transport with both bulk IN transfers and an interrupt IN one, its
+ * USB core stubbed: submissions and clears are counted in @io, and a
+ * transfer whose reject count is raised is refused
+ */
+static struct obmf_usb *obmf_usb_test_int(struct kunit *test,
+					  struct obmf_usb_test_io *io)
+{
+	struct obmf_usb *u = obmf_usb_test_rx_io(test, io);
+
+	obmf_usb_test_int_urb_of(test, u);
+	kunit_activate_static_stub(test, obmf_usb_int_urb_submit,
+				   obmf_usb_test_io_int);
+	kunit_activate_static_stub(test, obmf_usb_int_clear_halt,
+				   obmf_usb_test_io_clear);
+	return u;
+}
+
+/* The interrupt IN transfer ends with @status and @len bytes of @msg */
+static void obmf_usb_test_int_done(struct obmf_usb *u, int status,
+				   const void *msg, size_t len)
+{
+	struct obmf_usb_test_io *io = kunit_get_current_test()->priv;
+	struct urb *urb = u->int_urb;
+
+	clear_bit(OBMF_USB_TEST_INT, &io->live);
+	if (msg)
+		memcpy(urb->transfer_buffer, msg, len);
+	urb->actual_length = len;
+	urb->status = status;
+	obmf_usb_int_complete(urb);
+}
+
+/* Bulk IN transfer @i ends with @status, and no data */
+static void obmf_usb_test_rx_done(struct obmf_usb *u, int i, int status)
+{
+	struct obmf_usb_test_io *io = kunit_get_current_test()->priv;
+	struct urb *urb = u->rx_urb[i];
+
+	clear_bit(i, &io->live);
+	urb->actual_length = 0;
+	urb->status = status;
+	obmf_usb_rx_complete(urb);
+}
+
+static long obmf_usb_test_cnt(struct obmf_usb *u, enum obmf_if_counter c)
+{
+	return atomic_long_read(&u->tp.core->cnt[c]);
+}
+
+static long obmf_usb_test_ev(struct obmf_usb *u, enum obmf_event ev)
+{
+	return atomic_long_read(&u->tp.core->events[ev]);
+}
+
+/* A response from the device on channel 2 */
+static const u8 obmf_usb_test_resp[] = { 2, OBMF_HDR_RQRESP, 1, 0, 0x55 };
+
+/*
+ * A good transfer goes to the core as a notification and the transfer
+ * is queued again at once: a response is dropped and counted, a transfer
+ * shorter than the header is malformed. Neither touches the bulk IN
+ * error count.
+ */
+static void obmf_usb_test_int_rx(struct kunit *test)
+{
+	static const u8 shrt[] = { 2, 0 };
+	struct obmf_usb_test_io io;
+	struct obmf_usb *u = obmf_usb_test_int(test, &io);
+
+	clear_bit(OBMF_USB_INT_IDLE, &u->flags);
+	obmf_usb_test_int_done(u, 0, obmf_usb_test_resp,
+			       sizeof(obmf_usb_test_resp));
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_ev(u, OBMF_EV_NOTIFY_RESPONSE), 1);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 1);
+	KUNIT_EXPECT_FALSE(test, test_bit(OBMF_USB_INT_IDLE, &u->flags));
+
+	obmf_usb_test_int_done(u, 0, shrt, sizeof(shrt));
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_cnt(u, OBMF_IF_RX_MALFORMED), 1);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 2);
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_cnt(u, OBMF_IF_RX_URB_ERRORS), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&u->errors), 0);
+	KUNIT_EXPECT_EQ(test, io.rx_submits, 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&u->recover));
+}
+
+/*
+ * An interrupt IN halt that the device never lets go of: each stall is
+ * counted, marks the halt and schedules its clear, until the tenth in a
+ * row fails the core once; the bulk IN count is untouched
+ */
+static void obmf_usb_test_int_stall(struct kunit *test)
+{
+	struct obmf_usb_test_io io;
+	struct obmf_usb *u = obmf_usb_test_int(test, &io);
+	struct obmf_core *core = u->tp.core;
+	bool pending, failed;
+	int i;
+
+	for (i = 1; i <= OBMF_USB_MAX_ERRORS + 1; i++) {
+		clear_bit(OBMF_USB_INT_IDLE, &u->flags);
+		obmf_usb_test_int_done(u, -EPIPE, NULL, 0);
+		pending = delayed_work_pending(&u->recover);
+		cancel_delayed_work_sync(&u->recover);
+		failed = test_bit(OBMF_USB_FAILED, &u->flags);
+		KUNIT_EXPECT_TRUE_MSG(test,
+				      test_bit(OBMF_USB_STALL_INT, &u->flags),
+				      "stall %d", i);
+		KUNIT_EXPECT_TRUE_MSG(test,
+				      test_bit(OBMF_USB_INT_IDLE, &u->flags),
+				      "stall %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, obmf_usb_test_cnt(u, OBMF_IF_STALLS),
+				    i, "stall %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, pending, i < OBMF_USB_MAX_ERRORS,
+				    "stall %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, failed, i >= OBMF_USB_MAX_ERRORS,
+				    "stall %d", i);
+	}
+	flush_work(&core->fail_work);
+	flush_work(&core->state_work);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(core->state), OBMF_FAILED);
+	KUNIT_EXPECT_EQ(test, atomic_read(&obmf_usb_test_fail_runs), 1);
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_ev(u, OBMF_EV_IN_STALL),
+			OBMF_USB_MAX_ERRORS + 1);
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_ev(u, OBMF_EV_FATAL), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&u->errors), 0);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 0);
+}
+
+/*
+ * Interrupt IN errors count in a run: one more than OBMF_USB_INT_QUIET_MS
+ * after the last starts a new run, as does a good transfer, so errors
+ * spread over hours of an idle endpoint never fail the core. Each is
+ * counted and retried; an overflow is also an event.
+ */
+static void obmf_usb_test_int_quiet(struct kunit *test)
+{
+	struct obmf_usb_test_io io;
+	struct obmf_usb *u = obmf_usb_test_int(test, &io);
+	unsigned long quiet = msecs_to_jiffies(OBMF_USB_INT_QUIET_MS);
+
+	obmf_usb_test_int_done(u, -EPROTO, NULL, 0);
+	obmf_usb_test_int_done(u, -EOVERFLOW, NULL, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&u->int_errors), 2);
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_ev(u, OBMF_EV_IN_OVERFLOW), 1);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&u->recover));
+	KUNIT_EXPECT_FALSE(test, test_bit(OBMF_USB_STALL_INT, &u->flags));
+
+	WRITE_ONCE(u->int_error_at, jiffies - quiet - HZ);
+	obmf_usb_test_int_done(u, -EPROTO, NULL, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&u->int_errors), 1);
+	obmf_usb_test_int_done(u, -EILSEQ, NULL, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&u->int_errors), 2);
+
+	obmf_usb_test_int_done(u, 0, obmf_usb_test_resp,
+			       sizeof(obmf_usb_test_resp));
+	KUNIT_EXPECT_EQ(test, atomic_read(&u->int_errors), 0);
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_cnt(u, OBMF_IF_RX_URB_ERRORS), 4);
+	KUNIT_EXPECT_FALSE(test, test_bit(OBMF_USB_FAILED, &u->flags));
+	cancel_delayed_work_sync(&u->recover);
+}
+
+/*
+ * The retry work clears an interrupt IN halt, then queues the transfer
+ * again; a failed clear is counted, logged unless the device is gone,
+ * kept marked and retried, with nothing queued. An error that is no
+ * stall is queued again with no clear. Bulk IN is left as it is.
+ */
+static void obmf_usb_test_int_recover(struct kunit *test)
+{
+	struct obmf_usb_test_io io;
+	struct obmf_usb *u = obmf_usb_test_int(test, &io);
+
+	/* Both bulk IN transfers queued */
+	u->rx_idle = 0;
+	obmf_usb_test_int_done(u, -EPIPE, NULL, 0);
+	cancel_delayed_work_sync(&u->recover);
+	obmf_usb_recover(&u->recover.work);
+	KUNIT_EXPECT_EQ(test, io.clears, 1);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 1);
+	KUNIT_EXPECT_FALSE(test, test_bit(OBMF_USB_STALL_INT, &u->flags));
+	KUNIT_EXPECT_FALSE(test, test_bit(OBMF_USB_INT_IDLE, &u->flags));
+
+	io.clear_ret = -EPROTO;
+	obmf_usb_test_int_done(u, -EPIPE, NULL, 0);
+	cancel_delayed_work_sync(&u->recover);
+	obmf_usb_recover(&u->recover.work);
+	KUNIT_EXPECT_EQ(test, io.clears, 2);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 1);
+	KUNIT_EXPECT_TRUE(test, test_bit(OBMF_USB_STALL_INT, &u->flags));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&u->recover));
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_ev(u, OBMF_EV_IN_CLEAR_HALT), 1);
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_cnt(u, OBMF_IF_RX_URB_ERRORS), 1);
+
+	io.clear_ret = -ENODEV;
+	cancel_delayed_work_sync(&u->recover);
+	obmf_usb_recover(&u->recover.work);
+	KUNIT_EXPECT_EQ(test, io.clears, 3);
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_ev(u, OBMF_EV_IN_CLEAR_HALT), 1);
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_cnt(u, OBMF_IF_RX_URB_ERRORS), 2);
+
+	io.clear_ret = 0;
+	cancel_delayed_work_sync(&u->recover);
+	obmf_usb_recover(&u->recover.work);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 2);
+
+	obmf_usb_test_int_done(u, -EPROTO, NULL, 0);
+	cancel_delayed_work_sync(&u->recover);
+	obmf_usb_recover(&u->recover.work);
+	KUNIT_EXPECT_EQ(test, io.clears, 4);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 3);
+	KUNIT_EXPECT_EQ(test, io.rx_submits, 0);
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_ev(u, OBMF_EV_IN_STALL), 2);
+}
+
+/*
+ * Suspend and resume with the interrupt IN transfer queued: the quiesce
+ * cancels it after it has disabled the retry work, and neither its
+ * completion nor a stall queues it again; a message that completed
+ * first is still delivered, and the transfer is idle. The resume forgets
+ * the halt and the errors the suspend left, and queues it after both
+ * bulk IN transfers.
+ */
+static void obmf_usb_test_int_suspend(struct kunit *test)
+{
+	struct obmf_usb_test_io io;
+	struct obmf_usb *u = obmf_usb_test_int(test, &io);
+
+	KUNIT_ASSERT_EQ(test, obmf_usb_start(&u->tp), 0);
+	KUNIT_EXPECT_EQ(test, io.rx_submits, OBMF_USB_RX_URBS);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 1);
+	KUNIT_EXPECT_FALSE(test, test_bit(OBMF_USB_INT_IDLE, &u->flags));
+
+	io.kill_good = BIT(OBMF_USB_TEST_INT);
+	io.kill_msg = obmf_usb_test_resp;
+	io.kill_len = sizeof(obmf_usb_test_resp);
+	obmf_usb_quiesce(&u->tp);
+	KUNIT_EXPECT_TRUE(test, test_bit(OBMF_USB_QUIESCED, &u->flags));
+	KUNIT_EXPECT_EQ(test, io.int_kills, 1);
+	KUNIT_EXPECT_EQ(test, io.rx_kills, OBMF_USB_RX_URBS);
+	KUNIT_EXPECT_EQ(test, io.live, 0);
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_ev(u, OBMF_EV_NOTIFY_RESPONSE), 1);
+	KUNIT_EXPECT_TRUE(test, test_bit(OBMF_USB_INT_IDLE, &u->flags));
+	obmf_usb_test_int_done(u, -EPIPE, NULL, 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&u->recover));
+	KUNIT_EXPECT_EQ(test, io.int_submits, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&u->int_errors), 1);
+
+	KUNIT_EXPECT_EQ(test, obmf_usb_resume_rx(&u->tp), 0);
+	KUNIT_EXPECT_FALSE(test, test_bit(OBMF_USB_QUIESCED, &u->flags));
+	KUNIT_EXPECT_FALSE(test, test_bit(OBMF_USB_STALL_INT, &u->flags));
+	KUNIT_EXPECT_EQ(test, atomic_read(&u->int_errors), 0);
+	KUNIT_EXPECT_EQ(test, io.rx_submits, 2 * OBMF_USB_RX_URBS);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 2);
+	KUNIT_EXPECT_EQ(test, io.busy, 0);
+	KUNIT_EXPECT_FALSE(test, test_bit(OBMF_USB_INT_IDLE, &u->flags));
+	KUNIT_EXPECT_EQ(test, io.clears, 0);
+	cancel_delayed_work_sync(&u->recover);
+}
+
+/*
+ * A disconnect with the interrupt IN transfer queued: the stop disables
+ * the retry work and poisons the transfer, so its cancelled completion,
+ * a good one that raced the stop and an error queue nothing, now or
+ * later. The stop of reading at an attached unbind poisons it too, and
+ * the retry work leaves a later halt of the endpoint uncleared.
+ */
+static void obmf_usb_test_int_disconnect(struct kunit *test)
+{
+	struct obmf_usb_test_io io;
+	struct obmf_usb *u = obmf_usb_test_int(test, &io);
+
+	KUNIT_ASSERT_EQ(test, obmf_usb_start(&u->tp), 0);
+	obmf_usb_stop(&u->tp);
+	KUNIT_EXPECT_EQ(test, atomic_read(&u->int_urb->reject), 1);
+	obmf_usb_test_int_done(u, -ENOENT, NULL, 0);
+	KUNIT_EXPECT_TRUE(test, test_bit(OBMF_USB_INT_IDLE, &u->flags));
+	obmf_usb_test_int_done(u, 0, obmf_usb_test_resp,
+			       sizeof(obmf_usb_test_resp));
+	obmf_usb_test_int_done(u, -EPROTO, NULL, 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&u->recover));
+	KUNIT_EXPECT_EQ(test, obmf_usb_int_urb_submit(u, GFP_KERNEL), -EPERM);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 1);
+
+	u = obmf_usb_test_int(test, &io);
+	KUNIT_ASSERT_EQ(test, obmf_usb_start(&u->tp), 0);
+	obmf_usb_stop_rx(&u->tp);
+	KUNIT_EXPECT_EQ(test, atomic_read(&u->int_urb->reject), 1);
+	obmf_usb_test_int_done(u, 0, obmf_usb_test_resp,
+			       sizeof(obmf_usb_test_resp));
+	obmf_usb_recover(&u->recover.work);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 1);
+	obmf_usb_test_int_done(u, -EPIPE, NULL, 0);
+	cancel_delayed_work_sync(&u->recover);
+	obmf_usb_recover(&u->recover.work);
+	KUNIT_EXPECT_EQ(test, io.int_kills, 0);
+	KUNIT_EXPECT_EQ(test, io.clears, 0);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 1);
+	cancel_delayed_work_sync(&u->recover);
+}
+
+/*
+ * Whichever path clears a reading transfer's idle bit submits it. The
+ * retry work, run while a start is held between two submissions (as a
+ * bulk IN error during the start queues it), takes the transfers still
+ * idle, and the start leaves those to it and succeeds: no transfer is
+ * submitted twice, at bind for interrupt IN, at resume for bulk IN and
+ * interrupt IN.
+ */
+static void obmf_usb_test_int_own(struct kunit *test)
+{
+	struct obmf_usb_test_io io;
+	struct obmf_usb *u = obmf_usb_test_int(test, &io);
+
+	io.work_at = 2;
+	KUNIT_EXPECT_EQ(test, obmf_usb_start(&u->tp), 0);
+	KUNIT_EXPECT_EQ(test, io.points, OBMF_USB_RX_URBS + 1);
+	KUNIT_EXPECT_EQ(test, io.rx_submits, OBMF_USB_RX_URBS);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 1);
+	KUNIT_EXPECT_EQ(test, io.busy, 0);
+	KUNIT_EXPECT_FALSE(test, test_bit(OBMF_USB_INT_IDLE, &u->flags));
+
+	obmf_usb_quiesce(&u->tp);
+	KUNIT_EXPECT_EQ(test, io.live, 0);
+	io.points = 0;
+	io.work_at = 1;
+	KUNIT_EXPECT_EQ(test, obmf_usb_resume_rx(&u->tp), 0);
+	KUNIT_EXPECT_EQ(test, io.points, OBMF_USB_RX_URBS + 1);
+	KUNIT_EXPECT_EQ(test, io.rx_submits, 2 * OBMF_USB_RX_URBS);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 2);
+	KUNIT_EXPECT_EQ(test, io.busy, 0);
+	KUNIT_EXPECT_EQ(test, u->rx_idle, 0);
+	KUNIT_EXPECT_FALSE(test, test_bit(OBMF_USB_INT_IDLE, &u->flags));
+	cancel_delayed_work_sync(&u->recover);
+}
+
+/*
+ * An interrupt IN submission the USB core refuses fails the start, at
+ * bind and at resume, and leaves the transfer idle, so the next start
+ * submits it; neither counts an error or retries, and bulk IN transfers
+ * already queued are not submitted again
+ */
+static void obmf_usb_test_int_refused(struct kunit *test)
+{
+	struct obmf_usb_test_io io;
+	struct obmf_usb *u = obmf_usb_test_int(test, &io);
+
+	io.int_ret = -ENOMEM;
+	KUNIT_EXPECT_EQ(test, obmf_usb_start(&u->tp), -ENOMEM);
+	KUNIT_EXPECT_TRUE(test, test_bit(OBMF_USB_INT_IDLE, &u->flags));
+	KUNIT_EXPECT_EQ(test, io.rx_submits, OBMF_USB_RX_URBS);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 0);
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_cnt(u, OBMF_IF_RX_URB_ERRORS), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&u->recover));
+
+	io.int_ret = 0;
+	KUNIT_EXPECT_EQ(test, obmf_usb_start(&u->tp), 0);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 1);
+	KUNIT_EXPECT_EQ(test, io.rx_submits, OBMF_USB_RX_URBS);
+	KUNIT_EXPECT_EQ(test, io.busy, 0);
+
+	obmf_usb_quiesce(&u->tp);
+	io.int_ret = -ENOMEM;
+	KUNIT_EXPECT_EQ(test, obmf_usb_resume_rx(&u->tp), -ENOMEM);
+	KUNIT_EXPECT_TRUE(test, test_bit(OBMF_USB_INT_IDLE, &u->flags));
+	KUNIT_EXPECT_EQ(test, io.rx_submits, 2 * OBMF_USB_RX_URBS);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 1);
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_cnt(u, OBMF_IF_RX_URB_ERRORS), 0);
+
+	io.int_ret = 0;
+	KUNIT_EXPECT_EQ(test, obmf_usb_start(&u->tp), 0);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 2);
+	KUNIT_EXPECT_EQ(test, io.busy, 0);
+	cancel_delayed_work_sync(&u->recover);
+}
+
+/*
+ * A good transfer whose resubmission the USB core refuses: counted as an
+ * interrupt IN error, the transfer idle, and the retry work submits it
+ * again. A refusal of a poisoned transfer or of a gone device is neither
+ * counted nor retried, and leaves the transfer idle.
+ */
+static void obmf_usb_test_int_resubmit(struct kunit *test)
+{
+	static const int quiet[] = { -EPERM, -ENODEV };
+	struct obmf_usb_test_io io;
+	struct obmf_usb *u = obmf_usb_test_int(test, &io);
+	int i;
+
+	clear_bit(OBMF_USB_INT_IDLE, &u->flags);
+	io.int_ret = -ENOMEM;
+	obmf_usb_test_int_done(u, 0, obmf_usb_test_resp,
+			       sizeof(obmf_usb_test_resp));
+	KUNIT_EXPECT_EQ(test, obmf_usb_test_cnt(u, OBMF_IF_RX_URB_ERRORS), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&u->int_errors), 1);
+	KUNIT_EXPECT_TRUE(test, test_bit(OBMF_USB_INT_IDLE, &u->flags));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&u->recover));
+	KUNIT_EXPECT_EQ(test, io.int_submits, 0);
+
+	io.int_ret = 0;
+	cancel_delayed_work_sync(&u->recover);
+	obmf_usb_recover(&u->recover.work);
+	KUNIT_EXPECT_EQ(test, io.int_submits, 1);
+	KUNIT_EXPECT_FALSE(test, test_bit(OBMF_USB_INT_IDLE, &u->flags));
+	KUNIT_EXPECT_EQ(test, io.clears, 0);
+
+	for (i = 0; i < ARRAY_SIZE(quiet); i++) {
+		io.int_ret = quiet[i];
+		obmf_usb_test_int_done(u, 0, obmf_usb_test_resp,
+				       sizeof(obmf_usb_test_resp));
+		KUNIT_EXPECT_EQ_MSG(test,
+				    obmf_usb_test_cnt(u, OBMF_IF_RX_URB_ERRORS),
+				    1, "%pe", ERR_PTR(quiet[i]));
+		KUNIT_EXPECT_EQ_MSG(test, atomic_read(&u->int_errors), 0, "%pe",
+				    ERR_PTR(quiet[i]));
+		KUNIT_EXPECT_TRUE_MSG(test,
+				      test_bit(OBMF_USB_INT_IDLE, &u->flags),
+				      "%pe", ERR_PTR(quiet[i]));
+		KUNIT_EXPECT_FALSE_MSG(test, delayed_work_pending(&u->recover),
+				       "%pe", ERR_PTR(quiet[i]));
+		clear_bit(OBMF_USB_INT_IDLE, &u->flags);
+	}
+	KUNIT_EXPECT_EQ(test, io.int_submits, 1);
+}
+
+/*
+ * The two IN endpoints count their errors apart: interrupt IN errors
+ * with a good bulk IN transfer between each two still fail the core at
+ * the tenth, and bulk IN errors with a good interrupt IN transfer
+ * between each two do too
+ */
+static void obmf_usb_test_int_interleave(struct kunit *test)
+{
+	static const u8 resp[] = { 2, OBMF_HDR_RQRESP, 1, 0, 0x55 };
+	struct obmf_usb_test_io io;
+	struct obmf_usb *u;
+	bool failed;
+	int i, k;
+
+	for (k = 0; k < 2; k++) {
+		u = obmf_usb_test_int(test, &io);
+		for (i = 1; i <= OBMF_USB_MAX_ERRORS; i++) {
+			if (k)
+				obmf_usb_test_rx_done(u, 0, -EPROTO);
+			else
+				obmf_usb_test_int_done(u, -EPROTO, NULL, 0);
+			cancel_delayed_work_sync(&u->recover);
+			failed = test_bit(OBMF_USB_FAILED, &u->flags);
+			KUNIT_EXPECT_EQ_MSG(test, failed,
+					    i == OBMF_USB_MAX_ERRORS,
+					    "%s error %d", k ? "bulk" : "int",
+					    i);
+			if (k)
+				obmf_usb_test_int_done(u, 0, resp,
+						       sizeof(resp));
+			else
+				obmf_usb_test_rx_done(u, 0, 0);
+		}
+		flush_work(&u->tp.core->fail_work);
+		flush_work(&u->tp.core->state_work);
+		KUNIT_EXPECT_EQ_MSG(test, READ_ONCE(u->tp.core->state),
+				    OBMF_FAILED, "%s", k ? "bulk" : "int");
+		KUNIT_EXPECT_EQ_MSG(test, obmf_usb_test_ev(u, OBMF_EV_FATAL), 1,
+				    "%s", k ? "bulk" : "int");
+	}
+}
+
+/*
+ * For obmf-test.c: @msg completes, with success, the interrupt IN
+ * transfer of a transport on @core, whose USB device is gone, so it is
+ * not queued again
+ */
+void obmf_usb_kunit_int_rx(struct kunit *test, struct obmf_core *core,
+			   const void *msg, size_t len)
+{
+	struct obmf_usb *u = obmf_usb_test_tx(test);
+	struct urb *urb;
+
+	KUNIT_ASSERT_LE(test, len, 64);
+	u->tp.core = core;
+	urb = obmf_usb_test_int_urb_of(test, u);
+	memcpy(urb->transfer_buffer, msg, len);
+	urb->actual_length = len;
+	urb->status = 0;
+	obmf_usb_int_complete(urb);
+	KUNIT_EXPECT_TRUE(test, test_bit(OBMF_USB_INT_IDLE, &u->flags));
+}
+
 /* A transport whose discovery waits until the case lets it fail */
 struct obmf_usb_test_slow {
 	struct obmf_usb u;
@@ -1883,6 +3265,22 @@ static struct kunit_case obmf_usb_cases[] = {
 	KUNIT_CASE(obmf_usb_test_tx_quiesce),
 	KUNIT_CASE(obmf_usb_test_tx_stop),
 	KUNIT_CASE(obmf_usb_test_fault_dirs),
+	KUNIT_CASE(obmf_usb_test_rx_alloc),
+	KUNIT_CASE(obmf_usb_test_rx_own),
+	KUNIT_CASE(obmf_usb_test_rx_quiesce),
+	KUNIT_CASE(obmf_usb_test_rx_halt),
+	KUNIT_CASE(obmf_usb_test_int_endpoint),
+	KUNIT_CASE(obmf_usb_test_int_urb),
+	KUNIT_CASE(obmf_usb_test_int_rx),
+	KUNIT_CASE(obmf_usb_test_int_stall),
+	KUNIT_CASE(obmf_usb_test_int_quiet),
+	KUNIT_CASE(obmf_usb_test_int_recover),
+	KUNIT_CASE(obmf_usb_test_int_suspend),
+	KUNIT_CASE(obmf_usb_test_int_disconnect),
+	KUNIT_CASE(obmf_usb_test_int_own),
+	KUNIT_CASE(obmf_usb_test_int_refused),
+	KUNIT_CASE(obmf_usb_test_int_resubmit),
+	KUNIT_CASE(obmf_usb_test_int_interleave),
 #ifdef CONFIG_OBMF_DIALECTS
 	KUNIT_CASE(obmf_usb_test_bad_dialect),
 #endif

@@ -8,3 +8,6 @@ obmf-$(CONFIG_OBMF_KUNIT_TEST) += obmf-test.o obmf-test-nodes.dtbo.o
 
 obj-$(CONFIG_USB_OBMF_MEMDEV_HOST) += obmf_memdev_host.o
 obmf_memdev_host-y := obmf-memdev-host.o
+
+obj-$(CONFIG_USB_OBMF_MMIO) += obmf_mmio.o
+obmf_mmio-y := obmf-mmio.o

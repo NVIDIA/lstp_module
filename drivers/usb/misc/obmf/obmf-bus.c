@@ -41,6 +41,7 @@ static const struct obmf_fdev_type obmf_fdev_types[] = {
 	{ OBMF_TYPE_SPI, OBMF_ROLE_PRODUCER, "spi", "spi", "test-spi" },
 	{ OBMF_TYPE_MEMDEV, OBMF_ROLE_CONSUMER, "memdev_host", "memdev",
 	  "test-memdev_host" },
+	{ OBMF_TYPE_MMIO, OBMF_ROLE_PRODUCER, "mmio", "mmio", "test-mmio" },
 };
 
 static DEFINE_IDA(obmf_ida);
@@ -752,6 +753,8 @@ static const char *const obmf_ev_names[OBMF_EV_NR] = {
 	[OBMF_EV_CH_RESET_FAILED] = "channel_reset_failed",
 	[OBMF_EV_MMIO_NO_HEAD] = "mmio_no_head",
 	[OBMF_EV_EARLY_UNANSWERED] = "early_unanswered",
+	[OBMF_EV_NOTIFY_RESPONSE] = "int_in_response",
+	[OBMF_EV_NOTIFY_UNEXPECTED] = "int_in_unexpected",
 	[OBMF_EV_TX_DROPPED] = "tx_dropped",
 	[OBMF_EV_GPIO_SET] = "gpio_set_failed",
 	[OBMF_EV_GPIO_IRQ] = "gpio_irq_config_failed",
@@ -765,6 +768,11 @@ static const char *const obmf_ev_names[OBMF_EV_NR] = {
 	[OBMF_EV_I2C_RECOVERED] = "i2c_recovered",
 	[OBMF_EV_I2C_RECOVERY_FAILED] = "i2c_recovery_failed",
 	[OBMF_EV_I2C_RECOVERY_NO_RESULT] = "i2c_recovery_no_result",
+	[OBMF_EV_MMIO_DISC_NOT_READY] = "mmio_disc_not_ready",
+	[OBMF_EV_MMIO_DISC_SIZE_ERROR] = "mmio_disc_size_error",
+	[OBMF_EV_MMIO_PARTIAL] = "mmio_partial",
+	[OBMF_EV_MMIO_DEVICE_WRITE] = "mmio_device_write",
+	[OBMF_EV_MMIO_DEVICE_REFUSED] = "mmio_device_refused",
 };
 
 static int obmf_counter_get(void *data, u64 *val)

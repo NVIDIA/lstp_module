@@ -104,6 +104,15 @@ obmf_dialect(const struct obmf_core *core)
 	return core->tp->dialect;
 }
 
+/*
+ * A timeout holds the slot, under rx_lock: the late reply of a wire
+ * request is taken as received, as its reply would have been
+ */
+static inline void obmf_dialect_hold(struct obmf_slot *slot)
+{
+	slot->held_wire = slot->wire;
+}
+
 /* obmf-dialect.c */
 int obmf_dialect_attach(struct obmf_transport *tp,
 			const struct obmf_usb_proto *proto);
@@ -128,6 +137,10 @@ static inline const struct obmf_dialect *
 obmf_dialect(const struct obmf_core *core)
 {
 	return NULL;
+}
+
+static inline void obmf_dialect_hold(struct obmf_slot *slot)
+{
 }
 
 static inline int obmf_dialect_attach(struct obmf_transport *tp,

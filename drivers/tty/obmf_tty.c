@@ -446,8 +446,9 @@ static unsigned int obmf_tty_discard(struct obmf_tty *p, bool drop)
 	if (p->tx_owed) {
 		/*
 		 * Forgotten, as a USB serial driver kills a write in flight:
-		 * counted, never sent again; the core drops their answer as
-		 * late. A close counts the rest as dropped too.
+		 * counted, never sent again. The core holds the channel until
+		 * their answer comes, and the next request sent on it discards
+		 * that answer. A close counts the rest as dropped too.
 		 */
 		p->tx_dropped += p->tx_owed;
 		n = len - p->tx_owed;

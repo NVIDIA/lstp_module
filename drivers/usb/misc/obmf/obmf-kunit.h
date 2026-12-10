@@ -106,6 +106,15 @@ struct attribute_group;
  */
 const struct attribute_group **obmf_usb_kunit_dev_groups(void);
 
+struct obmf_core;
+
+/*
+ * @msg as the device's interrupt IN transfer, as the USB transport hands
+ * it to @core: for a case on a core of another transport
+ */
+void obmf_usb_kunit_int_rx(struct kunit *test, struct obmf_core *core,
+			   const void *msg, size_t len);
+
 /*
  * obmf_test_warns(test) { ... }: a block whose WARN the case causes on
  * purpose, to check a driver bug's guard. KUnit hides its backtrace and

@@ -2,7 +2,9 @@
 
 The driver has four layers. Each OBMF-ICP USB interface gets one
 instance of the lower three; the function drivers bind the devices the
-instance creates.
+instance creates. The MMIO window (`obmf_mmio.ko`) is a function
+driver too, left out of the drawing: it binds `obmf.mmio.<id>` and
+gives user space `/dev/obmf-mmio<id>` ("MMIO window", below).
 
 ```text
   user space   /dev/i2c-N   /dev/ttyOBMFn   /dev/gpiochipN  SPI clients  /dev/mtdN
@@ -19,7 +21,7 @@ instance creates.
                  [dialect, optional]      (obmf-dialect.c, obmf-lstp.c)
                  USB transport            (obmf-usb.c)
                            |
-  USB              bulk IN, bulk OUT
+  USB              bulk IN, bulk OUT, interrupt IN (optional)
 ```
 
 The tree also has the other end of a memory device channel: a USB
@@ -123,8 +125,45 @@ and sends no `SET_INTERFACE`. A reset of the USB device is the
 platform's to make; the interface's `obmf/state` says when one is needed
 ("Lifetime").
 
+An OBMF-ICP device may also have an Interrupt IN endpoint (OBMF-ICP over
+USB 1.0, 5.2 and 6), which carries notifications only: OBMF-ICP 1.0.0,
+5.4.1, sends every GPIO Interrupt Notify of such a device there. At
+probe the transport takes the interface's first Interrupt IN endpoint
+and reads it when the functional descriptor's wMaxRdInterruptSize is not
+0 and fits what the endpoint moves in one service interval
+(`usb_endpoint_max_periodic_payload()`, so a high-bandwidth or
+SuperSpeed endpoint is measured per interval). An endpoint with a size
+of 0, a size that does not fit, or a size with no endpoint is a warning,
+the endpoint stays unread, and the probe goes on: the bulk pair carries
+everything else. A protocol without the functional descriptor, LSTP,
+reads no Interrupt IN endpoint. One transfer of wMaxRdInterruptSize
+bytes is kept queued on the endpoint beside the two bulk IN ones and
+lives with them: submitted at start and resume, submitted again from its
+completion, killed at the quiesce and poisoned at the stop. A good
+transfer goes to the message layer's notification entry ("Requests from
+the device"); a device request that came there follows the same dispatch
+and answer rules as on bulk IN, its answer, if one is sent, on bulk OUT.
+A stall is logged ("interrupt in stalled"), counted in
+`events/in_stalled`, and the recovery work clears the halt as for bulk
+IN; other errors are retried after 250 ms. A good transfer ends a run of
+errors, and so does a quiet time of more than 10 s, as the endpoint may
+have nothing to send for hours. Its errors count on their own, apart
+from bulk IN's, and ten in a run, each within 10 s of the one before and
+with no good transfer between, stop the device as above. The transfer is
+owned as the bulk IN ones are: it is marked idle when it is allocated
+and whenever it is not queued, and only the path that clears that mark
+(the start, the recovery work, or its own completion, which holds it)
+submits it, so no two paths submit it at once. The bulk IN transfers
+follow the same rule since drop 8: before, the start submitted each
+without looking at its mark, and a bulk IN error right after a resume
+could have the recovery work submit one twice, or fail the start with
+the halt clear's refusal (a known issue listed in drop 7, present in
+every earlier drop). Any other error of a bulk IN submission at the
+start still fails it.
+
 When an unbind stops reading the device, the transport kills its bulk
-IN transfers and keeps them from being submitted again.
+IN transfers, and its interrupt IN transfer, and keeps them from being
+submitted again.
 The transfers are poisoned, so the
 transport's retry work cannot submit one after the stop either: no
 device request is read after the unbind has answered those read
@@ -179,34 +218,33 @@ reads to decide on a bus recovery.
 
 The wait is the caller's timeout, or 1000 ms by default, at most
 10000 ms, and at least the profile's floor. A request that gets no
-response in time fails with `-ETIMEDOUT` and logs "channel <n>: no
-response in <ms> ms". The device still owes that response, and the
+response in time fails with `-ETIMEDOUT` and logs `channel <n>: no
+response in <ms> ms`. The device still owes that response, and the
 protocol gives responses no tag (OBMF-ICP 1.0.0, Table 1 #15 and Table
 3), so the channel is held: nothing else is sent on it until the late
-response comes, or a transport failure, a stop of the device, an
-unbind or an unplug ends the hold. An unbind, a stop of the device or
-a transport failure ends it on the host only: the device is not told
-and may still send the response, to the next binding ("Channel 0 and
-discovery"). No timer ends it. A request on a
-held channel waits up to its own timeout for the hold to end, then
-fails with `-EBUSY`, nothing sent; the channel's `held_refused` counts
-it, and the first refusal of each held period logs "channel <n>: reply
-owed, request refused" (`events/channel_held`). The late response is
-counted in `rx_late` and answers only the request that timed out: a
-function driver collects it with `obmf_request_owed()` (the serial
-driver does, below), and otherwise it is dropped. A suspend keeps the
-hold; a request that meets a suspend while it waits fails with the
-suspend's errno, nothing sent. A send that times out sets no hold.
+response comes, or a transport failure, a stop of the device, an unbind
+of the interface or an unplug ends the hold. An unbind of the interface,
+a stop of the device or a transport failure ends it on the host only:
+the device is not told and may still send the response, to the next
+binding ("Channel 0 and discovery"). No timer ends it. A request on a
+held channel waits up to its own timeout for the hold to end, then fails
+with `-EBUSY`, nothing sent; the channel's `held_refused` counts it, and
+the first refusal of each held period logs `channel <n>: reply owed,
+request refused` (`events/channel_held`). The late response is counted
+in `rx_late` and answers only the request that timed out: a function
+driver collects it with `obmf_request_owed()` (the serial driver does,
+below), and otherwise it is dropped. A suspend keeps the hold; a request
+that meets a suspend while it waits fails with the suspend's errno,
+nothing sent. A send that times out sets no hold.
 
-During a software unbind of the interface, the first timeout, of a
-send or of a response, or the first refusal on a held channel, stops
-the device ("no response during unbind, device stopped"). From then
-on requests fail at once and no answer is sent, so that the removal of
-the function drivers does not wait a timeout for every request.
-A request in progress when the interface unbinds
-or the device is unplugged fails with `-ESHUTDOWN`; a request made
-after that fails with `-ENODEV`, as does one the USB core refuses
-before the disconnect runs.
+During a software unbind of the interface, the first timeout, of a send
+or of a response, or the first refusal on a held channel, stops the
+device ("no response during unbind, device stopped"). From then on
+requests fail at once and no answer is sent, so that the removal of the
+function drivers does not wait a timeout for every request. A request
+waiting for an answer when the unbind or the unplug stops the device
+fails with `-ESHUTDOWN`; a request made after that fails with `-ENODEV`,
+as does one the USB core refuses before the disconnect runs.
 
 That rule is for the whole interface only. While one function
 driver is unbound, the device and the other channels stay in use and
@@ -228,8 +266,9 @@ What the device does wrong is reported through one helper: it counts the
 event in the interface's `events/` directory in debugfs, then logs one
 line, at most 10 lines per 5 s from each place in the code, for all
 devices together (the kernel's default rate limit). The events are the
-transport failure, a stall or a failed halt clear on either endpoint, a
-bulk IN transfer longer than declared, a response timeout, a refusal on
+transport failure, a stall or a failed halt clear on any endpoint, an
+IN transfer longer than declared, a response or an unexpected request
+on the Interrupt IN endpoint, a response timeout, a refusal on
 a held channel, a failure status, a response that does not fit its
 request, an MMIO response without its head, a message the core cannot
 take (too short, larger than its transfer, trailing bytes, for an
@@ -251,9 +290,13 @@ their function device: the serial driver's dropped characters
 the interrupt configurations the device refused
 (`gpio_irq_config_failed`), the memory device host's refused requests
 (`memdev_refused`) and a channel with no image 300 s after its bind
-(`memdev_no_image`), and the I2C driver's bus
+(`memdev_no_image`), the I2C driver's bus
 recovery outcomes (`i2c_recovered`, `i2c_recovery_failed`,
-`i2c_recovery_no_result`, `i2c_scl_held`, `i2c_device_recovers`). An
+`i2c_recovery_no_result`, `i2c_scl_held`, `i2c_device_recovers`), and
+the MMIO window's status at bind and the device's own requests on the
+channel (`mmio_disc_not_ready`, `mmio_disc_size_error`,
+`mmio_device_write`, `mmio_device_refused`). A kept error of the MMIO
+window is counted with no line (`mmio_partial`). An
 event can also be counted with no line: a GPIO interrupt event for a
 line with no interrupt set up (`gpio_irq_unused`), a memory device
 read before the first image (`memdev_not_ready`). A malformed
@@ -263,8 +306,25 @@ request.
 
 ### Requests from the device
 
-A message without the request/response bit is a device request. The core
-queues it on its channel and delivers it in process context, on an
+A message without the request/response bit is a device request. It comes
+on bulk IN, or, on a device whose Interrupt IN endpoint the transport
+reads, on that endpoint (OBMF-ICP over USB 1.0, 6: the interrupt
+endpoints "are designated only to pass OBMF-ICP Messages as a
+notification"). There a response is dropped, logged (`channel <n>:
+response on interrupt in, dropped`) and counted in
+`events/int_in_response`: delivered, it could complete a request waiting
+on its channel from a pipe that is not ordered against the bulk pair, so
+the request it may answer times out instead, unless a valid answer comes
+on bulk IN. A device request on that endpoint of a channel that is
+neither GPIO nor I3C, or an I3C request other than an event (Table 35,
+commands 5 to 7), is logged (`channel <n>: unexpected request on
+interrupt in, delivered`) and counted in `events/int_in_unexpected`,
+then taken as from bulk IN, by the same dispatch and answer rules (an
+answer can still be refused or fail to go out, as on bulk IN). Every
+other message there is taken as from bulk IN too; for a GPIO request
+other than an Interrupt Notify or an Interrupt Notify Datagram that
+means no such line and no count (`KNOWN-ISSUES.md`). The core queues a
+device request on its channel and delivers it in process context, on an
 unbound workqueue of the instance, one at a time per channel. A
 channel's records for device requests (three in reserve for requests
 that wait for an answer, at most 16 more) and its message buffers are
@@ -273,28 +333,27 @@ unbinds; channel 0 keeps its own for the life of the instance. A request
 on a channel without them keeps only its command byte and gets the
 default answer. A device request above its channel's payload limit is
 refused, status 0x06 (Request size not supported, Table 4) or 0x41 on a
-memory device (Table 60), and reported ("channel <n>: device request of
-<len> bytes, limit <max>", `events/device_request_too_large`). Device
+memory device (Table 60), and reported (`channel <n>: device request of
+<len> bytes, limit <max>`, `events/device_request_too_large`). Device
 requests are bounded by the channel's MAX_REQUEST_PAYLOAD_SIZE, and the
 answers the host sends by its MAX_RESPONSE_PAYLOAD_SIZE, cut to what the
 host can send and given to the driver as `max_answer` (Table 65). A
 request that waits for an answer and finds no record is dropped, not
 delivered, but the core owes it an answer and attempts the default
 answer once no request is queued on the channel (after those queued
-before it and any that arrive before it is tried); the device gets
-that default answer only if the send succeeds. A failed send, or a
+before it and any that arrive before it is tried); the device gets that
+default answer only if the send succeeds. A failed send, or a
 disconnect, keeps it from the device; a channel reset discards it, and
-the device, which drops its own requests with the reset, waits for it
-no longer. When several answers are owed on one channel they share one
-command byte. For a
-GPIO Interrupt Notify the default answer is success, so a device that
-receives it takes the interrupt as delivered while the host dropped it
-(see `KNOWN-ISSUES.md`, "a GPIO Interrupt Notify that meets a full
-device-request queue is answered success and dropped"). Each request
-that finds no record is reported, "channel <n>: device request queue
-full, request refused", or "... request dropped" for one that waits for
-no answer, and the channel's `dreq_max_depth` keeps the most records it
-had in use at once.
+the device, which drops its own requests with the reset, waits for it no
+longer. When several answers are owed on one channel they share one
+command byte. For a GPIO Interrupt Notify the default answer is success,
+so a device that receives it takes the interrupt as delivered while the
+host dropped it (see `KNOWN-ISSUES.md`, "a GPIO Interrupt Notify that
+meets a full device-request queue is answered success and dropped").
+Each request that finds no record is reported, `channel <n>: device
+request queue full, request refused`, or "... request dropped" for one
+that waits for no answer, and the channel's `dreq_max_depth` keeps the
+most records it had in use at once.
 
 A function driver takes device requests by passing its operations to
 `devm_obmf_publish()`. Its `device_request()` returns 0 when it has
@@ -383,14 +442,17 @@ too small for its type. The other channels
 still bind. Each channel's payload limits are cut to what the
 transport can carry.
 
-Before the first pass, the core reads what the device still sends for an
-earlier binding, for at least one response timeout and until one passes
-with nothing, and drops the responses; it sends the device nothing to
-reset it. A response the device sends later than that is not drained: it
-can answer a request of the new binding of the same command and size
+Before the first pass, the core waits until one response timeout passes
+with no late answer, no message for an unknown channel and no early
+device request, for at most the run's 30 seconds (an unbind or a suspend
+ends the wait at once); it drops the late answers meanwhile and keeps
+the early device requests (below). The wait does not clear what the
+device still owes, and the core sends the device nothing to reset it. A
+response the device sends later than that is not drained: it can answer
+a request of the new binding of the same command and size
 (`KNOWN-ISSUES.md`); a reset of the USB device or a replug, which the
 device sees, avoids it. A device request that comes before the channel
-table is published, in the drain or later in discovery, is kept, one per
+table is published, in the wait or later in discovery, is kept, one per
 channel (a second one on the channel is dropped, unless, on an OBMF-ICP
 device, the kept one may need no answer), counted in `rx_early`, and
 answered once the table is published, through its channel's work, with
@@ -402,28 +464,29 @@ the dialect's form, so its type alone decides; LSTP 1.0, 4.3.2 gives
 IRQ_EVENT no response, and the driver takes it as the device's only GPIO
 request), needs no answer and is dropped (`rx_dropped`). A bind that
 fails answers none of them, as the channels' types are not known, and
-says so once ("<n> device requests not answered: reset the device",
+says so once (`<n> device requests not answered: reset the device`,
 `events/early_unanswered`); an unbind during discovery says nothing. A
 pass that gets a malformed response or sees the device header change is
-discarded and run again, after the device has been quiet for one
-response timeout. A pass whose read gets no response ends at once:
-channel 0 is then held for the late response (see "Requests from the
-host"), and the bind waits one more response timeout for it. If it
-comes, discovery runs once more ("discovery: late response, retrying");
-if not, the bind fails with "discovery failed: -ETIMEDOUT". One run of
-discovery has at most three passes. A pass that fails is run again
-only if it ended within 30 seconds of the start of that run; one that
-fails after that budget ends the run. The wait before the next pass can
-end up to one response timeout after the budget, so, under normal
-scheduling, the last pass starts at most about 31 seconds after the run
-began, and a pass under way is not cut short. The run once more after
-a late response starts its own three passes and 30 seconds, so a bind
-can take longer. Any other error ends discovery at once,
-with "discovery failed: <errno>", or "channel 0 changed during
-discovery" when the header kept changing; the interface is then released
-(see "Lifetime"). The failure line names the layout: "discovery failed
-(layout <layout>): <errno>", and so does the bind line of a successful
-bind, "OBMF-ICP 1.0 device '<name>' (layout <layout>): ...". A device of
+discarded and run again after the same bounded wait as before the first
+pass, which can end without a quiet response timeout (at the run's 30
+seconds, or at once on an unbind or a suspend). A pass whose read gets
+no response ends at once: channel 0 is then held for the late response
+(see "Requests from the host"), and the bind waits one more response
+timeout for it. If it comes, discovery runs once more ("discovery: late
+response, retrying"); if not, the bind fails with "discovery failed:
+-ETIMEDOUT". One run of discovery has at most three passes. A pass that
+fails is run again only if it ended within 30 seconds of the start of
+that run; one that fails after that budget ends the run. The wait before
+the next pass can end up to one response timeout after the budget, so,
+under normal scheduling, the last pass starts at most about 31 seconds
+after the run began, and a pass under way is not cut short. The run once
+more after a late response starts its own three passes and 30 seconds,
+so a bind can take longer. Any other error ends discovery at once, with
+`discovery failed: <errno>`, or "channel 0 changed during discovery"
+when the header kept changing; the interface is then released (see
+"Lifetime"). The failure line names the layout: `discovery failed
+(layout <layout>): <errno>`, and so does the bind line of a successful
+bind, `OBMF-ICP 1.0 device '<name>' (layout <layout>): ...`. A device of
 the other layout than the build's binds no channel or fails its
 discovery (`REQUIREMENTS.md`).
 
@@ -558,15 +621,17 @@ driver:
 | serial (0x03) | producer or symmetric | `obmf.serial.<id>` |
 | SPI (0x08) | producer | `obmf.spi.<id>` |
 | memory device | consumer (the device reads, the host serves) | `obmf.memdev_host.<id>` |
+| MMIO (0x01) | producer | `obmf.mmio.<id>` |
 
 Each kind looks for a firmware node: GPIO channels a node named
 `gpio`, I2C channels one named `i2c`, serial channels one named
 `serial`, SPI channels one named `spi`, memory device channels one
-named `memdev`. A memory device channel the device produces or shares
-gets no device. Every other channel is discovered and logged at debug
-level, but gets no device yet. `<id>` is unique
-across all OBMF-ICP interfaces in the system; it is not the channel
-number.
+named `memdev`, MMIO channels one named `mmio`. A memory device
+channel the device produces or shares gets no device, nor does an MMIO
+channel the device consumes or shares. Every other channel is
+discovered and logged at debug level, but gets no device yet. `<id>`
+is unique across all OBMF-ICP interfaces in the system; it is not the
+channel number.
 
 The steps after a successful discovery:
 
@@ -849,14 +914,14 @@ channel, reads and checks its configuration (OBMF-ICP Table 84), and
 registers the controller, then publishes the channel last; a refused
 configuration logs one message and binds nothing.
 
-- Transfers: the SPI core's message loop calls `transfer_one` for
-  each transfer, and the driver sends one request: Write/Read (equal
-  sizes, full duplex), Write or Read (OBMF-ICP Tables 50 and 51). The
-  driver has no `set_cs`: the chip select number and its assert and
-  release bits travel in each request. The first transfer of a
-  message asserts, the last one and a middle one with `cs_change`
-  release; the last transfer's `cs_change` is ignored, so the chip
-  select is always free between messages.
+- Transfers: the SPI core's message loop calls `transfer_one` for each
+  transfer, and the driver sends one request: Write/Read (equal sizes,
+  full duplex), Write or Read (OBMF-ICP Tables 50 and 51). The driver
+  has no `set_cs`: the chip select number and its assert and release
+  bits travel in each request. The first transfer of a message asserts,
+  the last one and a middle one with `cs_change` release; the last
+  transfer's `cs_change` is ignored, so the chip select is free after
+  every message that succeeds.
 - Checks before anything is sent, `EINVAL`. In `optimize_message`,
   with a debug line only, as user space can send such messages at
   will and the SPI core logs nothing for them: the transfers whose
@@ -880,30 +945,31 @@ configuration logs one message and binds nothing.
   clock divided by 20 (at most 400 ms on the wire). The SPI core
   splits longer transfers with the chip select held. Every request
   uses the default wait (1000 ms).
-- Errors: a device timeout status is `-ETIMEDOUT` for SPI clients, as
-  no answer is; the channel statuses give `-EIO` and the generic ones
-  their errnos; a response of the wrong size is a protocol error,
-  `-EPROTO`. After an error on a request that held or may have held
-  the chip select, one Write with no data and the release bit goes
-  out (not after `-ENODEV`); the failed data is never sent again.
-- Unbind and unplug: devres undoes the channel's publication first,
-  then unregisters the controller. The SPI core removes every client
-  first and calls the controller's `cleanup` after each; the driver
-  then marks that chip select's client gone. The message in flight,
-  if it has another transfer, fails there with `-ESHUTDOWN`, after
-  one request that releases the chip select if it is held; a message
-  the client left queued fails at its first transfer and sends
-  nothing, as `prepare_message` clears the held mark at the start of
-  every message. The next client of that chip select clears the gone
-  mark at its setup. Only then does the SPI core wait for its queue
-  (about 5 s): the message in flight ends within its own request's
-  bound, and at most one release follows it, so the unbind ends
-  inside that wait for any device behaviour, as long as the host
-  cancels a timed-out transfer in under about 0.5 s
-  (`ASSUMPTIONS.md`), on an unbind of the SPI function device and of
-  the whole interface alike. An unplug stops the core first, so
-  every request ends with `-ENODEV`; a release that fails with
-  `-ENODEV` sends nothing and logs nothing.
+- Errors: a device timeout status is `-ETIMEDOUT` for SPI clients, as no
+  answer is; the channel statuses and the unknown channel status give
+  `-EIO` and the other generic ones their errnos; a response of the
+  wrong size is a protocol error, `-EPROTO`. After an error on a request
+  that held or may have held the chip select, one Write with no data and
+  the release bit is tried (not after `-ENODEV` or `-ESHUTDOWN`); the
+  failed data is never sent again.
+- Unbind and unplug: devres undoes the channel's publication first, then
+  unregisters the controller. The SPI core removes every client first
+  and calls the controller's `cleanup` after each; the driver then marks
+  that chip select's client gone. The message in flight, if it has
+  another transfer, fails there with `-ESHUTDOWN`, after one request to
+  release the chip select if it is held; a message the client left
+  queued fails at its first transfer and sends nothing, as
+  `prepare_message` clears the held mark at the start of every message.
+  The next client of that chip select clears the gone mark at its setup.
+  Only then does the SPI core wait for its queue (about 5 s): the
+  message in flight ends within its own request's bound, and at most one
+  release follows it, so the unbind ends inside that wait for any device
+  behaviour, as long as the host cancels a timed-out transfer in under
+  about 0.5 s (`ASSUMPTIONS.md`), on an unbind of the SPI function
+  device and of the whole interface alike. An unplug stops the core
+  first, so every request ends with `-ENODEV`, or `-ESHUTDOWN` if it was
+  in progress; a release that fails with `-ENODEV` sends nothing and
+  logs nothing.
 - Sleep: `spi_controller_suspend()` and `spi_controller_resume()`;
   nothing is cached, since the configuration does not change. A
   suspend while the device does not answer is a known issue
@@ -911,6 +977,88 @@ configuration logs one message and binds nothing.
 - `auto_bind_spidev` (out of tree only, default off; for development
   and debugging only): with no firmware children, one spidev device
   per chip select, by `driver_override`, removed at unbind.
+
+### MMIO window (`obmf_mmio.ko`)
+
+An MMIO channel the device produces reaches a window of the device's
+address space (OBMF-ICP 1.0.0, 5.3, 5.15). `obmf_mmio.ko` binds its
+function device, `obmf.mmio.<id>`, and registers a misc character
+device, `/dev/obmf-mmio<id>`, whose offset k is the device address
+MMIO_WINDOW_BASE_ADDRESS plus k and whose size is MMIO_WINDOW_SIZE,
+both read from the channel's configuration at discovery (Table 75)
+and shown in `window_base` and `window_size`. A channel the device
+consumes or shares has no function device of this kind. The probe
+refuses a configuration shorter than Table 75's 12 bytes, a window
+size of 0, and a channel whose limits fit no transaction either way.
+
+A read or write that fits one transaction and does not cross 4 GiB is
+one transaction with the caller's address and length: a Short Read or
+Short Write below 4 GiB, a Long one, with an 8-byte address, from 4 GiB
+on. A longer call is split into transactions of at most the direction's
+largest one (for a Long transaction, from 4 GiB on, its own limit). When
+that is 8 bytes or more, each but the call's last ends at an 8-byte
+aligned device address, so that no aligned register of up to 8 bytes is
+split; below 8 bytes the pieces run from the call's address (the Long
+ones of a call that crosses 4 GiB from 4 GiB) in steps of that size,
+which can split an aligned register. None crosses 4 GiB. The largest
+transaction each way follows the same rule: a read carries at most the
+lesser of MAX_MMIO_READ_SIZE and the channel's response payload limit
+less the 2-byte head, and needs its whole request (8 bytes Short, 12
+Long, the command included) within the request payload limit; a write
+carries at most the lesser of MAX_MMIO_WRITE_SIZE and the request
+payload limit less 6 bytes (Short) or 10 (Long). From 8 bytes up each is
+rounded down to a multiple of 8. A direction with no transaction (a size
+of 0, or limits too small) loses its bit in the node's mode, 0600
+otherwise, and a call in it fails with `-EPERM`. A window that reaches
+past 4 GiB serves a direction only when its Long transactions fit too.
+
+The window sends one call at a time: a mutex of the window is held
+across each call's transactions, so calls of all its open files take
+turns, and a call that waits for it can be interrupted. Each transaction
+is one request of the message layer, with its default wait, its hold
+after a timeout and its errors ("Requests from the host"); `-ESHUTDOWN`
+from a device that went becomes `-ENODEV`. A call returns the bytes of
+the transactions answered with Success whose data it could copy. When a
+transaction after the first fails with an error other than `-EFAULT` (a
+buffer the driver cannot copy) or `-ENODEV` (a device that went), the
+call returns the bytes done and keeps the error in that open file: the
+next call of 1 byte or more on it that reaches the driver returns the
+error once and sends nothing (after an unbind, `-ENODEV` instead,
+below), and a close returns it if no such call came; a call of 0 bytes,
+one the VFS refuses first and one interrupted while it waits for the
+mutex leave it kept. `events/mmio_partial` counts each kept error. With
+`-EFAULT` or `-ENODEV`, or a stop for a signal between transactions,
+the call returns the bytes done and keeps nothing. A read whose copy to
+the caller's buffer fails in the driver has done its transaction, and
+that transaction's bytes are lost; a buffer outside the caller's address
+space is refused by the VFS before any transaction.
+
+The window's state is counted by reference, not tied to the function
+device: an open file keeps it after an unbind or an unplug. A read or
+write of 1 byte or more that then reaches the driver's check gets
+`-ENODEV` and drops an error the file kept; a call of 0 bytes still
+returns 0, a seek still works, and a close returns the kept error unless
+such a call came first. A call in progress ends before its next
+transaction. A call holds the window's mutex while it copies to or from
+the caller's buffer, and the unbind takes the mutex once the node is
+gone, so a page fault on that buffer that waits (memory a userfaultfd
+serves, for example) holds the unbind until the fault ends.
+
+A request the device sends on the channel (5.3: "the OBMF-ICP Producer
+may also initiate a request") has no use defined: a write with data is
+logged and counted (`events/mmio_device_write`) and then the host tries
+to answer it Success, with the head of Table 5 only when the channel's
+answer limit holds its 2 bytes, its data not delivered (the line stays
+when the answer fails; an "answer not sent" line may follow,
+rate-limited and not when the device went, and can belong to another
+answer on the channel: `KNOWN-ISSUES.md`); anything else is logged and
+counted (`events/mmio_device_refused`) and then the host tries to answer
+it Invalid (0x01), with the same head rule. At bind, a MMIO_WINDOW_READY
+of 0 or a MMIO_WINDOW_SIZE_ERROR in the status read at discovery is
+logged and counted (`events/mmio_disc_not_ready`,
+`events/mmio_disc_size_error`); the window binds whatever the status.
+`ASSUMPTIONS.md` gives the readings the window takes where the
+specification leaves a point open.
 
 ### Memory device host (`obmf_memdev_host.ko`)
 
@@ -1264,6 +1412,17 @@ every response wait is at least 1000 ms. What it translates:
   event carries (`ASSUMPTIONS.md`). Get Interrupt Config is refused as
   not supported, and the reserved commands as invalid, with nothing
   sent;
+- out of tree, unless the build sets `OBMF_LSTP_VENDOR_MMIO=n`: the
+  vendor MMIO channel (LSTP 1.0, 4.7) as an MMIO channel the device
+  produces, served by the MMIO window. LSTP gives it no window and no
+  transfer limit, so its configuration is built as Table 75 at base 0
+  with a size of 0xffffffff bytes, the most the 4-byte size field
+  holds, and the largest transfer sizes, so that the channel's limits
+  size each transaction; the byte at offset 0xffffffff is out of reach
+  (`KNOWN-ISSUES.md`). The device's own configuration follows
+  that as read. Short Reads and Short Writes are translated both ways;
+  the window's head is rebuilt for the answer, whose length alone is
+  checked. A kernel tree build leaves the channel unserved;
 - the channel header bytes, which LSTP lacks: every channel reads as
   healthy, enabled and with a valid configuration. Every LSTP I2C
   channel offers bus recovery (Table 79, BUS_RECOVERY_SUPPORTED), so
@@ -1275,20 +1434,25 @@ every response wait is at least 1000 ms. What it translates:
   kernel driver that calls `i2c_recover_bus()` on the adapter sends
   one.
 
-The channel limits are the packet size less the header, plus what the
-OBMF-ICP form of the type adds. SPI channels get their configuration
-(LSTP 1.0, 4.2.1) translated to OBMF-ICP Table 84, with at most two
-chip selects (a larger number is cut to two with one warning) and a
-configuration without the device count and the clock (its first 5
-bytes) ignored with a warning, and their requests translated both
-ways; a posted write is not used. A WRITE answered with status 0 and
-data (LSTP 1.0, 4.2.2 gives the header alone; LSTP firmware has been
-seen to add a byte) becomes the OBMF-ICP write response with a Read
-Data Size of 0: the status decides, and the data is dropped with a
-rate-limited debug line (`ASSUMPTIONS.md`). IPMI channels get a record but no translation and
-no device yet. Channels of other LSTP
-types (vendor, OEM or reserved) are left out with a warning. LSTP
-devices give no PCI-SIG vendor ID, so the core records 0 for it.
+The channel limits are each direction's packet size (bulk OUT for
+requests, bulk IN for responses) less the header, plus what the OBMF-ICP
+form of the type adds. SPI channels get their configuration (LSTP 1.0,
+4.2.1) translated to OBMF-ICP Table 84, with at most two chip selects (a
+larger number is cut to two with one warning) and a configuration
+without the device count and the clock (its first 5 bytes) ignored with
+a warning, and their requests translated both ways; a posted write is
+not used. A WRITE answered with status 0 and data (LSTP 1.0, 4.2.2 gives
+the header alone; LSTP firmware has been seen to add a byte) becomes the
+OBMF-ICP write response with a Read Data Size of 0: the status decides,
+and the data is dropped with a rate-limited debug line
+(`ASSUMPTIONS.md`). IPMI channels get a record but no translation and no
+device yet. Channels of other LSTP types are left out with a warning:
+OEM and reserved channels, and vendor channels but one: out of tree,
+with `OBMF_LSTP_VENDOR_MMIO` (on unless the build sets it to n; a kernel
+tree has no such switch), the vendor MMIO channel (type 0x6, LSTP 1.0,
+4.7) is mapped to an MMIO channel the device produces and served by the
+MMIO window ("MMIO window"). LSTP devices give no PCI-SIG vendor ID, so
+the core records 0 for it.
 
 An LSTP device that answers BUSY to its device header is asked again
 in the next pass. If it is still busy on the last pass, discovery
@@ -1314,13 +1478,17 @@ finds no channel with a function driver is valid: the counters and
 the debug log still describe the device.
 
 **Failed discovery.** When discovery fails, the core asks the USB
-transport to release the interface: a work item of the transport's
-own takes the USB device's lock and unbinds the driver from the
-interface, if the same binding still holds it. A replug or a manual
-bind runs discovery again. The release removes the interface's
-counters with the binding, so the log line is the record. A software
-unbind or an unplug that comes first cancels the discovery and the
-release is not needed.
+transport to release the interface: a work item of the transport's own
+takes the USB device's lock and unbinds the driver from the interface,
+if the same binding still holds it. A replug, or a reset of the USB
+device and then a manual bind if the interface has no driver (a reset
+that wins the USB device's lock before the release can bind it again,
+and a bind then fails with -EBUSY), runs discovery again; a manual bind
+alone runs it too, but the device does not see it (`KNOWN-ISSUES.md`),
+and a reset alone does not bind the released interface. The release
+removes the interface's counters with the binding, so the log line is
+the record. A software unbind or an unplug that comes first cancels the
+discovery and the release is not needed.
 
 **Software unbind** (writing to the USB driver's `unbind` file, or
 unloading `obmf.ko`). A discovery still running is ended at its next
@@ -1494,10 +1662,16 @@ The interface directory also has `events/`, one file per event of
 `switch_failed`, `tx_dropped`, `gpio_set_failed`,
 `gpio_irq_config_failed`, `gpio_irq_unused`, `memdev_refused`,
 `memdev_not_ready` and `memdev_no_image`; `mmio_no_head`,
-`early_unanswered`; `i2c_scl_held`,
+`early_unanswered`; `int_in_response`, `int_in_unexpected` (the
+Interrupt IN endpoint, "Requests from the device"); `i2c_scl_held`,
 `i2c_device_recovers`, `i2c_recovered`, `i2c_recovery_failed` and
-`i2c_recovery_no_result`. Each counts the events of the interface, also
-those the rate limit kept out of the log.
+`i2c_recovery_no_result`; `mmio_disc_not_ready`,
+`mmio_disc_size_error`, `mmio_partial`, `mmio_device_write` and
+`mmio_device_refused` (the MMIO window, "MMIO window"). The interrupt
+IN endpoint's stalls, failed halt clears and overflows count in
+`in_stalled`, `in_clear_halt_failed` and `in_overflow`. Each counts
+the events of the interface, also those the rate limit kept out of the
+log.
 
 The gadget function has a debugfs directory named after the gadget's
 device, `usb/<gadget device>/` (for example `usb/gadget.0/`), from its

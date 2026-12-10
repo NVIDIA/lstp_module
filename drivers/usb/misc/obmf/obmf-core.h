@@ -251,6 +251,11 @@ struct obmf_slot {
 	bool wire;
 	/** @raw_status: header status of the response as received */
 	u8 raw_status;
+	/**
+	 * @held_wire: the hold is a wire request's, so its late reply is
+	 *	taken as received; set with @held
+	 */
+	bool held_wire;
 #endif
 	u8 cmd;
 	u8 status;
@@ -710,6 +715,7 @@ const char *obmf_core_layout(const struct obmf_core *core);
 void obmf_core_info(struct obmf_core *core, char *buf);
 void obmf_core_unbind(struct obmf_core *core, bool attached);
 void obmf_core_rx(struct obmf_core *core, const u8 *buf, size_t len);
+void obmf_core_rx_notify(struct obmf_core *core, const u8 *buf, size_t len);
 void obmf_core_fatal(struct obmf_core *core, int err);
 int obmf_core_quiesce(struct obmf_core *core);
 int obmf_core_resume(struct obmf_core *core);
@@ -748,6 +754,7 @@ struct obmf_core *obmf_inflight_enter(struct obmf_core *core);
 void obmf_inflight_exit(struct obmf_core *core);
 int obmf_slot_wait_late(struct obmf_core *core, struct obmf_slot *slot,
 			unsigned int wait_ms);
+int obmf_slot_wait_hold(struct obmf_channel *ch, unsigned int timeout_ms);
 int obmf_slot_xfer(struct obmf_channel *ch, u8 cmd, size_t len,
 		   unsigned int timeout_ms);
 bool obmf_dreq_len_ok(const struct obmf_channel *ch, const u8 *data,

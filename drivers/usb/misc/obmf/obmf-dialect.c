@@ -135,9 +135,11 @@ int obmf_dialect_encode_answer(struct obmf_channel *ch, u8 *msg, size_t *len)
  * The dialect's way to send a message in its own wire form: no encode,
  * no decode, no echo check. The reply comes back header included, its
  * first @cap bytes if longer. The slot's wire flag is set for this
- * request only, under the slot lock; only the translated receive path
- * reads it, so the dialect must decode. Fails as obmf_ch_request() on a
- * stop: -ESHUTDOWN once it has begun, -ENODEV after (obmf_ended()).
+ * request only, under the slot lock, and a timeout keeps it for the hold
+ * it leaves (@held_wire): the late reply is taken as received too. Only
+ * the translated receive path reads them, so the dialect must decode.
+ * Fails as obmf_ch_request() on a stop: -ESHUTDOWN once it has begun,
+ * -ENODEV after (obmf_ended()).
  */
 int obmf_ch_xfer_wire(struct obmf_channel *ch, const void *msg, size_t len,
 		      void *reply, size_t cap, size_t *reply_len,
@@ -162,6 +164,10 @@ int obmf_ch_xfer_wire(struct obmf_channel *ch, const void *msg, size_t len,
 	guard(mutex)(&slot->lock);
 	if (!ch->tx_buf)
 		return obmf_ended(core, began, -ENODEV);
+	/* As obmf_ch_request_one(), before tx_buf is written */
+	ret = obmf_slot_wait_hold(ch, timeout_ms);
+	if (ret)
+		return obmf_ended(core, began, ret);
 
 	memcpy(ch->tx_buf, msg, len);
 	scoped_guard(spinlock_irqsave, &slot->rx_lock)
@@ -194,7 +200,7 @@ static void obmf_rx_wire_response(struct obmf_channel *ch, const u8 *msg,
 	struct obmf_slot *slot = &ch->slot;
 	const u8 *body = msg;
 	ssize_t n = len;
-	bool owed;
+	bool owed, raw;
 
 	guard(spinlock_irqsave)(&slot->rx_lock);
 	/* The one a held channel owes stays for obmf_ch_owed(), as without */
@@ -208,10 +214,12 @@ static void obmf_rx_wire_response(struct obmf_channel *ch, const u8 *msg,
 			return;
 		slot->err = 0;
 	}
+	/* A wire request's reply is taken as received, a late one too */
+	raw = owed ? slot->held_wire : slot->wire;
 	slot->armed = false;
 	slot->raw_status = msg[1] & OBMF_HDR_STATUS;
 	slot->status = slot->raw_status;
-	if (!slot->wire) {
+	if (!raw) {
 		n = dialect->decode(ch, msg, len, ch->rx_dec, ch->dec_cap,
 				    slot->cmd, NULL);
 		if (WARN_ON_ONCE(n > (ssize_t)ch->dec_cap) ||
